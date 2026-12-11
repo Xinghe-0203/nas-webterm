@@ -77,6 +77,7 @@ export class AiBridgeImpl implements AiBridge {
   async init(): Promise<void> {
     const { base, getSid, sendRaw, onBlocked, panelRoot, settingsEl, onState } = this.deps;
 
+    document.getElementById('toggle-assistant')?.addEventListener('click', () => this.toggle());
     this.panel.bindHeader(
       () => this.reset(),
       () => this.openSettings(),
@@ -125,7 +126,11 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   setVisible(visible: boolean, remember = true): void {
+    const button = document.getElementById('toggle-assistant');
+    const returnFocus = !visible && this.deps.panelRoot.contains(document.activeElement);
     this.panel.setVisible(visible);
+    button?.setAttribute('aria-expanded', String(visible));
+    if (returnFocus) button?.focus();
     if (remember) {
       try {
         localStorage.setItem('nas-webterm.dock', visible ? '1' : '0');

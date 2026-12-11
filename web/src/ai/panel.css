@@ -28,22 +28,15 @@
    ========================================================================== */
 
 .ai-bubble {
-  position: absolute;
-  right: 18px;
-  bottom: 18px;
-  z-index: 20;
+  position: relative;
   display: flex;
   flex-direction: column;
-  width: var(--bubble-w);
-  max-width: calc(100% - 36px);
-  height: var(--bubble-h);
-  max-height: calc(100% - 36px);
-  border: 1px solid var(--bubble-line);
-  border-radius: var(--r-xl);
-  background: var(--bubble);
-  backdrop-filter: blur(24px) saturate(150%);
-  -webkit-backdrop-filter: blur(24px) saturate(150%);
-  box-shadow: var(--shadow-float);
+  flex: 0 0 auto;
+  width: clamp(300px, var(--bubble-w), 48%);
+  max-width: 48%;
+  min-height: 0;
+  border-left: 1px solid var(--bubble-line);
+  background: var(--term-bg);
   overflow: hidden;
   animation: bubble-in 0.18s cubic-bezier(0.2, 0.8, 0.3, 1) both;
 }
@@ -1233,14 +1226,13 @@ html[data-theme="light"] .ai-send:hover {
 
 /* 窄屏：气泡变成贴底的整宽面板 */
 @media (max-width: 720px) {
+  .workspace { flex-direction: column; }
   .ai-bubble {
-    right: 8px;
-    left: 8px;
-    bottom: 8px;
-    width: auto;
+    width: 100%;
     max-width: none;
-    height: min(64vh, var(--bubble-h));
-    border-radius: var(--r-lg);
+    height: min(54%, var(--bubble-h));
+    border-left: 0;
+    border-top: 1px solid var(--bubble-line);
   }
 }
 
