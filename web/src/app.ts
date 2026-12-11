@@ -274,7 +274,8 @@ export class App {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
     if (!json?.ok) throw new Error(String(json?.error ?? '读取会话失败'));
-    return Array.isArray(json.data) ? (json.data as SessionInfo[]) : [];
+    if (!Array.isArray(json.data)) throw new Error('无效的会话列表');
+    return json.data as SessionInfo[];
   }
 
   /** 只取存活会话：会话 id → 会话信息；接口失败返回 null（不要当成“没有会话”）。 */
@@ -365,6 +366,7 @@ export class App {
   private async syncSessions(): Promise<void> {
     if (this.syncing) return;
     this.syncing = true;
+    const snapshot = new Map(this.tabs.map(t => [t, t.session.sid]));
     try {
       const list = await this.fetchSessions();
       const live = new Map<string, SessionInfo>();
@@ -377,7 +379,7 @@ export class App {
       // 服务端已不存在的会话：移除对应标签页（不重复 DELETE）。
       for (let i = this.tabs.length - 1; i >= 0; i -= 1) {
         const sid = this.tabs[i].session.sid;
-        if (sid && !live.has(sid) && !this.closingSids.has(sid)) {
+        if (sid && snapshot.get(this.tabs[i]) === sid && !live.has(sid) && !this.closingSids.has(sid)) {
           await this.removeTab(i, false);
         }
       }
@@ -387,7 +389,7 @@ export class App {
       // 这段时间先不加，避免同一个会话出现两个标签页。
       const before = this.tabs.length;
       for (const s of live.values()) {
-        if (s.created < 2) continue;
+        if (s.created < 2 || this.closingSids.has(s.id)) continue;
         if (this.tabs.some((t) => t.session.sid === s.id)) continue;
         this.createTab(null, s.id, this.sessionTitle(s));
       }

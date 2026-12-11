@@ -421,7 +421,6 @@ export class TerminalSession {
       // 只有真正收到 S_READY（服务端认了这个会话）才算一次成功的连接。
       // 如果握手成功就归零，遇到「服务端接受后立刻断开」的情况
       // 退避会永远停在 500ms，多个标签页就是每秒两次的握手风暴。
-      this.setState('online');
       if (this.lastCols) this.sendResize(this.lastCols, this.lastRows);
     };
 
@@ -437,6 +436,7 @@ export class TerminalSession {
         try {
           const info = JSON.parse(new TextDecoder().decode(payload)) as ReadyInfo;
           this.sid = info.sid;
+          this.setState('online');
           this.exited = false;
           // 真的连上了（服务端认了这个会话）：退避归零
           this.retry = 0;

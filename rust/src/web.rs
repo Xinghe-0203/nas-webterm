@@ -333,6 +333,13 @@ async fn ws_handler(
     // 有 sid 就复用已有会话（刷新页面可续上），否则新建。
     let session = match query.sid.as_deref().and_then(|id| state.mgr.get(id)) {
         Some(s) if s.is_alive() => s,
+        _ if query.sid.is_some() => {
+            return ws.on_upgrade(|mut socket| async move {
+                let message = serde_json::json!({"code": "not_found", "error": "原终端会话已结束"});
+                let frame = proto::frame(proto::S_ERROR, message.to_string().as_bytes());
+                let _ = socket.send(axum::extract::ws::Message::Binary(frame.into())).await;
+            }).into_response();
+        }
         _ => {
             let startup = query
                 .cmd

@@ -191,7 +191,7 @@ async fn ai_agent_resume(
         )
             .into_response();
     };
-    if run.is_finished() {
+    if !run.is_retryable() || run.is_stale() {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -286,6 +286,14 @@ async fn ai_agent_start(
         )
             .into_response();
     };
+    if let Some(id) = payload.resume_run_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(run) = state.agents.get(id).filter(|r| r.sid == payload.sid && r.is_retryable() && !r.is_stale()) {
+            return sse_response(&run.bus(), payload.after_seq, Some((run.id.clone(), run.conversation_id())));
+        }
+        return (StatusCode::GONE, axum::Json(serde_json::json!({
+            "ok": false, "error": "原任务已过期或不存在", "code": "expired"
+        }))).into_response();
+    }
     let cfg = state.ai.get();
     if !cfg.enabled {
         return (
@@ -556,6 +564,7 @@ struct DecideBody {
     run_id: String,
     /// run / skip / stop
     decision: String,
+    step: Option<usize>,
     #[serde(default)]
     command: Option<String>,
 }
@@ -603,19 +612,19 @@ async fn ai_agent_decide(
             }
         }
     }
-    if decision == crate::ai::agent::Decision::Stop {
+    if decision == crate::ai::agent::Decision::Stop && payload.step.is_none() {
         // 「停止」任何时候都有效：哪怕当前没有待审批的命令，
         // 也要把整个任务叫停（模型流 / 等命令 / 宽限期都算）。
         run.cancel();
-        let acted = run.decide(decision, None);
+
         return axum::Json(serde_json::json!({
             "ok": true,
             // acted=false 表示没有待审批命令，但取消标记已经设置好了
-            "data": {"pending": acted},
+            "data": {"cancelled": true},
         }))
         .into_response();
     }
-    if run.decide(decision, payload.command.clone()) {
+    if run.decide(payload.step, decision, payload.command.clone()) {
         axum::Json(serde_json::json!({"ok": true})).into_response()
     } else {
         (
