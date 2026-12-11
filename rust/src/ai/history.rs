@@ -195,8 +195,8 @@ impl ChatHistory {
     /// 内部用 `Vec` 的顺序表示更新时间顺序（越靠后越新），所以即使两条
     /// 会话在同一毫秒内被更新过，先后顺序也不会乱。
     pub fn list(&self) -> Vec<ConversationSummary> {
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+        let snapshot = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        snapshot
             .iter()
             .rev()
             .map(|c| ConversationSummary {
@@ -212,8 +212,9 @@ impl ChatHistory {
 
     /// 取一个会话的完整内容。
     pub fn get(&self, id: &str) -> Option<Conversation> {
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().find(|c| c.id == id).map(|c| (**c).clone())
+        let entry = self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|c| c.id == id).cloned()?;
+        Some((*entry).clone())
     }
 
     /// 删除一个会话。
@@ -297,8 +298,9 @@ impl ChatHistory {
     ///
     /// `max_turns` 是「保留多少轮」，与服务端设置里的「对话历史轮数」一致。
     pub fn model_context(&self, id: &str, max_turns: usize) -> Vec<ChatMessage> {
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(c) = guard.iter().find(|c| c.id == id) else {
+        let entry = self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|c| c.id == id).cloned();
+        let Some(c) = entry else {
             return Vec::new();
         };
         let start = c.turns.len().saturating_sub(max_turns);
@@ -497,6 +499,21 @@ mod tests {
         // 不存在的会话没有上下文
         assert!(store.model_context("nope", 4).is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_writes_persist_in_cache_order() {
+        let path = tmp_path("ordered");
+        let store = ChatHistory::load(Some(path.clone()));
+        std::thread::scope(|scope| {
+            for id in ["left", "right"] {
+                let store = &store;
+                scope.spawn(move || store.append_turn(id, turn(id, "saved")));
+            }
+        });
+        let ids = |history: &ChatHistory| history.list().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&store).len(), 2);
+        assert_eq!(ids(&store), ids(&ChatHistory::load(Some(path))));
     }
 
     #[test]
