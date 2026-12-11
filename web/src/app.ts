@@ -419,6 +419,26 @@ export class App {
     const id = ++this.seq;
     const el = document.createElement('div');
     el.className = 'tab';
+    el.setAttribute('role', 'tab');
+    el.setAttribute('aria-selected', 'false');
+    el.tabIndex = -1;
+    el.addEventListener('keydown', (event) => {
+      if (event.target !== el) return;
+      const index = this.tabs.findIndex(t => t.id === id);
+      const count = this.tabs.length;
+      let next: number;
+      switch (event.key) {
+        case 'ArrowLeft': next = (index + count - 1) % count; break;
+        case 'ArrowRight': next = (index + 1) % count; break;
+        case 'Home': next = 0; break;
+        case 'End': next = count - 1; break;
+        case 'Enter': this.activate(index); return;
+        default: return;
+      }
+      event.preventDefault();
+      this.activate(next);
+      this.tabs[next].el.focus();
+    });
     const defaultLabel = cmd ?? `终端 ${id}`;
     const label = title ?? defaultLabel;
     el.title = label;
@@ -549,6 +569,8 @@ export class App {
     this.tabs.forEach((t, i) => {
       const on = i === index;
       t.el.classList.toggle('active', on);
+      t.el.tabIndex = on ? 0 : -1;
+      t.el.setAttribute('aria-selected', String(on));
       t.panel.classList.toggle('active', on);
     });
     const active = this.tabs[index];
@@ -583,14 +605,6 @@ export class App {
     this.tabs.splice(index, 1);
     tab.el.remove();
     tab.panel.remove();
-    try {
-      await tab.session.close(deleteSession);
-    } finally {
-      if (sid) {
-        // 给 DELETE 请求留一点完成时间，避免 2.5s 后的轮询把会话又加回来。
-        window.setTimeout(() => this.closingSids.delete(sid), 5000);
-      }
-    }
     if (this.tabs.length === 0) {
       this.activeIndex = -1;
       this.showEmpty(true);
@@ -602,6 +616,15 @@ export class App {
       this.updateStatusBar();
     }
     this.persist();
+    try {
+      await tab.session.close(deleteSession);
+    } finally {
+      if (sid) {
+        // 给 DELETE 请求留一点完成时间，避免 2.5s 后的轮询把会话又加回来。
+        window.setTimeout(() => this.closingSids.delete(sid), 5000);
+      }
+    }
+
   }
 
   private restartTab(index: number): void {
