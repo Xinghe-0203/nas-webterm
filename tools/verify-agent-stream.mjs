@@ -81,3 +81,25 @@ test('lost first response only looks up the request and reports a missing task',
   assert.equal(calls[0].requestId, calls[1].requestId);
   assert.match(notices[0], /expired/);
 });
+
+test('late history restore cannot reopen a conversation after reset', async t => {
+  const lookup = Promise.withResolvers();
+  const saved = new Map([['nas-webterm.aiConversation', 'previous']]);
+  const storage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true, value: {
+      getItem: key => saved.get(key),
+      removeItem: key => saved.delete(key),
+      setItem: (key, value) => saved.set(key, value),
+    },
+  });
+  t.after(() => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage }));
+  t.mock.method(globalThis, 'fetch', () => lookup.promise);
+  const { runner } = fixture();
+  const restore = runner.restoreLast();
+  runner.reset();
+  lookup.resolve(Response.json({ ok: true, data: { id: 'previous', turns: [] } }));
+  await restore;
+  assert.equal(runner.conversationId, '');
+  assert.equal(saved.size, 0);
+});
