@@ -13,7 +13,7 @@ export ARG_CAPTURE="${TMP}/server-argv"
 mkdir -p "${TRIM_APPDEST}"/{server,ui} "${TRIM_PKGVAR}" "${TRIM_PKGHOME}"
 mkdir "${TMP}/cmd"
 # Match the executable permissions assigned by build.sh during packaging.
-install -m 755 "${ROOT}/cmd/"{main,install_callback,config_callback,upgrade_callback} "${TMP}/cmd/"
+install -m 755 "${ROOT}/cmd/"{main,save_settings,install_callback,config_callback,upgrade_callback} "${TMP}/cmd/"
 touch "${TRIM_APPDEST}/ui/index.html"
 cat > "${TRIM_APPDEST}/server/nas-webterm" <<'SERVER'
 #!/bin/bash
@@ -60,6 +60,16 @@ saved_command='example "two words" path\with\slashes key=value'
 rm -f "${ARG_CAPTURE}"
 wizard_startup_command="${saved_command}" bash "${TMP}/cmd/config_callback"
 expect_arg --startup-command "${saved_command}"
+
+expect_arg --socket-mode 660
+cp "${TRIM_PKGVAR}/settings.env" "${TMP}/saved-settings"
+rm -f "${ARG_CAPTURE}"
+if wizard_startup_command=$'first line\nsecond line' bash "${TMP}/cmd/config_callback"; then
+    echo "multiline setting unexpectedly saved" >&2
+    exit 1
+fi
+cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
+[[ ! -e "${ARG_CAPTURE}" ]]
 
 # An upgrade can still preserve or explicitly clear the saved command.
 rm -f "${ARG_CAPTURE}"

@@ -7,20 +7,13 @@ LOG_FILE="${PKG_VAR}/info.log"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 mkdir -p "${PKG_VAR}" 2>/dev/null
 
-{
-    printf 'DEFAULT_SHELL=%s\n' "${wizard_default_shell:-/bin/bash}"
-    printf 'DEFAULT_CWD=%s\n' "${wizard_default_cwd:-/root}"
-    printf 'STARTUP_COMMAND=%s\n' "${wizard_startup_command-}"
-    printf 'IDLE_MINUTES=%s\n' "${wizard_idle_minutes:-0}"
-    printf 'MAX_SESSIONS=%s\n' "${wizard_max_sessions:-32}"
-    printf 'STRICT_ADMIN=%s\n' "${wizard_strict_admin:-true}"
-} > "${PKG_VAR}/settings.env" 2>/dev/null
+bash "${SCRIPT_DIR}/save_settings" || exit 1
 
 printf '[%s] [config] settings updated\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "${LOG_FILE}" 2>/dev/null
 
 # 重启使配置生效（restart 会先停守护进程再拉起，避免旧会话残留在旧配置下）
 if [ -x "${SCRIPT_DIR}/main" ]; then
-    "${SCRIPT_DIR}/main" restart >> "${LOG_FILE}" 2>&1 || true
+    "${SCRIPT_DIR}/main" restart >> "${LOG_FILE}" 2>&1 || exit 1
 fi
 
 exit 0

@@ -1,0 +1,35 @@
+#!/bin/bash
+# 安装和设置向导共用的逐行配置写入器。
+set -eu
+dir="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
+mkdir -p -- "${dir}"
+target="${dir}/settings.env"
+tmp="$(mktemp "${dir}/.settings.XXXXXX")"
+trap 'rm -f -- "${tmp}"' EXIT
+
+write_value() {
+    case "$2" in
+        *$'\n'* | *$'\r'*) printf '%s 必须是单行值\n' "$1" >&2; return 1 ;;
+    esac
+    printf '%s=%s\n' "$1" "$2"
+}
+
+{
+    # 向导只管理下列六个键。保留其他设置（例如 socket 权限）。
+    if [ -e "${target}" ]; then
+        [ -f "${target}" ]
+        while IFS= read -r line || [ -n "${line}" ]; do
+            case "${line}" in
+                DEFAULT_SHELL=*|DEFAULT_CWD=*|STARTUP_COMMAND=*|IDLE_MINUTES=*|MAX_SESSIONS=*|STRICT_ADMIN=*) ;;
+                *) printf '%s\n' "${line}" ;;
+            esac
+        done < "${target}"
+    fi
+    write_value DEFAULT_SHELL "${wizard_default_shell:-/bin/bash}"
+    write_value DEFAULT_CWD "${wizard_default_cwd:-/root}"
+    write_value STARTUP_COMMAND "${wizard_startup_command-}"
+    write_value IDLE_MINUTES "${wizard_idle_minutes:-0}"
+    write_value MAX_SESSIONS "${wizard_max_sessions:-32}"
+    write_value STRICT_ADMIN "${wizard_strict_admin:-true}"
+} > "${tmp}"
+mv -fT -- "${tmp}" "${target}"
