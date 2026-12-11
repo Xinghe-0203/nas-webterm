@@ -86,10 +86,12 @@ struct TurnRecorder {
     filter: crate::ai::protocol::ProtocolFilter,
     /// 是否已经写进存储（save 幂等；Drop 里再兜一次）
     saved: bool,
+    generation: u64,
+    continued: bool,
 }
 
 impl TurnRecorder {
-    fn new(store: Arc<ChatHistory>, conversation_id: String, user: String) -> Self {
+    fn new(store: Arc<ChatHistory>, conversation_id: String, user: String, generation: u64, continued: bool) -> Self {
         Self {
             store,
             conversation_id,
@@ -97,7 +99,7 @@ impl TurnRecorder {
             blocks: Vec::new(),
             assistant: String::new(),
             filter: crate::ai::protocol::ProtocolFilter::new(),
-            saved: false,
+            saved: false, generation, continued,
         }
     }
 
@@ -123,7 +125,7 @@ impl TurnRecorder {
             blocks: std::mem::take(&mut self.blocks),
             at: now_millis(),
         };
-        self.store.append_turn(&self.conversation_id, turn);
+        self.store.finish_turn(&self.conversation_id, turn, self.generation, self.continued);
     }
 
     /// 记一段助手输出（界面上看到的文本）。
@@ -539,6 +541,8 @@ pub async fn run_task(
     memory_path: std::path::PathBuf,
     conversation_id: String,
     history_store: Arc<ChatHistory>,
+    generation: u64,
+    continued: bool,
     bus: Arc<EventBus>,
 ) {
     crate::log_info!("AI agent 任务 {} 开始（会话 {}）：{}", run.id, run.sid, user_text);
@@ -547,7 +551,7 @@ pub async fn run_task(
         bus: bus.clone(),
     };
     // 这次任务的一轮对话，结束时写进聊天记录。
-    let mut recorder = TurnRecorder::new(history_store, conversation_id, user_text.clone());
+    let mut recorder = TurnRecorder::new(history_store, conversation_id, user_text.clone(), generation, continued);
     let mut messages: Vec<serde_json::Value> = Vec::new();
     // 只带最近 N 轮（一轮 = 用户 + 助手两条），由设置决定
     let keep = cfg.history_turns().saturating_mul(2);
@@ -1704,7 +1708,7 @@ mod tests {
         // 标签被切在两片之间：逐片 strip 会漏掉后半片（`cute_command>`），
         // 增量过滤器必须跨片保持状态，直到闭合标签出现才整段丢弃。
         let store = Arc::new(ChatHistory::load(None));
-        let mut rec = TurnRecorder::new(store.clone(), "conv-test".to_string(), "看看磁盘".to_string());
+        let mut rec = TurnRecorder::new(store.clone(), "conv-test".to_string(), "看看磁盘".to_string(), store.generation(), false);
         rec.push_text("先看整体。");
         rec.push_text("<exec");
         rec.push_text("ute_command>\n<command>df -h</command>\n</execute_");

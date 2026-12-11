@@ -407,6 +407,7 @@ async fn ai_agent_start(
     // 聊天记录：这一轮结束时会追加到对应的会话里。
     // 没带 conversationId 就是新会话；带了但服务端没有（旧设备残留 / 被删了）
     // 也当新会话，避免历史凭空多出一堆空会话。
+    let generation = state.ai.history().generation();
     let existing = payload
         .conversation_id
         .as_deref()
@@ -424,6 +425,7 @@ async fn ai_agent_start(
     let history_store = state.ai.history().clone();
     // 记下会话 id：断线重连时把同一个 id 回给前端
     run.set_conversation_id(&conversation_id);
+    let continued = existing.is_some();
     let conversation_for_task = conversation_id.clone();
     // 长期记忆：跨会话保留的事实（模型用 <remember> 写入）
     let memory = if cfg.memory_enabled {
@@ -448,6 +450,8 @@ async fn ai_agent_start(
             memory_path,
             conversation_for_task,
             history_store,
+            generation,
+            continued,
             bus_for_task,
         )
         .await;

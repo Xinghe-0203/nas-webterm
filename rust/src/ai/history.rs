@@ -14,7 +14,7 @@
 //! 写盘规则与长期记忆一致：先写 `.tmp` 再 rename（原子替换），权限 0600。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,9 @@ pub struct ConversationSummary {
 pub struct ChatHistory {
     /// 空路径 = 只在内存里保存（没配 --ai-config 的开发模式）。
     path: PathBuf,
-    cache: Mutex<Vec<Conversation>>,
+    cache: Mutex<Vec<Arc<Conversation>>>,
+    // Serializes mutations and atomic file replacement; also tracks clear generations.
+    writer: Mutex<u64>,
 }
 
 impl ChatHistory {
@@ -175,7 +177,8 @@ impl ChatHistory {
         }
         let store = Self {
             path,
-            cache: Mutex::new(conversations),
+            cache: Mutex::new(conversations.into_iter().map(Arc::new).collect()),
+            writer: Mutex::new(0),
         };
         if cleaned > 0 {
             crate::log_info!("已清理 {} 条聊天记录里的协议标签碎片", cleaned);
@@ -210,37 +213,56 @@ impl ChatHistory {
     /// 取一个会话的完整内容。
     pub fn get(&self, id: &str) -> Option<Conversation> {
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().find(|c| c.id == id).cloned()
+        guard.iter().find(|c| c.id == id).map(|c| (**c).clone())
     }
 
     /// 删除一个会话。
     pub fn delete(&self, id: &str) -> bool {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let before = guard.len();
         guard.retain(|c| c.id != id);
         if guard.len() == before {
             return false;
         }
-        self.save(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.save(&snapshot);
         true
     }
 
     /// 清空全部会话。
     pub fn clear(&self) {
+        let mut generation = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        *generation += 1;
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
-        self.save(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.save(&snapshot);
     }
 
     /// 追加一轮对话。`id` 不存在时就用这个 id 新建会话。
+    pub fn generation(&self) -> u64 {
+        *self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
     pub fn append_turn(&self, id: &str, turn: HistoryTurn) {
+        self.finish_turn(id, turn, self.generation(), false);
+    }
+
+    pub fn finish_turn(&self, id: &str, turn: HistoryTurn, generation: u64, existing: bool) {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if *writer != generation { return; }
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_millis();
         // 先把这个会话从原位摘掉，再追加到末尾 —— Vec 的顺序即「最近更新」顺序。
         let mut pos = guard.iter().position(|c| c.id == id);
         match pos.take() {
             Some(i) => {
-                let mut c = guard.remove(i);
+                let mut entry = guard.remove(i);
+                let c = Arc::make_mut(&mut entry);
                 if c.title.is_empty() {
                     c.title = title_of(&turn.user);
                 }
@@ -249,23 +271,26 @@ impl ChatHistory {
                 while c.turns.len() > MAX_TURNS {
                     c.turns.remove(0);
                 }
-                guard.push(c);
+                guard.push(entry);
             }
             None => {
-                guard.push(Conversation {
+                if existing { return; }
+                guard.push(Arc::new(Conversation {
                     id: id.to_string(),
                     title: title_of(&turn.user),
                     created_at: now,
                     updated_at: now,
                     turns: vec![turn],
-                });
+                }));
             }
         }
         // 只保留最近的会话（最旧的在最前面）
         while guard.len() > MAX_CONVERSATIONS {
             guard.remove(0);
         }
-        self.save(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.save(&snapshot);
     }
 
     /// 取某个会话的历史，转成模型能直接用的消息列表。
@@ -296,7 +321,7 @@ impl ChatHistory {
     }
 
     /// 原子写盘。调用方必须已经拿到锁。
-    fn save(&self, conversations: &[Conversation]) {
+    fn save(&self, conversations: &[Arc<Conversation>]) {
         if self.path.as_os_str().is_empty() {
             return;
         }
@@ -308,22 +333,20 @@ impl ChatHistory {
                 }
             }
         }
-        let mut list: Vec<Conversation> = conversations.to_vec();
-        let mut raw = match serde_json::to_string_pretty(&list) {
-            Ok(r) => r,
-            Err(e) => {
-                crate::log_warn!("序列化聊天记录失败: {}", e);
-                return;
-            }
-        };
-        // 文件太大就丢最旧的会话
-        while raw.len() > MAX_FILE_BYTES && list.len() > 1 {
-            list.remove(0);
-            raw = match serde_json::to_string_pretty(&list) {
-                Ok(r) => r,
-                Err(_) => return,
+        // Count each encoded record once, retaining a suffix under the byte limit.
+        let mut chunks = Vec::new();
+        let mut bytes = 2;
+        for conversation in conversations.iter().rev() {
+            let raw = match serde_json::to_string(conversation.as_ref()) {
+                Ok(raw) => raw,
+                Err(e) => { crate::log_warn!("序列化聊天记录失败: {}", e); return; }
             };
+            bytes += raw.len() + usize::from(!chunks.is_empty());
+            if bytes > MAX_FILE_BYTES && !chunks.is_empty() { break; }
+            chunks.push(raw);
         }
+        chunks.reverse();
+        let raw = format!("[{}]", chunks.join(","));
         let tmp = self.path.with_extension("json.tmp");
         if let Err(e) = std::fs::write(&tmp, raw.as_bytes()) {
             crate::log_warn!("写入聊天记录失败: {}", e);
@@ -474,6 +497,20 @@ mod tests {
         // 不存在的会话没有上下文
         assert!(store.model_context("nope", 4).is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn late_turn_cannot_undo_delete_or_clear() {
+        let path = tmp_path("late-turn");
+        let store = ChatHistory::load(Some(path.clone()));
+        let generation = store.generation();
+        store.append_turn("a", turn("first", "saved"));
+        assert!(store.delete("a"));
+        store.finish_turn("a", turn("late", "ignored"), generation, true);
+        store.clear();
+        store.finish_turn("new", turn("pending", "ignored"), generation, false);
+        assert!(store.list().is_empty());
+        assert!(ChatHistory::load(Some(path)).list().is_empty());
     }
 
     #[test]
