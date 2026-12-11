@@ -340,12 +340,14 @@ stage_variant() {
 
     # 7) 源码目录：让每个变体目录都能单独构建
     mkdir -p "${dest}/src"
-    cp -a "${ROOT}/rust" "${ROOT}/web" "${ROOT}/tools" "${dest}/src/"
+    tar --exclude=rust/target --exclude=web/node_modules --exclude=tools/fnpack -cf - rust web tools |
+        tar -xf - -C "${dest}/src"
     cp -a "${ROOT}/build.sh" "${dest}/src/build.sh"
     cp -a "${ROOT}/manifest" "${dest}/src/manifest"
     rm -rf "${dest}/src/rust/target" "${dest}/src/web/node_modules"
+    (cd "${dest}/src/web" && node scripts/variant-bridge.mjs "${variant}")
     if [ "${variant}" = "plain" ]; then
-        rm -rf "${dest}/src/rust/src/ai" "${dest}/src/web/src/ai"
+        rm -rf "${dest}/src/rust/src/ai"
         python3 "${ROOT}/tools/strip-ai-source.py" "${dest}/src" ||
             fail "普通版源码剥离失败"
     fi
@@ -396,6 +398,10 @@ verify_variant_source_build() {
         arch="${HOST_ARCH}"
     fi
     build_arch "${arch}-unknown-linux-gnu" "${src}/rust"
+    (cd "${src}/web" && npm ci --include=dev --no-audit --no-fund --loglevel=error &&
+        npm run build && if [ "${variant}" = plain ]; then node scripts/postbuild.mjs --plain; else node scripts/postbuild.mjs; fi) ||
+        fail "${variant} 前端源码独立构建失败"
+    rm -rf "${src}/web/node_modules" "${src}/app"
     echo "  ${variant} 源码独立编译通过 ✔"
     rm -rf "${src}/rust/target"
 }
