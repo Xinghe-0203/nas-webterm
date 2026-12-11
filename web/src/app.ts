@@ -612,12 +612,14 @@ export class App {
     const oldSid = tab.session.sid;
     if (oldSid) {
       this.closingSids.add(oldSid);
-      window.setTimeout(() => this.closingSids.delete(oldSid), 5000);
+
     }
     tab.dotEl.classList.remove('on');
     tab.pid = null;
     this.updateStatusBar();
-    void tab.session.restart();
+    void tab.session.restart().finally(() => {
+      if (oldSid) window.setTimeout(() => this.closingSids.delete(oldSid), 5000);
+    });
     this.activate(index);
   }
 
