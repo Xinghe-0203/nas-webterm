@@ -60,6 +60,14 @@ pub struct HistoryCommand {
 pub enum HistoryBlock {
     /// 模型输出的一段文字。
     Text { text: String },
+    /// 模型的思考过程（DeepSeek / Kimi 等返回 reasoning_content 的模型）。
+    Thinking {
+        #[serde(default)]
+        text: String,
+        /// 思考耗时（秒），0 表示未知；只用于回显标题，不影响模型上下文。
+        #[serde(default)]
+        seconds: u64,
+    },
     /// 一次命令执行。
     Command { command: HistoryCommand },
 }
@@ -153,12 +161,15 @@ impl ChatHistory {
                         .iter()
                         .map(|b| match b {
                             HistoryBlock::Text { text } => text.len(),
+                            HistoryBlock::Thinking { text, .. } => text.len(),
                             HistoryBlock::Command { .. } => 0,
                         })
                         .sum::<usize>();
                 t.assistant = crate::ai::protocol::strip_protocol_tags(&t.assistant);
                 for b in t.blocks.iter_mut() {
                     if let HistoryBlock::Text { text } = b {
+                        *text = crate::ai::protocol::strip_protocol_tags(text);
+                    } else if let HistoryBlock::Thinking { text, .. } = b {
                         *text = crate::ai::protocol::strip_protocol_tags(text);
                     }
                 }
@@ -167,6 +178,7 @@ impl ChatHistory {
                         .iter()
                         .map(|b| match b {
                             HistoryBlock::Text { text } => text.len(),
+                            HistoryBlock::Thinking { text, .. } => text.len(),
                             HistoryBlock::Command { .. } => 0,
                         })
                         .sum::<usize>();

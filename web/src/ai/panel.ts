@@ -1,12 +1,9 @@
 /**
- * AI 聊天框（右下角浮动）。
+ * AI 聊天框（右下角悬浮窗）。
  *
- * 形态：像聊天软件的气泡，浮在终端上方，**不挤占终端宽度**。
- * —— 终端是主角，AI 是随时可以叫出来、也可以随手收起的辅助面板。
- *
- * 结构很克制：顶部只有状态点 + 三个玻璃按钮，没有标题、没有 logo；
- * 对话区直接铺在玻璃上；底部是真正的输入框（回车发送，Shift+Enter 换行）。
- * 命令仍是一张可折叠卡片：标题「AI 正在执行 · 命令」，展开看命令、目的与输出。
+ * 默认关闭，页面右下角只保留一个机器人小球；点开后才出现这块玻璃面板。
+ * 面板像聊天软件：助手消息带头像，思考过程做成和命令卡片一样的下拉卡片，
+ * 命令本身仍是一张可折叠卡片。
  *
  * 视觉尺寸（宽度/高度）可拖动左上角调整，记忆在 localStorage。
  */
@@ -57,6 +54,27 @@ const SIZE_KEY = 'nas-webterm.aiBubble';
 const MIN_W = 320;
 const MIN_H = 340;
 
+/** 助手头像 / 右下角入口共用的机器人图标。 */
+const ROBOT_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">' +
+  '<path d="M12 4v2.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+  '<circle cx="12" cy="3.4" r="1" fill="currentColor"/>' +
+  '<rect x="4.8" y="7" width="14.4" height="11.5" rx="3.8" fill="none" stroke="currentColor" stroke-width="1.5"/>' +
+  '<circle cx="9.1" cy="11.7" r="1.25" fill="currentColor"/>' +
+  '<circle cx="14.9" cy="11.7" r="1.25" fill="currentColor"/>' +
+  '<path d="M9.4 15.2h5.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+  '</svg>';
+
+interface ThinkView {
+  card: HTMLElement;
+  body: HTMLElement;
+  state: HTMLElement;
+  head: HTMLButtonElement;
+  textEl: HTMLElement;
+  waitEl: HTMLElement;
+  text: string;
+}
+
 const STATUS_TEXT: Record<Status, string> = {
   idle: '待命',
   thinking: '思考中',
@@ -96,13 +114,15 @@ export class AiPanel {
   private stick = true;
   /** 「跳到最新」提示：不跟随的时候露出来 */
   private jumpEl: HTMLButtonElement;
+  /** 每一步的思考卡片（step → 卡片） */
+  private thinks = new Map<number, ThinkView>();
 
   constructor(root: HTMLElement) {
     this.root = root;
     this.root.classList.add('ai-bubble');
     this.root.replaceChildren();
 
-    // 左上角拖拽调整大小（锚定右下角，所以拖左上角最自然）
+    // 左上角拖拽调整宽度；窄屏下同时调整高度（锚定右侧，所以拖左上角最自然）
     const grip = document.createElement('div');
     grip.className = 'ai-grip';
     grip.title = '拖动调整大小';
@@ -160,7 +180,7 @@ export class AiPanel {
     this.input.className = 'ai-input';
     this.input.rows = 1;
     this.input.spellcheck = false;
-    this.input.placeholder = '在下方输入，或直接在终端里说中文…';
+    this.input.placeholder = '给 AI 发消息：Enter 发送，Shift+Enter 换行';
     this.input.setAttribute('aria-label', '给 AI 发消息');
     this.sendBtn = this.sendButton();
     this.stopBtn = this.stopButton();
@@ -243,6 +263,10 @@ export class AiPanel {
             this.appendMarkdown(safe);
             this.endAssistant();
           }
+        } else if (block.type === 'thinking') {
+          // 历史里的思考过程与实时展示同形：默认收起，点标题展开。
+          const text = stripProtocolTags(String(block.text ?? ''));
+          if (text.trim()) this.addHistoryThinking(text, Number(block.seconds ?? 0));
         } else if (block.command?.command) {
           // 命令卡片要有命令本体；旧数据 / 损坏文件里的空块直接跳过
           this.addHistoryCommand(block.command, stepIndex);
@@ -252,6 +276,163 @@ export class AiPanel {
     }
     this.setStatus('idle');
     this.scrollToEnd();
+  }
+
+  /** 开始一步「思考过程」。同一步重复收到事件时复用原卡片。 */
+  startThinking(step: number): void {
+    if (this.thinks.has(step)) return;
+    this.ensureThread();
+    this.endAssistant();
+    this.setStatus('thinking');
+
+    const card = document.createElement('article');
+    card.className = 'ai-think';
+    card.dataset.state = 'running';
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'ai-think-head';
+    head.setAttribute('aria-expanded', 'true');
+
+    const badge = document.createElement('span');
+    badge.className = 'ai-think-badge';
+    badge.textContent = '✦';
+
+    const label = document.createElement('span');
+    label.className = 'ai-think-label';
+    label.textContent = '思考过程';
+
+    const state = document.createElement('span');
+    state.className = 'ai-think-state';
+    state.textContent = '思考中';
+
+    const chevron = document.createElement('span');
+    chevron.className = 'ai-step-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.innerHTML =
+      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    head.append(badge, label, state, chevron);
+
+    const body = document.createElement('div');
+    body.className = 'ai-think-body';
+    const waitEl = document.createElement('p');
+    waitEl.className = 'ai-think-wait';
+    waitEl.textContent = '正在思考…';
+    const textEl = document.createElement('div');
+    textEl.className = 'ai-think-text';
+    textEl.hidden = true;
+    body.append(waitEl, textEl);
+
+    head.addEventListener('click', () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      head.setAttribute('aria-expanded', String(open));
+      if (!body.hidden) {
+        this.setOpenCard(card);
+        this.keepCardVisible(card);
+      } else {
+        this.clearOpenCard(card);
+      }
+    });
+
+    card.append(head, body);
+    this.thread.append(card);
+    this.thinks.set(step, { card, body, state, head, textEl, waitEl, text: '' });
+    this.collapseOpenCard();
+    this.setOpenCard(card);
+    this.scrollToEnd();
+  }
+
+  /** 追加思考过程文本。 */
+  appendThinking(step: number, delta: string): void {
+    if (!delta) return;
+    if (!this.thinks.has(step)) this.startThinking(step);
+    const view = this.thinks.get(step);
+    if (!view) return;
+    view.text += delta;
+    view.waitEl.hidden = true;
+    view.textEl.hidden = false;
+    view.textEl.textContent = view.text;
+    // 思考内容超过卡片高度时，始终把最新一行留在可视区。
+    view.textEl.scrollTop = view.textEl.scrollHeight;
+    this.keepCardVisible(view.card);
+    this.maybeScrollToEnd();
+  }
+
+  /** 结束一步思考：有内容就收起成下拉卡，没内容（模型没返回思维链）就移除。 */
+  endThinking(step: number, seconds = 0): void {
+    const view = this.thinks.get(step);
+    if (!view) return;
+    this.thinks.delete(step);
+    if (!view.text.trim()) {
+      view.card.remove();
+      this.clearOpenCard(view.card);
+      return;
+    }
+    view.card.dataset.state = 'done';
+    view.state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
+    view.body.hidden = true;
+    view.head.setAttribute('aria-expanded', 'false');
+    this.clearOpenCard(view.card);
+  }
+
+  /** 任务结束 / 出错时收掉所有还挂着的思考卡。 */
+  endAllThinking(): void {
+    for (const [step] of this.thinks) this.endThinking(step);
+    this.thinks.clear();
+  }
+
+  /** 历史回显：一张默认收起的思考卡。 */
+  private addHistoryThinking(text: string, seconds: number): void {
+    this.ensureThread();
+    this.endAssistant();
+
+    const card = document.createElement('article');
+    card.className = 'ai-think';
+    card.dataset.state = 'done';
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'ai-think-head';
+    head.setAttribute('aria-expanded', 'false');
+
+    const badge = document.createElement('span');
+    badge.className = 'ai-think-badge';
+    badge.textContent = '✦';
+
+    const label = document.createElement('span');
+    label.className = 'ai-think-label';
+    label.textContent = '思考过程';
+
+    const state = document.createElement('span');
+    state.className = 'ai-think-state';
+    state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
+
+    const chevron = document.createElement('span');
+    chevron.className = 'ai-step-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.innerHTML =
+      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    head.append(badge, label, state, chevron);
+
+    const body = document.createElement('div');
+    body.className = 'ai-think-body';
+    body.hidden = true;
+    const textEl = document.createElement('div');
+    textEl.className = 'ai-think-text';
+    textEl.textContent = text;
+    body.append(textEl);
+
+    head.addEventListener('click', () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      head.setAttribute('aria-expanded', String(open));
+    });
+
+    card.append(head, body);
+    this.thread.append(card);
   }
 
   /** 历史会话里的命令卡片：只读，不出现「执行 / 编辑 / 跳过」。 */
@@ -349,6 +530,11 @@ export class AiPanel {
 
   setVisible(visible: boolean): void {
     this.root.hidden = !visible;
+    if (visible && this.stick) {
+      // 历史回显是在隐藏状态下完成的：display:none 时无法计算 scrollHeight，
+      // 必须等面板真正显示后再贴一次底。
+      this.scrollToEnd();
+    }
   }
 
   get visible(): boolean {
@@ -379,6 +565,12 @@ export class AiPanel {
   reset(): void {
     this.assistantEl = null;
     this.assistantRaw = '';
+    if (this.renderTimer) {
+      window.clearTimeout(this.renderTimer);
+      this.renderTimer = 0;
+    }
+    this.renderDirty = false;
+    this.thinks.clear();
     this.thread.replaceChildren();
     this.renderEmpty();
     this.setStatus('idle');
@@ -406,9 +598,12 @@ export class AiPanel {
     this.assistantRaw = '';
     const el = document.createElement('article');
     el.className = 'ai-msg ai-msg-assistant';
+    const avatar = document.createElement('div');
+    avatar.className = 'ai-avatar';
+    avatar.innerHTML = ROBOT_SVG;
     const body = document.createElement('div');
     body.className = 'ai-md';
-    el.append(body);
+    el.append(avatar, body);
     this.thread.append(el);
     this.assistantEl = body;
     this.maybeScrollToEnd();
@@ -695,6 +890,7 @@ export class AiPanel {
   /** 任务结束（成功或失败）时把状态收回待命。 */
   finish(status: 'idle' | 'error' = 'idle'): void {
     this.endAssistant();
+    this.endAllThinking();
     this.setStatus(status);
   }
 
@@ -733,7 +929,7 @@ export class AiPanel {
     this.input.placeholder = busy
       ? 'AI 正在处理上一条请求…'
       : this.ready
-        ? '在下方输入，或直接在终端里说中文…'
+        ? '给 AI 发消息：Enter 发送，Shift+Enter 换行'
         : '尚未配置模型，先打开设置';
     this.root.dataset.busy = busy ? '1' : '0';
   }
@@ -909,7 +1105,7 @@ export class AiPanel {
     wrap.className = 'ai-empty';
     const line = document.createElement('p');
     if (this.ready) {
-      line.textContent = '在下方输入，或直接在终端里说中文。';
+      line.textContent = '在下方输入问题，Enter 发送。';
       wrap.append(line);
     } else {
       line.textContent = '还没有配置模型。';
@@ -971,8 +1167,8 @@ export class AiPanel {
     const prev = this.openCard;
     this.openCard = null;
     if (!prev) return;
-    const head = prev.querySelector<HTMLButtonElement>('.ai-step-head');
-    const body = prev.querySelector<HTMLElement>('.ai-step-body');
+    const head = prev.querySelector<HTMLButtonElement>('.ai-step-head, .ai-think-head');
+    const body = prev.querySelector<HTMLElement>('.ai-step-body, .ai-think-body');
     if (head && body && !body.hidden) {
       body.hidden = true;
       head.setAttribute('aria-expanded', 'false');
@@ -1028,6 +1224,11 @@ export class AiPanel {
   private scrollToEnd(): void {
     this.thread.scrollTop = this.thread.scrollHeight;
     this.stick = true;
+    // 历史回显是一次性插入的：字体/表格布局可能在这一帧之后才稳定，
+    // 再贴一次底，保证最后一段结论完整露出来。
+    window.requestAnimationFrame(() => {
+      if (this.stick) this.thread.scrollTop = this.thread.scrollHeight;
+    });
   }
 }
 

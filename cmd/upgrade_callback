@@ -10,15 +10,19 @@ mkdir -p "${PKG_VAR}" 2>/dev/null
 rm -f "${PKG_DEST}/app.sock" "${PKG_VAR}/webterm.pid" 2>/dev/null
 
 log_line() {
-    printf '[%s] [upgrade] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "${PKG_VAR}/info.log" 2>/dev/null
+    local msg="$*"
+    msg="${msg//$'\n'/\\n}"
+    msg="${msg//$'\r'/\\r}"
+    msg="${msg//$'\t'/\\t}"
+    printf '[%s] [upgrade] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${msg:0:4096}" >> "${PKG_VAR}/info.log" 2>/dev/null
 }
 
 # 两个升级选项作为一次更新保存。写入失败时保留原文件并向应用中心报错。
 rules=()
-case "${wizard_clear_startup:-true}" in
+case "${wizard_clear_startup:-false}" in
     true | True | TRUE | 1 | yes) rules+=(-e 's/^STARTUP_COMMAND=.*/STARTUP_COMMAND=/') ;;
 esac
-case "${wizard_keep_sessions:-true}" in
+case "${wizard_keep_sessions:-false}" in
     true | True | TRUE | 1 | yes) rules+=(-e 's/^IDLE_MINUTES=.*/IDLE_MINUTES=0/') ;;
 esac
 if [ -e "${SETTINGS}" ] && [ "${#rules[@]}" -gt 0 ]; then

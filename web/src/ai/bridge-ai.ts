@@ -79,7 +79,7 @@ export class AiBridgeImpl implements AiBridge {
   async init(): Promise<void> {
     const { base, getSid, sendRaw, onBlocked, panelRoot, settingsEl, onState } = this.deps;
 
-    document.getElementById('toggle-assistant')?.addEventListener('click', () => this.toggle());
+    document.getElementById('ai-launcher')?.addEventListener('click', () => this.toggle());
     this.panel.bindHeader(
       () => this.reset(),
       () => this.openSettings(),
@@ -101,7 +101,10 @@ export class AiBridgeImpl implements AiBridge {
       openSettings: () => this.openSettings(),
       onBlocked,
       ensureVisible: () => this.setVisible(true),
-      onState,
+      onState: (state) => {
+        this.setLauncherState(state);
+        onState(state);
+      },
       panel: this.panel,
     });
 
@@ -127,20 +130,22 @@ export class AiBridgeImpl implements AiBridge {
     this.deps.onState('idle');
   }
 
-  setVisible(visible: boolean, remember = true): void {
-    const button = document.getElementById('toggle-assistant');
+  setVisible(visible: boolean): void {
+    const launcher = document.getElementById('ai-launcher');
     const returnFocus = !visible && this.deps.panelRoot.contains(document.activeElement);
     this.panel.setVisible(visible);
-    button?.setAttribute('aria-expanded', String(visible));
-    if (returnFocus) button?.focus();
-    if (remember) {
-      try {
-        localStorage.setItem('nas-webterm.dock', visible ? '1' : '0');
-      } catch {
-        /* 隐私模式下不可用 */
-      }
+    if (launcher) {
+      launcher.hidden = visible;
+      launcher.setAttribute('aria-expanded', String(visible));
     }
     if (visible) this.panel.focusInput();
+    else if (returnFocus) launcher?.focus();
+  }
+
+  /** 右下角小球在任务运行时亮一个呼吸点。 */
+  private setLauncherState(state: 'idle' | 'running'): void {
+    const launcher = document.getElementById('ai-launcher');
+    if (launcher) launcher.dataset.state = state;
   }
 
   toggle(): void {

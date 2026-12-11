@@ -210,10 +210,13 @@ check(
 );
 
 // ---- 3) 带正确的 afterSeq 接回不会重复 ----
+// 第二次连接已经消费到新的序号；如果仍用第一次的 lastSeq，
+// 服务端会把第二次已经处理过的事件再补发一遍，那不是重复 bug。
+const latestSeq = second.ids.length ? second.ids[second.ids.length - 1] : lastSeq;
 const again = await fetch(`${BASE}api/ai/agent/resume`, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ runId, afterSeq: lastSeq }),
+  body: JSON.stringify({ runId, afterSeq: latestSeq }),
 });
 const dup = await readStream(again);
 const dupTypes = dup.events.map((e) => e.type);

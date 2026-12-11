@@ -280,6 +280,9 @@ async fn ai_history_clear(State(state): State<Arc<AppState>>) -> Response {
 ///
 /// 事件类型：
 /// - `{"type":"start","runId":...}`
+/// - `{"type":"thinking_start","step":N}`  模型开始一轮思考
+/// - `{"type":"thinking","step":N,"text":"..."}` 思考过程增量（有 reasoning_content 时）
+/// - `{"type":"thinking_end","step":N,"seconds":N}` 思考结束
 /// - `{"type":"md","text":"..."}`          流式 Markdown 片段
 /// - `{"type":"command","command":...,
 ///    "purpose":...,"danger":...,"reason":...,"auto":bool}` 命令卡片
@@ -603,7 +606,11 @@ async fn ai_agent_decide(
         if let Some(cmd) = payload.command.as_deref() {
             let v = crate::ai::classify_for_exec(cmd);
             if v.danger {
-                crate::log_warn!("agent 高危命令执行：{}（{}）", cmd, v.reason);
+                crate::log_warn!(
+                    "agent 高危命令执行：{}（{}）",
+                    crate::log::preview(&cmd, 120),
+                    crate::log::preview(&v.reason, 120)
+                );
             }
         }
     }

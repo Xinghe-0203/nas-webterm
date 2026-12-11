@@ -204,7 +204,8 @@ export class AgentRunner {
 
     const { panel } = this.hooks;
     panel.addUser(text);
-    panel.startAssistant();
+    // 不要预先造一个空的助手气泡：思考阶段会先插入「思考过程」卡片，
+    // 空气泡会留下一个只有头像的空白消息。正文到达时 appendMarkdown 会懒创建。
     panel.setStatus('thinking');
 
     try {
@@ -371,6 +372,9 @@ export class AgentRunner {
     if (type === 'md') {
       const delta = String(ev.text ?? '');
       if (!delta) return;
+      // 思考结束、正文开始流式输出：顶部状态从「思考中」切到「回复中」，
+      // 用户一眼能分清模型是在想还是在作答。
+      panel.setStatus('thinking', '回复中');
       this.acc += delta;
       // 工具标签（<execute_command>…</execute_command>）是协议，不显示给用户
       const safe = this.filter.push(delta);
@@ -379,6 +383,21 @@ export class AgentRunner {
         panel.startAssistant();
         panel.appendMarkdown(safe);
       }
+      return;
+    }
+
+    if (type === 'thinking_start') {
+      panel.startThinking(Number(ev.step ?? 0));
+      return;
+    }
+
+    if (type === 'thinking') {
+      panel.appendThinking(Number(ev.step ?? 0), String(ev.text ?? ''));
+      return;
+    }
+
+    if (type === 'thinking_end') {
+      panel.endThinking(Number(ev.step ?? 0), Number(ev.seconds ?? 0));
       return;
     }
 
@@ -459,6 +478,7 @@ export class AgentRunner {
 
     if (type === 'error') {
       panel.endAssistant();
+      panel.endAllThinking();
       panel.addNotice(String(ev.error ?? '未知错误'), 'error');
       return;
     }
@@ -468,6 +488,7 @@ export class AgentRunner {
       // 只处理第一条：否则助手回复会被重复推进历史、卡片被重复标记。
       if (this.sawDone) return;
       this.sawDone = true;
+      panel.endAllThinking();
       // 本地历史只存**用户看到的内容**。服务端发来的 done.text 是原始输出
       // （含 <execute_command> 协议标签），存进去会让下一轮的对话上下文
       // 和界面不一致；服务端本来也会用自己保存的历史，这里只是兜底。

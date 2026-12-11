@@ -9,7 +9,7 @@
 > 这个项目有两个版本，**同一个仓库**：
 >
 > - **普通版** `nas-webterm`：只有终端，源码里没有任何 AI 代码。
-> - **AI 版** `nas-webterm-ai`：终端 + 右下角 AI 助手（对话、执行命令、聊天记录）。
+> - **AI 版** `nas-webterm-ai`：终端 + 右下角悬浮的 AI 助手（点机器人小球打开，支持对话、思考过程、执行命令、聊天记录）。
 >
 > 两个版本的 appname 不同，可以同时装在一台 NAS 上。
 
@@ -24,8 +24,8 @@
 1. 从 [Releases](https://github.com/Xinghe-0203/nas-webterm/releases) 下载最新的 `.fpk`；
    也可以自己构建（见第 6 节，产物在 `dist/`）。两个版本任选一个：
 
-   - 普通版：`nas-webterm-1.2.6.fpk`
-   - AI 版：`nas-webterm-ai-1.2.6.fpk`
+   - 普通版：`nas-webterm-1.2.7.fpk`
+   - AI 版：`nas-webterm-ai-1.2.7.fpk`
 
 2. 打开飞牛：**应用中心 → 我的应用 → 手动安装**，选对应的 `.fpk`。
 3. 安装向导直接点下一步（默认值即可）。
@@ -47,7 +47,7 @@
    - 接口地址：例如 `https://api.deepseek.com/v1`
    - API Key
    - 模型名：例如 `deepseek-chat`
-3. 保存，然后直接在右下角聊天框里说：
+3. 保存，然后点右下角机器人小球打开聊天窗，在里面说：
    - 「看看磁盘满了吗」
    - 「把 /tmp 里三天前的日志删掉」
    - 「装一下 htop」
@@ -101,7 +101,7 @@
 | --- | --- | --- |
 | appname | `nas-webterm` | `nas-webterm-ai` |
 | 终端 | ✅ | ✅ |
-| 右下角 AI 面板 | ❌ | ✅ |
+| 右下角 AI 悬浮窗 | ❌ | ✅ |
 | AI 代码 | 编译期完全不进二进制/包 | ✅ |
 | 适合 | 只要终端、不想带大模型配置 | 想让 AI 帮忙看机器/执行命令 |
 
@@ -172,6 +172,7 @@ curl -s --unix-socket /var/apps/nas-webterm-ai/app.sock \
 | AI 命令执行了但终端没变化 | 命令写进当前标签页的 PTY，切到该标签页看，或展开命令卡片看输出 |
 | AI 任务中途断了 | 手机切后台 / 网络抖动导致。1.2.6 起会自动重连续上，输出不丢；宽限期 120 秒内回来都能接上 |
 | 升级后应用打不开 | 用 **应用中心 → 手动安装** 覆盖安装，不要用脚本直接 stop/start |
+| 启动日志出现 `GLIBC_2.39 weak version not found` | 安装包是在更新系统上构建的；换 1.2.7+ 官方包（构建脚本已拦截高于 glibc 2.34 的产物） |
 | 中文显示方块 | NAS 缺中文字体；浏览器侧问题，装 `fonts-wqy-zenhei` 可解决 |
 
 ---
@@ -221,12 +222,14 @@ nas-webterm/
 测试：
 
 ```bash
-cd rust && cargo test                        # 后端单测（93 项）
+cd rust && cargo test                        # 后端单测（101 项）
 node tools/verify-ai-history.mjs --url ...   # 聊天记录 22 项
-node tools/verify-ai-history-ui.mjs --url ...# 聊天记录界面 22 项
+node tools/verify-ai-history-ui.mjs --url ...# 聊天记录界面 25 项
 node tools/verify-ai-resume.mjs --url ...    # 断线重连 21 项
 node tools/verify-ai-resume-ui.mjs --url ... # 断线重连（浏览器）8 项
-bash tools/verify-env-ownership.sh          # 环境变量归属 5 项
+node tools/verify-ai-thinking.mjs --url ...  # 悬浮窗 / 思考过程 19 项（mock 需 --reasoning）
+bash tools/verify-env-ownership.sh          # 环境变量归属 6 项
+bash tools/verify-startup-config.sh         # 启动命令 / 升级默认值 回归
 ```
 
 更多测试脚本见 `tools/verify-*.mjs`，每个脚本开头都有用法说明。
@@ -245,8 +248,9 @@ bash tools/verify-env-ownership.sh          # 环境变量归属 5 项
 
 ## 8. 版本
 
-当前 **1.2.6**，主要更新：
+当前 **1.2.7**，主要更新：
 
+- 1.2.7：AI 助手改为右下角悬浮窗（默认收起，点机器人小球打开）；新增可展开的「思考过程」；修复聊天记录恢复丢失最终结论、日志换行污染；构建期检查 glibc 兼容性
 - 1.2.6：AI 任务断线自动重连（手机切后台不再丢输出）、协议标签不再污染聊天记录
 - 1.2.5：AI 聊天记录持久化、聊天记录面板、刷新自动恢复
 - 1.2.4：AI 命令执行可靠性（等命令真正结束、不重复循环）

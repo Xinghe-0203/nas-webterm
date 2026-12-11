@@ -88,5 +88,17 @@ else
     no "只有 PKGVAR 串了时也拒绝执行" "返回 ${rc}，本该拒绝"
 fi
 
+# 5) 路径里带通配符 → 仍是字面路径，不能靠 glob 展开冒充本应用
+out="$(TRIM_APPDEST=/vol2/@appcenter/nas-webterm-ai \
+       TRIM_PKGVAR='/vol2/@appdata/nas-webterm*' \
+       TRIM_PKGHOME=/vol2/@apphome/nas-webterm-ai \
+       bash "${MAIN}" status 2>&1)"
+rc=$?
+if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 3 ]; then
+    ok "通配符路径不会被展开冒充本应用（返回 ${rc}）"
+else
+    no "通配符路径不会被展开冒充本应用" "返回 ${rc}，本该拒绝"
+fi
+
 printf '\n结果：%d/%d 通过\n' "$((checks - failed))" "${checks}"
 [ "${failed}" -eq 0 ] || exit 1

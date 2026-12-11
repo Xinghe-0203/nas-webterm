@@ -36,7 +36,7 @@ find_official() {
     for candidate in \
         "${SKILL_DIR:-}/scripts/verify-fpk.sh" \
         "${ROOT}/.zcode/skills/fnos-fpk-app/scripts/verify-fpk.sh" \
-        "${HOME}/.agents/skills/fnos-fpk-app/scripts/verify-fpk.sh" \
+        "${HOME:-}/.agents/skills/fnos-fpk-app/scripts/verify-fpk.sh" \
         "/vol2/1000/Code/AgentWorkspace/.zcode/skills/fnos-fpk-app/scripts/verify-fpk.sh"; do
         if [ -n "${candidate}" ] && [ -f "${candidate}" ]; then
             printf '%s' "${candidate}"
@@ -98,6 +98,17 @@ if [ -f "${TMP_DIR}/x/app.tgz" ]; then
                 *${want}*) ok "server/nas-webterm-${arch} 架构正确" "${desc%% *}" ;;
                 *) bad "server/nas-webterm-${arch} 架构正确" "${desc}" ;;
             esac
+        fi
+        # fnOS 基于 Debian 12 / glibc 2.36；要求更高版本会导致启动日志里
+        # 出现 “weak version not found”，进程/线程相关功能不保证正常。
+        required="$(LC_ALL=C grep -aoE 'GLIBC_[0-9]+(\.[0-9]+)+' "${bin}" 2>/dev/null |
+            sort -V | tail -n1 || true)"
+        if [ -z "${required}" ]; then
+            skip "server/nas-webterm-${arch} glibc 兼容" "（未读到 GLIBC 版本）"
+        elif [ "$(printf '%s\n' 2.34 "${required#GLIBC_}" | sort -V | tail -n1)" = "2.34" ]; then
+            ok "server/nas-webterm-${arch} 不高于 glibc 2.34" "${required}"
+        else
+            bad "server/nas-webterm-${arch} 不高于 glibc 2.34" "需要 ${required}"
         fi
     done
 

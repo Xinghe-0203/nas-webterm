@@ -17,26 +17,35 @@
 .ai-send:focus-visible,
 .ai-stop:focus-visible,
 .ai-input:focus-visible,
-.ai-step-head:focus-visible {
+.ai-step-head:focus-visible,
+.ai-think-head:focus-visible {
   outline: 2px solid var(--amber);
   outline-offset: 1px;
 }
 
 
 /* ==========================================================================
-   AI 聊天框（右下角浮动）
+   AI 聊天框（右下角悬浮）
    ========================================================================== */
 
 .ai-bubble {
-  position: relative;
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30;
   display: flex;
   flex-direction: column;
-  flex: 0 0 auto;
-  width: clamp(300px, var(--bubble-w), 48%);
-  max-width: 48%;
+  width: clamp(320px, var(--bubble-w), 680px);
+  max-width: calc(100% - 32px);
+  height: clamp(340px, var(--bubble-h), 760px);
+  max-height: calc(100% - 32px);
   min-height: 0;
-  border-left: 1px solid var(--bubble-line);
-  background: var(--term-bg);
+  border: 1px solid var(--bubble-line);
+  border-radius: var(--r-lg);
+  background: var(--bubble);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-float);
   overflow: hidden;
   animation: bubble-in 0.18s cubic-bezier(0.2, 0.8, 0.3, 1) both;
 }
@@ -49,6 +58,64 @@
 
 .ai-bubble.resizing {
   transition: none;
+}
+
+
+/* 右下角的机器人小球：面板关闭时是唯一入口 */
+.ai-launcher {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 1px solid var(--bubble-line);
+  border-radius: 50%;
+  background: var(--bubble);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  color: var(--amber);
+  box-shadow: var(--shadow-float);
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+
+.ai-launcher:hover {
+  transform: translateY(-2px);
+  background: var(--glass-hover);
+}
+
+
+.ai-launcher:active {
+  transform: scale(0.94);
+}
+
+
+.ai-launcher[hidden] {
+  display: none;
+}
+
+
+.ai-launcher-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mint);
+  opacity: 0;
+}
+
+
+.ai-launcher[data-state="running"] .ai-launcher-dot {
+  opacity: 1;
+  background: var(--amber);
+  animation: dot-pulse 1.2s ease-in-out infinite;
 }
 
 
@@ -181,7 +248,8 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 0 14px 10px;
+  /* 底部留出余量：最后一行不会被输入框边缘贴住 / 截断 */
+  padding: 0 14px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -250,6 +318,34 @@
 
 .ai-msg-assistant {
   align-self: stretch;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+
+/* 助手头像：和右下角入口同一个小机器人 */
+.ai-avatar {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border: 1px solid var(--glass-line);
+  border-radius: 50%;
+  background: var(--glass);
+  color: var(--amber);
+}
+
+
+.ai-msg-assistant .ai-md {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-md);
+  background: var(--glass);
 }
 
 
@@ -372,6 +468,115 @@ html[data-theme="light"] .ai-md .md-code {
 
 .ai-md a:hover {
   text-decoration: underline;
+}
+
+
+/* ---- 思考过程卡片（与命令卡片同一种下拉形态） ---- */
+
+.ai-think {
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-md);
+  background: var(--glass);
+  clip-path: inset(0 round var(--r-md));
+}
+
+
+.ai-think[data-state="running"] {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+
+
+.ai-think-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  background: var(--surface);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+
+.ai-think-head:hover {
+  background: var(--surface-2);
+}
+
+
+.ai-think-badge {
+  flex: 0 0 auto;
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1;
+}
+
+
+.ai-think-label {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--muted);
+}
+
+
+.ai-think[data-state="running"] .ai-think-label {
+  color: var(--amber);
+}
+
+
+.ai-think-state {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+
+.ai-think-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--glass-line);
+}
+
+
+.ai-think-body[hidden] {
+  display: none;
+}
+
+
+.ai-think-text {
+  max-height: 260px;
+  overflow-y: auto;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  scrollbar-width: thin;
+}
+
+
+.ai-think-text[hidden] {
+  display: none;
+}
+
+
+.ai-think-wait {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--faint);
+  animation: dot-pulse 1.4s ease-in-out infinite;
 }
 
 
@@ -1226,13 +1431,19 @@ html[data-theme="light"] .ai-send:hover {
 
 /* 窄屏：气泡变成贴底的整宽面板 */
 @media (max-width: 720px) {
-  .workspace { flex-direction: column; }
   .ai-bubble {
-    width: 100%;
-    max-width: none;
-    height: min(54%, var(--bubble-h));
-    border-left: 0;
-    border-top: 1px solid var(--bubble-line);
+    right: 8px;
+    bottom: 8px;
+    width: calc(100% - 16px);
+    max-width: calc(100% - 16px);
+    height: min(68%, var(--bubble-h));
+    max-height: calc(100% - 16px);
+  }
+  .ai-launcher {
+    right: 12px;
+    bottom: 12px;
+    width: 44px;
+    height: 44px;
   }
 }
 

@@ -33,6 +33,15 @@ umask 022
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd "${ROOT}"
 
+# 非交互 / CI 环境可能没有 HOME，而 cargo、npm 与浏览器验证都需要一个
+# 可写目录。优先取账号的真实 home，取不到再回退到工程根目录，
+# 避免 set -u 下直接退出。
+if [ -z "${HOME:-}" ]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+    [ -n "${HOME}" ] || HOME="${ROOT}"
+fi
+export HOME
+
 RUN_SMOKE=1
 RUN_BROWSER=0
 ARCHS="both"
@@ -227,6 +236,25 @@ build_arch() {
     fi
 }
 
+# 1.2.6 官方包要求 GLIBC_2.34，这是已知能覆盖 fnOS 各版本的基线。
+# 发布包如果在新系统上编译，可能引用 GLIBC_2.39 之类的新符号：安装后
+# 动态加载器会打印 “weak version not found”，服务虽然偶尔还能启动，
+# 进程/线程相关功能却不可靠。这里在编译后、打包前直接拦下。
+GLIBC_MAX="2.34"
+
+check_glibc_compat() {
+    local bin="$1" required
+    required="$(LC_ALL=C grep -aoE 'GLIBC_[0-9]+(\.[0-9]+)+' "${bin}" 2>/dev/null |
+        sort -V | tail -n1 || true)"
+    if [ -z "${required}" ]; then
+        return 0
+    fi
+    if [ "$(printf '%s\n' "${GLIBC_MAX}" "${required#GLIBC_}" | sort -V | tail -n1)" != "${GLIBC_MAX}" ]; then
+        fail "$(basename "${bin}") 需要 ${required}，超过 fnOS 的 glibc ${GLIBC_MAX}。请用 fnOS / Debian 12 环境构建，或使用更旧的工具链"
+    fi
+    echo "  → glibc 要求 ${required}（≤ ${GLIBC_MAX}）"
+}
+
 # 编译某个变体的某个架构，并复制到目标目录
 # build_variant_arch <变体> <架构>
 build_variant_arch() {
@@ -248,6 +276,7 @@ build_variant_arch() {
     mkdir -p "${dest}"
     cp "${bin}" "${dest}/nas-webterm-${arch}"
     chmod 755 "${dest}/nas-webterm-${arch}"
+    check_glibc_compat "${bin}"
     echo "  → ${dest}/nas-webterm-${arch}  $(du -h "${dest}/nas-webterm-${arch}" | awk '{print $1}')"
 }
 
@@ -491,7 +520,7 @@ if [ "${RUN_BROWSER}" -eq 1 ]; then
             AI_TEST_PORT="${AI_TEST_PORT:-18096}"
             AI_TEST_DIR="$(mktemp -d)"
             AI_MOCK_PORT="${AI_MOCK_PORT:-18097}"
-            "${NODE_BIN}" "${ROOT}/tools/mock-ai.mjs" --port "${AI_MOCK_PORT}" >/dev/null 2>&1 &
+            "${NODE_BIN}" "${ROOT}/tools/mock-ai.mjs" --port "${AI_MOCK_PORT}" --reasoning >/dev/null 2>&1 &
             AI_MOCK_PID="$!"
             sleep 1
             "${ROOT}/dist/.bins/ai/nas-webterm-${HOST_ARCH}" \
@@ -519,6 +548,11 @@ if [ "${RUN_BROWSER}" -eq 1 ]; then
                 --url "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/" \
                 --screenshot "${ROOT}/docs/screenshots/ai-panel.png" ||
                 fail "AI 面板验证失败"
+
+            # 悬浮窗入口 / 思考过程下拉 / 历史恢复一致性
+            CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-ai-thinking.mjs" \
+                --url "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/" ||
+                fail "AI 思考过程验证失败"
 
             cleanup_browser_checks
             AI_TEST_PID=""

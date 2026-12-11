@@ -64,7 +64,7 @@ if (variant === 'plain') {
   let desc = getField(text, 'desc');
   // 开场介绍里去掉 AI 相关描述
   desc = desc.replace(
-    /，右侧可选 AI 助手（[^）]*）/,
+    /，(?:右侧|右下角)可选(?:悬浮)?\s*AI 助手（[^）]*）/,
     '',
   );
   // 去掉「5. AI 助手…」这一整条

@@ -141,7 +141,7 @@ async function connectTarget(port, url) {
 
     // 打开 AI 面板
     await cdp.eval('if (!window.__webterm__.aiVisible) window.__webterm__.toggleDock()');
-    await waitFor(cdp, "document.querySelector('.ai-input')?.placeholder?.includes('或直接')", 6000);
+    await waitFor(cdp, "document.querySelector('.ai-input')?.placeholder?.includes('Enter')", 6000);
 
     // ---- 1) 发一条消息，正常收完 ----
     await cdp.eval("document.querySelector('.ai-input').focus()");

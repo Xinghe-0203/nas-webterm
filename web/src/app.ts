@@ -131,9 +131,9 @@ export class App {
       onState: () => undefined,
     });
     await this.ai.init();
-    // AI 版默认展开面板（终端里已经不再拦截自然语言，面板是唯一入口）；
+    // AI 版默认收起面板，只在右下角留一个机器人入口；
     // 普通版的 bridge 是空实现，这里什么也不会发生。
-    this.ai.setVisible(this.ai.enabled, false);
+    this.ai.setVisible(false);
     this.updateClipboardNotice();
   }
 

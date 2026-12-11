@@ -71,13 +71,28 @@ fi
 cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
 [[ ! -e "${ARG_CAPTURE}" ]]
 
-# An upgrade can still preserve or explicitly clear the saved command.
+# 升级向导默认必须保留用户设置：没主动勾选「清空 / 永不回收」时，
+# 不能因为升级把 Issue #1 里填写的命令或会话回收时间悄悄改掉。
+for field in wizard_clear_startup wizard_keep_sessions; do
+    grep -A 2 "\"field\": \"${field}\"" "${ROOT}/wizard/upgrade" |
+        grep -q '"initValue": "false"' ||
+        { echo "upgrade wizard ${field} must default to false" >&2; exit 1; }
+done
+
+sed -i 's/^IDLE_MINUTES=.*/IDLE_MINUTES=33/' "${TRIM_PKGVAR}/settings.env"
+rm -f "${ARG_CAPTURE}"
+bash "${TMP}/cmd/upgrade_callback"
+expect_arg --startup-command "${saved_command}"
+expect_arg --idle-minutes 33
+
 rm -f "${ARG_CAPTURE}"
 wizard_clear_startup=false wizard_keep_sessions=false bash "${TMP}/cmd/upgrade_callback"
 expect_arg --startup-command "${saved_command}"
+expect_arg --idle-minutes 33
 
 rm -f "${ARG_CAPTURE}"
-wizard_clear_startup=true wizard_keep_sessions=false bash "${TMP}/cmd/upgrade_callback"
+wizard_clear_startup=true wizard_keep_sessions=true bash "${TMP}/cmd/upgrade_callback"
 expect_arg --startup-command ''
+expect_arg --idle-minutes 0
 
 printf 'Startup config: legacy values, fresh install, settings restart, upgrade keep/clear passed.\n'

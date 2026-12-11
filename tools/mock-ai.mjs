@@ -7,6 +7,7 @@
  *   node tools/mock-ai.mjs --port 18121 --style leak    # 标签与命令压成一行（最容易漏标签的写法）
  *   node tools/mock-ai.mjs --port 18121 --long          # 命令输出后再吐一大段长文本
  *   node tools/mock-ai.mjs --port 18121 --slow          # 给一条中途 sleep 2 的慢命令（验证等待）
+ *   node tools/mock-ai.mjs --port 18121 --reasoning     # 先流式返回 reasoning_content（验证思考过程）
  *
  * 剧本：第 1 轮给「说明 + 一条 df -h 命令」，第 2 轮（消息里已带命令输出）给结论；
  * `--long` 会在结论前塞进几十行，用来验证「展开的命令卡片不会被后续输出顶出屏幕」；
@@ -34,6 +35,7 @@ const PORT = Number(args.port || 18121);
 const STYLE = args.style === 'leak' ? 'leak' : 'multiline';
 const LONG = Boolean(args.long);
 const SLOW = Boolean(args.slow);
+const REASONING = Boolean(args.reasoning);
 
 const INTRO = SLOW
   ? '先跑一条会中途停顿的命令，验证 agent 会等它真正结束。\n\n'
@@ -93,11 +95,21 @@ const server = http.createServer((req, res) => {
     // agent 回灌命令输出时用的措辞（1.2.4 起带上了退出码和「已执行结束」）
     const hasOutput = last.includes('执行输出') || last.includes('已执行结束');
 
-    const script = hasOutput
+    const content = hasOutput
       ? slices(SLOW ? SLOW_CONCLUSION : SECOND_BODY, 7)
       : STYLE === 'leak'
         ? slices(INTRO + TAG_SINGLE_LINE, 9)
         : slices(INTRO + TAG_MULTILINE, 11);
+    const script = [];
+    if (REASONING) {
+      const thinking = hasOutput
+        ? '命令输出已经回来。\n先核对关键数字，再给出结论。'
+        : '用户想了解磁盘情况。\n先看整体使用率，再判断是否需要清理。';
+      for (const text of slices(thinking, 7)) script.push({ reasoning: text });
+      // 留一点停顿，让界面测试能稳定看到「思考卡展开」的中间状态。
+      script.push({ wait: 600 });
+    }
+    for (const text of content) script.push({ content: text });
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -105,17 +117,29 @@ const server = http.createServer((req, res) => {
       Connection: 'keep-alive',
     });
     let i = 0;
+    let paused = false;
     const timer = setInterval(() => {
+      if (paused) return;
       if (i >= script.length) {
         clearInterval(timer);
         res.write('data: [DONE]\n\n');
         res.end();
         return;
       }
+      const chunk = script[i];
+      if (chunk.wait) {
+        paused = true;
+        i += 1;
+        setTimeout(() => { paused = false; }, chunk.wait);
+        return;
+      }
+      const delta = chunk.reasoning !== undefined
+        ? { reasoning_content: chunk.reasoning }
+        : { content: chunk.content };
       const payload = {
         id: 'mock',
         object: 'chat.completion.chunk',
-        choices: [{ index: 0, delta: { content: script[i] }, finish_reason: null }],
+        choices: [{ index: 0, delta, finish_reason: null }],
       };
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
       i += 1;
@@ -125,6 +149,6 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(
-    `mock AI listening on http://127.0.0.1:${PORT}/v1 (style=${STYLE}${SLOW ? ', slow' : ''})`,
+    `mock AI listening on http://127.0.0.1:${PORT}/v1 (style=${STYLE}${SLOW ? ', slow' : ''}${REASONING ? ', reasoning' : ''})`,
   );
 });

@@ -890,6 +890,8 @@ fn write_curl_conf(cfg: &AiConfig, url: &str) -> Result<PathBuf, String> {
 pub struct StreamDelta {
     /// 增量文本
     pub text: String,
+    /// 增量思考过程（DeepSeek/Kimi 的 reasoning_content 等字段）
+    pub reasoning: String,
     /// 是否收到结束标记
     pub done: bool,
     /// 服务端在流里返回的错误
@@ -922,8 +924,21 @@ pub fn parse_sse_line(line: &str) -> Option<StreamDelta> {
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
+    // 不同兼容接口的字段名不一样：DeepSeek/Kimi 用 reasoning_content，
+    // 也见过 reasoning / thinking。都按字符串处理，拿不到就当没有。
+    let reasoning = ["reasoning_content", "reasoning", "thinking"]
+        .iter()
+        .find_map(|key| {
+            value
+                .pointer(&format!("/choices/0/delta/{key}"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
     Some(StreamDelta {
         text,
+        reasoning,
         done: false,
         error: None,
     })
@@ -1896,6 +1911,21 @@ mod tests {
         let done = parse_sse_line("data: [DONE]").unwrap();
         assert!(done.done);
         assert!(parse_sse_line("event: ping").is_none());
+    }
+
+    #[test]
+    fn parses_reasoning_content() {
+        let d = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"先确认磁盘","content":""}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(d.reasoning, "先确认磁盘");
+        assert!(d.text.is_empty());
+        let d = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"reasoning":"换一个字段名"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(d.reasoning, "换一个字段名");
     }
 
     #[test]

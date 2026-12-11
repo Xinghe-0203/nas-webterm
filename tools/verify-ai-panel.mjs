@@ -170,10 +170,16 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     );
     check('顶栏与聊天框里都不再有 AI 图标/标题', noTopAi === true);
 
-    // AI 版默认展开面板（终端不再是入口）。先收起，验证终端输入不会把它弹开。
-    await cdp.eval('if (window.__webterm__.aiVisible) window.__webterm__.toggleDock()');
-    await sleep(400);
-    check('面板可以收起', (await cdp.eval('window.__webterm__.aiVisible')) === false);
+    // AI 版默认收起：右下角只留机器人小球，终端输入不会把面板弹开。
+    check('AI 面板默认关闭', (await cdp.eval('window.__webterm__.aiVisible')) === false);
+    check(
+      '默认显示右下角机器人入口',
+      (await cdp.eval("!document.getElementById('ai-launcher')?.hidden")) === true,
+    );
+    check(
+      '顶栏不再有「AI 助手」按钮',
+      (await cdp.eval("!document.getElementById('toggle-assistant')")) === true,
+    );
 
     // ---- 2. 普通命令不触发 AI ----
     await cdp.eval('window.__webterm__.focusActive()');
@@ -192,16 +198,20 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     check('终端里输入中文仍交给 shell（不再弹 AI）', termChinese.includes('帮我看看磁盘'));
     check('终端输入不自动打开聊天框', (await cdp.eval('window.__webterm__.aiVisible')) === false);
 
-    // 打开面板（AI 版唯一入口：面板输入框）
-    await cdp.eval('window.__webterm__.toggleDock()');
+    // 点右下角机器人小球打开悬浮窗
+    await cdp.eval("document.getElementById('ai-launcher').click()");
     await sleep(600);
     const visible = await waitFor(cdp, 'window.__webterm__.aiVisible', 5000);
-    check('面板可以手动打开', visible === true);
+    check('点击机器人小球可以打开面板', visible === true);
+    check(
+      '面板打开后小球收起',
+      (await cdp.eval("document.getElementById('ai-launcher')?.hidden")) === true,
+    );
 
     // 从面板输入框提交（等就绪提示出现后再输入，避免抢在配置加载前提交）
     await waitFor(
       cdp,
-      "document.querySelector('.ai-input')?.placeholder?.includes('或直接')",
+      "document.querySelector('.ai-input')?.placeholder?.includes('Enter')",
       6000,
     );
     const submitted = await sendFromPanel(cdp, '帮我看看磁盘');
@@ -211,28 +221,33 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
       const el = document.getElementById('ai-dock');
       const r = el.getBoundingClientRect();
       const w = el.parentElement.getBoundingClientRect();
-      const pos = getComputedStyle(el).position;
-      const backdrop = getComputedStyle(el).backdropFilter || getComputedStyle(el).webkitBackdropFilter;
+      const style = getComputedStyle(el);
       return JSON.stringify({
-        pos,
+        pos: style.position,
         right: Math.round(w.right - r.right),
         bottom: Math.round(w.bottom - r.bottom),
         w: Math.round(r.width),
-        backdrop,
+        h: Math.round(r.height),
+        backdrop: style.backdropFilter || style.webkitBackdropFilter,
+        radius: style.borderTopLeftRadius,
       });
     })()`);
     const geo = JSON.parse(String(floating));
-    // 相对「工作区」而不是整个窗口：状态栏占掉底部 26px，是设计而不是偏移
+    // 悬浮窗锚定在终端工作区右下角，不挤占终端宽度。
     check(
-      '聊天框浮在工作区右下角',
+      '聊天框悬浮在工作区右下角',
       geo.pos === 'absolute' && geo.right <= 24 && geo.bottom <= 24,
       JSON.stringify(geo),
     );
-    check('聊天框是半透明玻璃（有 backdrop-filter）', String(geo.backdrop).includes('blur'), geo.backdrop);
+    check(
+      '聊天框是带圆角的半透明玻璃',
+      String(geo.backdrop).includes('blur') && parseFloat(geo.radius) >= 10,
+      JSON.stringify(geo),
+    );
 
     const md = await waitFor(
       cdp,
-      "document.querySelector('.ai-md') && document.querySelector('.ai-md').textContent.includes('先看整体使用率')",
+      "Array.from(document.querySelectorAll('.ai-md')).some((el) => el.textContent.includes('先看整体使用率'))",
       8000,
     );
     check('AI 说明文字渲染在聊天框里', Boolean(md));

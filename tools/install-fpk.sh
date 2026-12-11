@@ -65,10 +65,11 @@ export TRIM_APPDEST="${CENTER}" TRIM_PKGVAR="${DATA}" TRIM_PKGHOME="${HOME_}" \
 
 # 4) 生命周期回调
 if [ "${MODE}" = "--upgrade" ]; then
-    # 升级向导里的默认选项：清掉旧版遗留的启动命令、会话永不回收
-    export wizard_clear_startup=true wizard_keep_sessions=true wizard_delete_data=false
+    # 与升级向导的新默认值一致：保留用户原来填的启动命令和空闲回收设置。
+    # 升级时只跑 upgrade_*，不能跑 install_callback——后者会用安装向导的
+    # 默认值重写整份 settings.env。
+    export wizard_clear_startup=false wizard_keep_sessions=false wizard_delete_data=false
     [ -x "${ROOT}/cmd/upgrade_init" ] && "${ROOT}/cmd/upgrade_init" >/dev/null 2>&1
-    [ -x "${ROOT}/cmd/install_callback" ] && "${ROOT}/cmd/install_callback" >/dev/null 2>&1
     [ -x "${ROOT}/cmd/upgrade_callback" ] && "${ROOT}/cmd/upgrade_callback" >/dev/null 2>&1
 else
     export wizard_default_shell=/bin/bash wizard_default_cwd=/root wizard_startup_command="" \

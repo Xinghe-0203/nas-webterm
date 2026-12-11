@@ -775,7 +775,7 @@ impl Session {
             if !command_available(&command) {
                 crate::log_warn!(
                     "启动命令的第一段在 PATH 中找不到，仍会照常键入: {}",
-                    command
+                    crate::log::preview(&command, 120)
                 );
             }
             let weak = Arc::downgrade(&session);
@@ -2337,6 +2337,9 @@ fn child_env(
     marker: &str,
     session_id: &str,
 ) -> Vec<(String, String)> {
+    // 普通版没有提示符标记，session_id 这个参数用不到；
+    // 标记为已使用，两边编译都不产生未使用参数警告。
+    let _ = session_id;
     let home = home_dir();
     let user = current_user();
     let lang = detect_locale();
@@ -2392,6 +2395,7 @@ fn prompt_marker_prefix(session_id: &str) -> String {
 
 /// 是否 bash：只有 bash 支持用 PROMPT_COMMAND 注入完成标记。
 // AI-ONLY-BEGIN shell-is-bash
+#[cfg(feature = "ai")]
 fn shell_is_bash(shell: &str) -> bool {
     std::path::Path::new(shell)
         .file_name()

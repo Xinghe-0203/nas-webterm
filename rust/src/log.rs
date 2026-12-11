@@ -106,9 +106,47 @@ fn timestamp() -> String {
     }
 }
 
+/// 把不可信文本压成一行日志值。
+///
+/// 用户请求、命令、模型输出里都可能带换行甚至整段终端记录；直接写进
+/// 日志会伪造出大量「假日志行」，让排查完全失效。这里统一转义控制字符
+/// 并按字符数截断（`escape_debug` 会把换行变成 `\n`）。
+pub fn preview(text: &str, max_chars: usize) -> String {
+    one_line(text, max_chars)
+}
+
+/// 所有日志最终都走这里：强制单行 + 长度上限。
+///
+/// 即使某个调用点忘了用 `preview`，换行/控制字符也不会再污染日志结构。
+fn sanitize(message: &str) -> String {
+    one_line(message, 4096)
+}
+
+/// 转义成一行、按字符截断。保留引号和中文，只处理真正会破坏日志结构的字符。
+fn one_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= max_chars {
+            out.push('…');
+            return out;
+        }
+        count += 1;
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' | '\u{2029}' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 写一条日志。`level` 取值：INFO / WARN / ERROR。
 pub fn write(level: &str, message: &str) {
-    let line = format!("[{}] [{}] {}\n", timestamp(), level, message);
+    let line = format!("[{}] [{}] {}\n", timestamp(), level, sanitize(message));
     let mut guard = sink().lock().unwrap_or_else(|e| e.into_inner());
     match guard.file.as_mut() {
         Some(file) => {
@@ -127,6 +165,29 @@ pub fn write(level: &str, message: &str) {
         None => {
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+
+    #[test]
+    fn preview_escapes_newlines_and_keeps_chinese() {
+        let text = "第一行\n第二行\r\n\t结尾";
+        let out = preview(text, 40);
+        assert!(out.contains("第一行"), "中文不能丢: {}", out);
+        assert!(!out.contains('\n'), "必须压成一行: {:?}", out);
+        assert!(out.contains("\\n"));
+        assert!(out.contains("\\r"));
+        assert!(out.contains("\\t"));
+    }
+
+    #[test]
+    fn preview_truncates_by_chars() {
+        let out = preview(&"中".repeat(100), 20);
+        assert_eq!(out.chars().filter(|c| *c == '中').count(), 20);
+        assert!(out.ends_with('…'));
     }
 }
 

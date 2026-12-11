@@ -86,6 +86,8 @@ struct TurnRecorder {
     filter: crate::ai::protocol::ProtocolFilter,
     /// 是否已经写进存储（save 幂等；Drop 里再兜一次）
     saved: bool,
+    /// 当前是否正在记录一段思考过程。
+    thinking_open: bool,
     generation: u64,
     continued: bool,
 }
@@ -99,7 +101,10 @@ impl TurnRecorder {
             blocks: Vec::new(),
             assistant: String::new(),
             filter: crate::ai::protocol::ProtocolFilter::new(),
-            saved: false, generation, continued,
+            saved: false,
+            thinking_open: false,
+            generation,
+            continued,
         }
     }
 
@@ -116,6 +121,7 @@ impl TurnRecorder {
         // 不做这一步，最后一句如果正好停在 `<` 上，就会丢字。
         let tail = self.filter.finish();
         self.append_safe(&tail);
+        self.finish_thinking(0);
         if self.assistant.trim().is_empty() && self.blocks.is_empty() {
             return;
         }
@@ -159,6 +165,49 @@ impl TurnRecorder {
                 text: text.to_string(),
             }),
         }
+    }
+
+    /// 记录模型的思考过程。
+    ///
+    /// 思考内容只用于界面回放，**不写进 assistant**：模型上下文只应包含
+    /// 用户最终看到的回答，否则下一轮会把上一轮的思维链重复喂回去。
+    fn push_thinking(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.thinking_open {
+            if let Some(HistoryBlock::Thinking { text: last, .. }) = self.blocks.last_mut() {
+                last.push_str(text);
+                return;
+            }
+        }
+        self.blocks.push(HistoryBlock::Thinking {
+            text: text.to_string(),
+            seconds: 0,
+        });
+        self.thinking_open = true;
+    }
+
+    /// 结束当前思考块并记录耗时（0 = 未知）。
+    fn finish_thinking(&mut self, seconds: u64) {
+        if !self.thinking_open {
+            return;
+        }
+        self.thinking_open = false;
+        if let Some(HistoryBlock::Thinking { seconds: at, .. }) = self.blocks.last_mut() {
+            *at = seconds;
+        }
+    }
+
+    /// 命令标签出现时清掉过滤器里扣住的半截标签。
+    ///
+    /// 流式输出可能已经喂进 `<exe` + `cute_command` 两片，随后服务端为了
+    /// 「先执行再汇报」不再把标签剩余部分交给过滤器。若不在这里收尾，
+    /// 过滤器会一直处于「未闭合标签」状态，把**下一步的正常回答全部扣住**，
+    /// 历史里就只剩命令、没有最终结论（真实日志里出现过）。
+    fn flush_text_filter(&mut self) {
+        let tail = self.filter.finish();
+        self.append_safe(&tail);
     }
 
     /// 记一条命令（等拿到输出后再补上）。
@@ -551,7 +600,12 @@ pub async fn run_task(
     continued: bool,
     bus: Arc<EventBus>,
 ) {
-    crate::log_info!("AI agent 任务 {} 开始（会话 {}）：{}", run.id, run.sid, user_text);
+    crate::log_info!(
+        "AI agent 任务 {} 开始（会话 {}）：{}",
+        run.id,
+        run.sid,
+        crate::log::preview(&user_text, 80)
+    );
     // 任务结束（无论怎么结束）都要通知总线，让前端的流收尾
     let _done = DoneGuard {
         bus: bus.clone(),
@@ -601,6 +655,10 @@ pub async fn run_task(
     let mut last_cmd = String::new();
     // 整次任务内每条命令的执行次数（防止 A→B→A→B 式反复循环）
     let mut command_counts: HashMap<String, usize> = HashMap::new();
+    // bash 提示符完成标记能否使用：第一次命令探测一次，失败后整个任务
+    // 不再每条命令都白等 1.2 秒，也不重复刷同一条 WARN。
+    let mut prompt_marker_available = session.supports_prompt_marker();
+    let mut prompt_marker_warned = false;
 
     // 步数按模型上下文窗口分档（1M 窗口 → 64 步），不再写死 12 步
     let max_steps = cfg.max_steps();
@@ -632,6 +690,12 @@ pub async fn run_task(
             &cfg,
             &ai::build_agent_messages(&cfg, &messages),
         );
+        // 每一步模型调用都先告诉前端「开始思考」，即使供应商不返回
+        // reasoning_content，界面也能看到「还在思考 / 已思考 N 秒」，
+        // 不会只剩一个转圈的状态点。
+        let think_started = std::time::Instant::now();
+        let _ = bus.publish(ev(serde_json::json!({"type": "thinking_start", "step": step})));
+        let mut thinking_done = false;
         let mut rx = match ai::call_model_stream(&cfg, &body) {
             Ok(r) => r,
             Err(e) => {
@@ -704,6 +768,14 @@ pub async fn run_task(
                             store.finish(&run.id);
                             return;
                         }
+                        if !d.reasoning.is_empty() {
+                            recorder.push_thinking(&d.reasoning);
+                            let _ = bus.publish(ev(serde_json::json!({
+                                "type": "thinking",
+                                "step": step,
+                                "text": d.reasoning,
+                            })));
+                        }
                         if !d.text.is_empty() {
                             acc.push_str(&d.text);
                             // 命令标签/代码块之后的文字先扣住；之前的说明正常流式显示。
@@ -714,6 +786,16 @@ pub async fn run_task(
                             if emit_to > md_sent {
                                 let piece = acc[md_sent..emit_to].to_string();
                                 if !piece.is_empty() {
+                                    if !thinking_done {
+                                        let seconds = think_started.elapsed().as_secs();
+                                        recorder.finish_thinking(seconds);
+                                        let _ = bus.publish(ev(serde_json::json!({
+                                            "type": "thinking_end",
+                                            "step": step,
+                                            "seconds": seconds,
+                                        })));
+                                        thinking_done = true;
+                                    }
                                     // 流式文本：前端把它渲染成面板里的 Markdown
                                     recorder.push_text(&piece);
                                     let _ = bus.publish(ev(serde_json::json!({"type": "md", "text": piece})));
@@ -733,6 +815,15 @@ pub async fn run_task(
                 }
             }
         }
+        if !thinking_done {
+            let seconds = think_started.elapsed().as_secs();
+            recorder.finish_thinking(seconds);
+            let _ = bus.publish(ev(serde_json::json!({
+                "type": "thinking_end",
+                "step": step,
+                "seconds": seconds,
+            })));
+        }
         if !ok && acc.is_empty() {
             let _ = bus.publish(ev(serde_json::json!({
                     "type": "error",
@@ -748,7 +839,10 @@ pub async fn run_task(
                 match ai::append_memory(&memory_path, &fact, cfg.memory_max_chars()) {
                     Ok(()) => {
                         mem_written = true;
-                        crate::log_info!("AI 记下一条长期记忆：{}", fact)
+                        crate::log_info!(
+                            "AI 记下一条长期记忆：{}",
+                            crate::log::preview(&fact, 160)
+                        )
                     }
                     Err(e) => crate::log_warn!("长期记忆写入失败：{}", e),
                 }
@@ -759,6 +853,11 @@ pub async fn run_task(
 
         // ---- 2. 有命令就等审批、执行、回收输出 ----
         let cmds = ai::extract_commands(&acc);
+        if !cmds.is_empty() {
+            // 命令标签的剩余部分不会再喂给过滤器了；这里清掉已经放进去的
+            // 半截标签，否则下一步的正常回答会被它一直扣住（历史缺最终结论）。
+            recorder.flush_text_filter();
+        }
         // 用整段回复精确判断「命令从哪开始」：流式阶段扣住的普通代码块
         // 如果并不是命令，在这里补发出去，界面不会凭空少一段说明。
         // 只有真的提取到命令时才把命令块本身及之后的内容继续扣住。
@@ -847,7 +946,9 @@ pub async fn run_task(
             let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
             crate::log_warn!(
                 "AI agent {} 检测到重复命令循环，停止：{}（第 {} 次）",
-                run.id, cmd.command, *times
+                run.id,
+                crate::log::preview(&cmd.command, 120),
+                *times
             );
             store.finish(&run.id);
             return;
@@ -979,7 +1080,7 @@ pub async fn run_task(
         //
         // bash 会话有 PROMPT_COMMAND 注入的完成标记：等 Ctrl+C 后的提示符
         // 真正出现再开始写命令，避免把「^C 回显」算进下一条命令的输出。
-        let mut marker_supported = session.supports_prompt_marker();
+        let mut marker_supported = prompt_marker_available;
         let clear_before = session.output_seq();
         let _ = session.write_input(vec![0x03]).await;
         if marker_supported {
@@ -989,11 +1090,17 @@ pub async fn run_task(
             let (_, _, missing) = session.wait_for_prompt(clear_before, 1200).await;
             if missing {
                 marker_supported = false;
-                crate::log_warn!(
-                    "AI agent {} 会话 {} 的提示符完成标记未生效，退回输出静默判断",
-                    run.id,
-                    session.id
-                );
+                // 会话里没有这个标记：本次任务后续命令直接走静默判断，
+                // 不再每条命令都等 1.2 秒、也不再重复写 WARN。
+                prompt_marker_available = false;
+                if !prompt_marker_warned {
+                    prompt_marker_warned = true;
+                    crate::log_warn!(
+                        "AI agent {} 会话 {} 的提示符完成标记未生效，本次任务改为输出静默判断",
+                        run.id,
+                        session.id
+                    );
+                }
             }
         } else {
             // 非 bash：没有完成标记，只能等一小段回显
@@ -1060,7 +1167,9 @@ pub async fn run_task(
         if timed_out {
             crate::log_warn!(
                 "AI agent {} 第 {} 步命令超时，发送 Ctrl+C 停止：{}",
-                run.id, step, to_run
+                run.id,
+                step,
+                crate::log::preview(&to_run, 120)
             );
             let _ = session.write_input(vec![0x03]).await;
             if marker_supported {
@@ -1083,7 +1192,9 @@ pub async fn run_task(
                             })));
                         crate::log_warn!(
                             "AI agent {} 第 {} 步 Ctrl+C 后仍未回到提示符，终止任务：{}",
-                            run.id, step, to_run
+                            run.id,
+                            step,
+                            crate::log::preview(&to_run, 120)
                         );
                         store.finish(&run.id);
                         return;
@@ -1097,7 +1208,7 @@ pub async fn run_task(
             "AI agent {} 第 {} 步执行完成：{} (exit={:?}, 耗时={}ms, timeout={})",
             run.id,
             step,
-            to_run,
+            crate::log::preview(&to_run, 120),
             exit_code,
             cmd_started.elapsed().as_millis(),
             timed_out
@@ -1113,7 +1224,10 @@ pub async fn run_task(
         let cleaned = clean_output(&output, &to_run);
         crate::log_debug!(
             "AI agent {} 第 {} 步原始输出={:?} 清洗后={:?}",
-            run.id, step, output, cleaned
+            run.id,
+            step,
+            crate::log::preview(&output, 400),
+            crate::log::preview(&cleaned, 400)
         );
         let trimmed = clamp_chars(&cleaned, observe);
         // 面板要显示这次命令的实际输出（截断到界面合理的长度即可），
@@ -1248,7 +1362,10 @@ async fn finish_with_memory(
         return;
     }
     match crate::ai::append_memory(memory_path, fact, cfg.memory_max_chars()) {
-        Ok(()) => crate::log_info!("AI 记下一条长期记忆（自动提取）：{}", fact),
+        Ok(()) => crate::log_info!(
+            "AI 记下一条长期记忆（自动提取）：{}",
+            crate::log::preview(&fact, 160)
+        ),
         Err(e) => crate::log_warn!("长期记忆写入失败：{}", e),
     }
 }
@@ -1734,6 +1851,54 @@ mod tests {
                 assert!(!text.contains("execute"), "文本块里有标签: {}", text);
             }
         }
+    }
+
+    #[test]
+    fn recorder_keeps_text_after_streamed_partial_command_tag() {
+        // 真实日志里的形态：标签只流进了 `<exec` / `ute_command>` 两片，
+        // 命令剩余部分被 md_hold 扣住不再喂过滤器。若不收尾，过滤器会把
+        // 下一步的最终结论也当成未闭合标签吞掉。
+        let store = Arc::new(ChatHistory::load(None));
+        let mut rec = TurnRecorder::new(
+            store.clone(),
+            "conv-partial".to_string(),
+            "看看磁盘".to_string(),
+            store.generation(),
+            false,
+        );
+        rec.push_text("先看整体。");
+        rec.push_text("<exec");
+        rec.push_text("ute_command>");
+        rec.flush_text_filter();
+        rec.push_text("## 结论\n根分区可用。");
+        rec.save();
+        let conv = store.get("conv-partial").expect("应该有聊天记录");
+        let t = &conv.turns[0];
+        assert!(t.assistant.contains("先看整体"), "前文不能丢: {}", t.assistant);
+        assert!(t.assistant.contains("## 结论"), "结论不能丢: {}", t.assistant);
+        assert!(!t.assistant.contains("execute"), "标签碎片必须清掉: {}", t.assistant);
+    }
+
+    #[test]
+    fn recorder_stores_thinking_without_polluting_context() {
+        let store = Arc::new(ChatHistory::load(None));
+        let mut rec = TurnRecorder::new(
+            store.clone(),
+            "conv-think".to_string(),
+            "看看内存".to_string(),
+            store.generation(),
+            false,
+        );
+        rec.push_thinking("先确认内存和缓存");
+        rec.finish_thinking(2);
+        rec.push_text("内存还够用。");
+        rec.save();
+        let conv = store.get("conv-think").expect("应该有聊天记录");
+        let t = &conv.turns[0];
+        assert!(t.assistant.contains("内存还够用"));
+        assert!(!t.assistant.contains("先确认"), "思考过程不能进上下文: {}", t.assistant);
+        assert!(matches!(t.blocks.first(), Some(HistoryBlock::Thinking { text, seconds })
+            if text == "先确认内存和缓存" && *seconds == 2));
     }
 
     #[test]

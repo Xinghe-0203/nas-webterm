@@ -27,7 +27,7 @@ set -u
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.2.6"
+APP_VERSION="1.2.7"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -48,17 +48,32 @@ PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
 # 变体是 appname 加后缀（nas-webterm-ai）。别的应用（wx-vault 等）
 # 名字不以本名开头，一律拒绝。
 env_path_is_ours() {
-    local path="$1"
+    local path="$1" seg rest
     # 路径里必须有一段是本应用名（nas-webterm / nas-webterm-ai）。
     # /var/apps/<app>/target、/vol2/@appdata/<app>/… 都能匹配上。
-    local IFS='/'
-    local seg
-    for seg in ${path}; do
+    # 按 / 逐段拆开时不要经过未加引号的变量展开：路径里带 * ? [ ]
+    # 时会被 shell 当成通配符，可能把别的目录「展开」成本应用的路径。
+    rest="${path#/}"
+    while [ -n "${rest}" ]; do
+        seg="${rest%%/*}"
         case "${seg}" in
             "${APP_NAME}" | "${APP_NAME}"-*) return 0 ;;
         esac
+        if [ "${rest}" = "${seg}" ]; then
+            break
+        fi
+        rest="${rest#*/}"
     done
     return 1
+}
+
+# 把可能带换行的值压成一行写日志，避免伪造出额外的日志行。
+log_value() {
+    local v="$1"
+    v="${v//$'\n'/\\n}"
+    v="${v//$'\r'/\\r}"
+    v="${v//$'\t'/\\t}"
+    printf '%s' "${v:0:4096}"
 }
 
 check_env_owned_by_app() {
@@ -67,7 +82,7 @@ check_env_owned_by_app() {
         return 0
     fi
     printf '[%s] 环境变量 %s=%s 不属于本应用（%s），拒绝执行以免写坏别的应用的数据\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "${kind}" "${path}" "${APP_NAME}" >&2
+        "$(date '+%Y-%m-%d %H:%M:%S')" "${kind}" "$(log_value "${path}")" "${APP_NAME}" >&2
     exit 1
 }
 check_env_owned_by_app TRIM_APPDEST "${PKG_DEST}"
@@ -124,7 +139,7 @@ AI_DISABLED="${AI_DISABLED:-0}"
 SUPERVISE="${NAS_WEBTERM_NO_SUPERVISE:-0}"
 
 log_msg() {
-    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "${LOG_FILE}" 2>/dev/null
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(log_value "$*")" >> "${LOG_FILE}" 2>/dev/null
 }
 
 fail_msg() {

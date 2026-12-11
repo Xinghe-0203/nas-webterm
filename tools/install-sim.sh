@@ -9,6 +9,12 @@
 set -uo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# 非交互环境可能没有 HOME；安装模拟把它当作默认工作目录。
+if [ -z "${HOME:-}" ]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+    [ -n "${HOME}" ] || HOME=/root
+fi
+export HOME
 FPK="${1:-}"
 if [ -z "${FPK}" ]; then
     FPK="$(ls -1t "${ROOT}"/dist/*.fpk 2>/dev/null | head -n1)"
@@ -21,7 +27,10 @@ APP_NAME="$(tar -xOf "${FPK}" manifest 2>/dev/null |
     sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' | head -n1 | tr -d '[:space:]')"
 APP_NAME="${APP_NAME:-nas-webterm}"
 PREFIX="/app/${APP_NAME}"
-SIM="$(mktemp -d)"
+# 模拟根目录必须带应用名：cmd/main 会校验 TRIM_* 路径里有一段
+# 属于本应用（nas-webterm / nas-webterm-ai），否则拒绝执行。
+SIM_ROOT="$(mktemp -d)"
+SIM="${SIM_ROOT}/${APP_NAME}"
 trap 'cleanup' EXIT
 
 PASS=0
@@ -47,7 +56,7 @@ cleanup() {
         fi
     done
     pkill -f "${SIM}/target/server/nas-webterm" 2>/dev/null || true
-    rm -rf "${SIM}"
+    rm -rf "${SIM_ROOT}"
 }
 
 echo "使用产物：${FPK}"

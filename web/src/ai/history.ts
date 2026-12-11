@@ -20,6 +20,7 @@ export interface HistoryCommand {
 /** 一轮对话里按显示顺序排列的块。 */
 export type HistoryBlock =
   | { type: 'text'; text: string }
+  | { type: 'thinking'; text: string; seconds?: number }
   | { type: 'command'; command: HistoryCommand };
 
 /** 一轮对话：用户问 + 助手答 + 命令。 */

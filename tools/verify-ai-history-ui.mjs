@@ -171,7 +171,7 @@ async function connectTarget(port, url) {
     await cdp.eval('if (!window.__webterm__.aiVisible) window.__webterm__.toggleDock()');
     await waitFor(
       cdp,
-      "document.querySelector('.ai-input')?.placeholder?.includes('或直接')",
+      "document.querySelector('.ai-input')?.placeholder?.includes('Enter')",
       6000,
     );
 
@@ -188,6 +188,26 @@ async function connectTarget(port, url) {
       "document.querySelectorAll('.ai-msg-user').length",
     );
     check('面板里有用户消息', Number(bubbleCount) >= 1, `count=${bubbleCount}`);
+
+    // 命令执行后的最终结论也必须留在界面上（曾经被协议过滤器吞掉）
+    const liveText = String(
+      await cdp.eval(
+        "Array.from(document.querySelectorAll('.ai-msg-assistant .ai-md')).map((e) => e.textContent).join('|')",
+      ),
+    );
+    check('命令后的最终结论显示在面板里', liveText.includes('结论') && liveText.includes('/vol2'), liveText.slice(-80));
+
+    // 服务端历史同样要保存最终结论，而不是只剩命令
+    const historyList = await (await fetch(`${BASE}/api/ai/history`)).json();
+    const liveId = historyList?.data?.items?.[0]?.id;
+    const liveDetail = liveId
+      ? await (await fetch(`${BASE}/api/ai/history/${liveId}`)).json()
+      : null;
+    check(
+      '历史记录保存了命令后的最终结论',
+      Boolean(liveDetail?.data?.turns?.[0]?.assistant?.includes('结论')),
+      String(liveDetail?.data?.turns?.[0]?.assistant ?? '').slice(0, 60),
+    );
 
     // ---- 打开聊天记录 ----
     await cdp.eval("document.getElementById('ai-panel-history').click()");
@@ -269,11 +289,22 @@ async function connectTarget(port, url) {
     const restoredCardAfterReload = await waitFor(cdp, "document.querySelector('.ai-step')", 8000);
     check('刷新后命令卡片也恢复', Boolean(restoredCardAfterReload));
 
+    const restoredText = String(
+      await cdp.eval(
+        "Array.from(document.querySelectorAll('.ai-msg-assistant .ai-md')).map((e) => e.textContent).join('|')",
+      ),
+    );
+    check(
+      '刷新恢复后最终结论与原来一致',
+      restoredText.includes('结论') && restoredText.includes('/vol2'),
+      restoredText.slice(-80),
+    );
+
     // 续聊：发一条新消息，应该追加到同一条记录里（轮数变 2）
     await cdp.eval('if (!window.__webterm__.aiVisible) window.__webterm__.toggleDock()');
     await waitFor(
       cdp,
-      "document.querySelector('.ai-input')?.placeholder?.includes('或直接')",
+      "document.querySelector('.ai-input')?.placeholder?.includes('Enter')",
       6000,
     );
     await sendFromPanel(cdp, '那内存呢');

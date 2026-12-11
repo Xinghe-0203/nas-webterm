@@ -54,8 +54,8 @@ fn main() {
         "nas-webterm {} 启动 (pid={}, shell={}, cwd={})",
         cfg.version,
         std::process::id(),
-        cfg.shell,
-        cfg.cwd
+        log::preview(&cfg.shell, 160),
+        log::preview(&cfg.cwd, 160)
     );
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
