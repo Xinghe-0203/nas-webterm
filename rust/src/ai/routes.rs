@@ -155,9 +155,12 @@ struct AgentStartBody {
 /// 断线重连：接回正在跑的任务。
 #[derive(serde::Deserialize)]
 struct AgentResumeBody {
-    /// 要接回的任务 id（前端从响应头 X-Run-Id 拿到的）
-    #[serde(alias = "runId")]
+    #[serde(default, alias = "runId")]
     run_id: String,
+    #[serde(default)]
+    sid: Option<String>,
+    #[serde(default, alias = "requestId")]
+    request_id: Option<String>,
     /// 已经收到的最后一条事件序号（从 SSE 的 id 字段拿）
     #[serde(default, alias = "afterSeq")]
     after_seq: u64,
@@ -179,7 +182,15 @@ async fn ai_agent_resume(
         )
             .into_response();
     };
-    let Some(run) = state.agents.get(&payload.run_id) else {
+    let run = if payload.run_id.is_empty() {
+        payload.sid.as_deref().and_then(|sid| state.agents.find_by_sid(sid)).filter(|run| {
+            payload.request_id.as_deref().is_some_and(|id| !id.is_empty() && id == run.request_id())
+        })
+    } else {
+        state.agents.get(&payload.run_id)
+            .filter(|run| payload.sid.as_deref().is_none_or(|sid| sid == run.sid))
+    };
+    let Some(run) = run else {
         // 任务已经结束或不存在：前端应当按「任务已结束」处理
         return (
             StatusCode::NOT_FOUND,
@@ -191,7 +202,7 @@ async fn ai_agent_resume(
         )
             .into_response();
     };
-    if run.is_finished() {
+    if !run.is_retryable() || run.is_stale() {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -286,6 +297,14 @@ async fn ai_agent_start(
         )
             .into_response();
     };
+    if let Some(id) = payload.resume_run_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(run) = state.agents.get(id).filter(|r| r.sid == payload.sid && r.is_retryable() && !r.is_stale()) {
+            return sse_response(&run.bus(), payload.after_seq, Some((run.id.clone(), run.conversation_id())));
+        }
+        return (StatusCode::GONE, axum::Json(serde_json::json!({
+            "ok": false, "error": "原任务已过期或不存在", "code": "expired"
+        }))).into_response();
+    }
     let cfg = state.ai.get();
     if !cfg.enabled {
         return (
@@ -315,32 +334,12 @@ async fn ai_agent_start(
         None
     };
 
-    // 同一个会话如果已经有任务在跑：
-    //   * 请求带的 resume_run_id 就是它 → 它自己断线重连，接回去；
-    //   * 请求 id 与它相同 → 是同一条消息的重试（首次响应丢了），
-    //     也接回去，别开第二个任务；
-    //   * 老客户端没带请求 id 时，退回「内容一模一样」判断。
-    // 别的情況（用户发了条新消息）照旧返回 409「已有 AI 任务正在运行」——
-    // 静默吞掉新消息比报错更糟。
+    // Explicit resumes were handled above. Only a matching initial request may reuse this run.
     if let Some(existing) = state.agents.find_by_sid(&payload.sid) {
-        let wanted = payload.resume_run_id.as_deref().unwrap_or("");
-        let rid = payload.request_id.as_deref().filter(|s| !s.is_empty());
-        // 任务「逻辑上已完成」（done 已发）时不算占着会话：允许开新任务。
-        // 但它的事件流可能还在收尾（记忆兜底），客户端若带着同一个
-        // runId / 同一个请求 id / 同一句话来，仍然接回去，避免同一轮被重复执行。
-        //
-        // 判断顺序：
-        //   1. runId 一致 → 同一条任务的重连；
-        //   2. 请求 id 一致 → 同一条消息的重试（最准，能区分「又问了一遍同样的话」）；
-        //   3. 老客户端没请求 id 时退回文本比对（仅在没有 runId 时）。
-        let same_request = wanted == existing.id
-            || match rid {
-                Some(id) => {
-                    let existing_id = existing.request_id();
-                    !existing_id.is_empty() && existing_id == id
-                }
-                None => wanted.is_empty() && payload.text == existing.user_text(),
-            };
+        let same_request = match payload.request_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => id == existing.request_id(),
+            None => payload.text == existing.user_text(),
+        };
         if same_request {
             let bus = existing.bus();
             // 把该任务用的会话 id 一起回给前端：否则前端会继续拿自己
@@ -399,6 +398,7 @@ async fn ai_agent_start(
     // 聊天记录：这一轮结束时会追加到对应的会话里。
     // 没带 conversationId 就是新会话；带了但服务端没有（旧设备残留 / 被删了）
     // 也当新会话，避免历史凭空多出一堆空会话。
+    let generation = state.ai.history().generation();
     let existing = payload
         .conversation_id
         .as_deref()
@@ -416,6 +416,7 @@ async fn ai_agent_start(
     let history_store = state.ai.history().clone();
     // 记下会话 id：断线重连时把同一个 id 回给前端
     run.set_conversation_id(&conversation_id);
+    let continued = existing.is_some();
     let conversation_for_task = conversation_id.clone();
     // 长期记忆：跨会话保留的事实（模型用 <remember> 写入）
     let memory = if cfg.memory_enabled {
@@ -440,6 +441,8 @@ async fn ai_agent_start(
             memory_path,
             conversation_for_task,
             history_store,
+            generation,
+            continued,
             bus_for_task,
         )
         .await;
@@ -556,6 +559,7 @@ struct DecideBody {
     run_id: String,
     /// run / skip / stop
     decision: String,
+    step: Option<usize>,
     #[serde(default)]
     command: Option<String>,
 }
@@ -603,19 +607,19 @@ async fn ai_agent_decide(
             }
         }
     }
-    if decision == crate::ai::agent::Decision::Stop {
+    if decision == crate::ai::agent::Decision::Stop && payload.step.is_none() {
         // 「停止」任何时候都有效：哪怕当前没有待审批的命令，
         // 也要把整个任务叫停（模型流 / 等命令 / 宽限期都算）。
         run.cancel();
-        let acted = run.decide(decision, None);
+
         return axum::Json(serde_json::json!({
             "ok": true,
             // acted=false 表示没有待审批命令，但取消标记已经设置好了
-            "data": {"pending": acted},
+            "data": {"cancelled": true},
         }))
         .into_response();
     }
-    if run.decide(decision, payload.command.clone()) {
+    if run.decide(payload.step, decision, payload.command.clone()) {
         axum::Json(serde_json::json!({"ok": true})).into_response()
     } else {
         (

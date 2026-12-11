@@ -75,7 +75,7 @@ export interface TerminalSessionOpts {
 }
 
 /** 终端未挂载时的输出缓冲上限（字节） */
-const MAX_PENDING_BYTES = 1024 * 1024;
+const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 /**
  * 终端配色：Windows Terminal 的 Campbell（深色）/ Campbell 浅色变体。
@@ -181,6 +181,7 @@ export class TerminalSession {
   /** 当前字号（终端未挂载时也保留，mount 时使用） */
   private fontSizeValue: number;
   private exited = false;
+  private restarting = false;
 
   constructor(opts: TerminalSessionOpts) {
     this.opts = opts;
@@ -389,7 +390,7 @@ export class TerminalSession {
 
   /** 建立（或重建）WebSocket 连接。 */
   connect(): void {
-    if (this.disposed || this.fatal || this.ws) return;
+    if (this.disposed || this.restarting || this.fatal || this.ws) return;
     this.setState('connecting');
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -421,7 +422,6 @@ export class TerminalSession {
       // 只有真正收到 S_READY（服务端认了这个会话）才算一次成功的连接。
       // 如果握手成功就归零，遇到「服务端接受后立刻断开」的情况
       // 退避会永远停在 500ms，多个标签页就是每秒两次的握手风暴。
-      this.setState('online');
       if (this.lastCols) this.sendResize(this.lastCols, this.lastRows);
     };
 
@@ -436,7 +436,16 @@ export class TerminalSession {
       } else if (kind === S_READY) {
         try {
           const info = JSON.parse(new TextDecoder().decode(payload)) as ReadyInfo;
+          if (this.sid === info.sid) {
+            // READY precedes a fresh server snapshot. Rebuild the parser and output queue together.
+            const container = this.term?.element?.parentElement;
+            const focused = this.term?.textarea === document.activeElement;
+            this.release();
+            if (container) this.mount(container);
+            if (focused) this.focus();
+          }
           this.sid = info.sid;
+          this.setState('online');
           this.exited = false;
           // 真的连上了（服务端认了这个会话）：退避归零
           this.retry = 0;
@@ -612,7 +621,9 @@ export class TerminalSession {
   }
 
   /** 重启会话：丢弃旧 PTY，向服务端申请一个新的。 */
-  restart(): void {
+  async restart(): Promise<void> {
+    if (this.restarting || this.disposed) return;
+    this.restarting = true;
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -633,15 +644,22 @@ export class TerminalSession {
     // 服务端的空闲回收要靠 idle-minutes（默认 0 = 不回收），
     // 点几次「重启」就把 max_sessions 的名额占满，之后谁也建不了会话。
     const oldSid = this.sid;
-    this.sid = null;
-    if (oldSid) {
-      void this.deleteSession(oldSid);
+    const released = !oldSid || await this.deleteSession(oldSid);
+    this.restarting = false;
+    if (this.disposed) return;
+    if (!released) {
+      this.opts.onError?.('旧会话未确认释放，请稍后重试', 'restart_failed');
+      this.connect();
+      return;
     }
+    this.sid = null;
     // 用户主动重启 = 重新给一次机会（之前可能是被服务端拒绝的）
     this.fatal = false;
     this.exited = false;
     this.retry = 0;
+    const container = this.term?.element?.parentElement;
     this.release();
+    if (container) this.mount(container);
     this.connect();
   }
 

@@ -188,52 +188,17 @@ def strip_rust(root: str) -> None:
         write(cfg, "\n".join(out))
 
 
-EMPTY_BRIDGE = """/**
- * AI 桥接（普通版）：空实现。
- *
- * 普通版没有 AI 助手，所有方法都是空操作——页面上没有 AI 面板，
- * 终端输入也不会被 AI 拦截。
- */
-
-export interface AiBridge {
-  readonly enabled: boolean;
-  readonly visible: boolean;
-  init(): Promise<void>;
-  setVisible(visible: boolean, remember?: boolean): void;
-  toggle(): void;
-  submitText(text: string): void;
-  stop(): void;
-  reset(): void;
-  openSettings(): void;
-  isVisible(): boolean;
-  writeActiveInput(text: string): void;
-}
-
-export const AI_BRIDGE: AiBridge = {
-  enabled: false,
-  visible: false,
-  async init() {},
-  setVisible() {},
-  toggle() {},
-  submitText() {},
-  stop() {},
-  reset() {},
-  openSettings() {},
-  isVisible: () => false,
-  writeActiveInput() {},
-};
-"""
-
-
 def strip_web(root: str) -> None:
     web = os.path.join(root, "web")
     if not os.path.isdir(web):
         die(f"找不到 {web}")
 
-    # 1) 删掉整个 ai 目录
-    ai_dir = os.path.join(web, "src", "ai")
-    if os.path.isdir(ai_dir):
-        shutil.rmtree(ai_dir)
+    # Reuse the same interface and no-op implementation as the shipping plain UI.
+    source = os.path.join(web, "src")
+    ai_dir = os.path.join(source, "ai")
+    for name in ("bridge.ts", "bridge-null.ts"):
+        shutil.copyfile(os.path.join(ai_dir, name), os.path.join(source, name))
+    shutil.rmtree(ai_dir)
 
     # 2) 内置 Nerd Font 子集不是 AI 代码，两个版本都要有（误删会导致图标变方块）
     font = os.path.join(web, "src", "fonts", "nerd.woff2")
@@ -250,28 +215,9 @@ def strip_web(root: str) -> None:
     app = os.path.join(web, "src", "app.ts")
     if os.path.exists(app):
         text = read(app)
-        text = text.replace(
-            "import { AI_BRIDGE, createAiBridge } from './variant-bridge';\n"
-            "import type { AiBridge } from './ai/bridge';",
-            "// 普通版没有 AI 助手：所有 AI 调用都是空操作。\n"
-            "import { AI_BRIDGE } from './ai-bridge';\n"
-            "import type { AiBridge } from './ai-bridge';",
-        )
-        text = re.sub(
-            r"  private async initAi\(\): Promise<void> \{\n"
-            r"    // AI 版在这里把空实现换成真实现.*?\n"
-            r"    this\.ai = createAiBridge\(\{.*?\n"
-            r"    \}\);\n"
-            r"    await this\.ai\.init\(\);",
-            "  private async initAi(): Promise<void> {\n"
-            "    await this.ai.init();",
-            text,
-            flags=re.S,
-        )
+        text = text.replace("from './variant-bridge'", "from './bridge-null'")
+        text = text.replace("from './ai/bridge'", "from './bridge'")
         write(app, text)
-
-    # 5) 本地空实现（替代被删掉的 ai/bridge.ts）
-    write(os.path.join(web, "src", "ai-bridge.ts"), EMPTY_BRIDGE)
 
     # 6) main.ts
     main = os.path.join(web, "src", "main.ts")

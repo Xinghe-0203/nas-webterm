@@ -1,0 +1,83 @@
+#!/bin/bash
+# Exercise the fnOS callbacks and lifecycle entry point with an argv-only server.
+set -euo pipefail
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "${TMP}"' EXIT
+export TRIM_APPDEST="${TMP}/nas-webterm/target"
+export TRIM_PKGVAR="${TMP}/nas-webterm/var"
+export TRIM_PKGHOME="${TMP}/nas-webterm/home"
+export NAS_WEBTERM_NO_SUPERVISE=1
+export ARG_CAPTURE="${TMP}/server-argv"
+mkdir -p "${TRIM_APPDEST}"/{server,ui} "${TRIM_PKGVAR}" "${TRIM_PKGHOME}"
+mkdir "${TMP}/cmd"
+# Match the executable permissions assigned by build.sh during packaging.
+install -m 755 "${ROOT}/cmd/"{main,save_settings,install_callback,config_callback,upgrade_callback} "${TMP}/cmd/"
+touch "${TRIM_APPDEST}/ui/index.html"
+cat > "${TRIM_APPDEST}/server/nas-webterm" <<'SERVER'
+#!/bin/bash
+# Capture the arguments; never start a service or run a configured command.
+printf '%s\0' "$@" > "${ARG_CAPTURE:?}"
+SERVER
+chmod +x "${TRIM_APPDEST}/server/nas-webterm"
+
+expect_arg() {
+    local flag="$1" expected="$2" i
+    local -a argv
+    mapfile -d '' -t argv < "${ARG_CAPTURE}"
+    for ((i = 0; i + 1 < ${#argv[@]}; i++)); do
+        if [[ "${argv[i]}" == "${flag}" && "${argv[i+1]}" == "${expected}" ]]; then
+            return 0
+        fi
+    done
+    printf 'Missing or changed argument: %s (expected %q)\n' "${flag}" "${expected}" >&2
+    return 1
+}
+
+# A configuration written by older releases uses the same unquoted data format.
+printf '%s\n' 'DEFAULT_SHELL=/bin/bash' 'DEFAULT_CWD=/tmp/Project Space' \
+    'STARTUP_COMMAND=example --mode=read-only' 'IDLE_MINUTES=7' \
+    'MAX_SESSIONS=12' 'STRICT_ADMIN=false' 'SOCKET_MODE=660' 'UNUSED_SETTING=ignored' \
+    > "${TRIM_PKGVAR}/settings.env"
+bash "${TMP}/cmd/main" start
+expect_arg --startup-command 'example --mode=read-only'
+expect_arg --cwd '/tmp/Project Space'
+expect_arg --idle-minutes 7
+expect_arg --max-sessions 12
+expect_arg --require-admin false
+expect_arg --socket-mode 660
+
+# A fresh install also writes a complete command with arguments.
+install_command='example --profile "fresh install"'
+wizard_startup_command="${install_command}" bash "${TMP}/cmd/install_callback"
+rm -f "${ARG_CAPTURE}"
+bash "${TMP}/cmd/main" start
+expect_arg --startup-command "${install_command}"
+
+# The settings callback restarts the application; check the exact argument it passes.
+saved_command='example "two words" path\with\slashes key=value'
+rm -f "${ARG_CAPTURE}"
+wizard_startup_command="${saved_command}" bash "${TMP}/cmd/config_callback"
+expect_arg --startup-command "${saved_command}"
+
+expect_arg --socket-mode 660
+cp "${TRIM_PKGVAR}/settings.env" "${TMP}/saved-settings"
+rm -f "${ARG_CAPTURE}"
+if wizard_startup_command=$'first line\nsecond line' bash "${TMP}/cmd/config_callback"; then
+    echo "multiline setting unexpectedly saved" >&2
+    exit 1
+fi
+cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
+[[ ! -e "${ARG_CAPTURE}" ]]
+
+# An upgrade can still preserve or explicitly clear the saved command.
+rm -f "${ARG_CAPTURE}"
+wizard_clear_startup=false wizard_keep_sessions=false bash "${TMP}/cmd/upgrade_callback"
+expect_arg --startup-command "${saved_command}"
+
+rm -f "${ARG_CAPTURE}"
+wizard_clear_startup=true wizard_keep_sessions=false bash "${TMP}/cmd/upgrade_callback"
+expect_arg --startup-command ''
+
+printf 'Startup config: legacy values, fresh install, settings restart, upgrade keep/clear passed.\n'

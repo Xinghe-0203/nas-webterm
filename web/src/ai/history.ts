@@ -52,17 +52,17 @@ export interface ConversationSummary {
 /** 列表：最近更新的在前。 */
 export async function listConversations(
   base: string,
-): Promise<ConversationSummary[]> {
+): Promise<ConversationSummary[] | undefined> {
   try {
     const res = await fetch(`${base}api/ai/history`, { credentials: 'same-origin' });
     const json = await res.json();
-    if (json?.ok && Array.isArray(json.data?.items)) {
+    if (res.ok && json?.ok && Array.isArray(json.data?.items)) {
       return json.data.items as ConversationSummary[];
     }
   } catch {
-    /* 拉不到就当没有记录 */
+    /* 保留已显示的列表，允许再次加载。 */
   }
-  return [];
+  return undefined;
 }
 
 /** 取某个会话的完整内容。

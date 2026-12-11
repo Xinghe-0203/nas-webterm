@@ -62,6 +62,22 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# 在编译、装包和验收中使用同一份架构选择。
+case "${ARCHS}" in
+    x86_64 | aarch64) ARCH_LIST=("${ARCHS}") ;;
+    both | all) ARCH_LIST=(x86_64 aarch64) ;;
+    *) echo "未知架构：${ARCHS}" >&2; exit 1 ;;
+esac
+HOST_ARCH="$(uname -m)"
+[ "${HOST_ARCH}" != "arm64" ] || HOST_ARCH=aarch64
+CAN_RUN_PACKAGE=0
+for arch in "${ARCH_LIST[@]}"; do
+    if [ "${arch}" = "${HOST_ARCH}" ]; then
+        CAN_RUN_PACKAGE=1
+        break
+    fi
+done
+
 APP_VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' manifest | head -n1 | tr -d '[:space:]')"
 OUT_DIR="${ROOT}/dist"
 
@@ -126,7 +142,7 @@ NODE_BIN="$(find_node || true)"
 CARGO="$(find_cargo || true)"
 [ -n "${NODE_BIN}" ] || fail "未找到 Node.js，无法构建前端"
 [ -n "${CARGO}" ] || fail "未找到 cargo，请先安装 Rust 工具链（https://rustup.rs）"
-export PATH="$(dirname "${CARGO}"):${PATH}"
+export PATH="$(dirname "${NODE_BIN}"):$(dirname "${CARGO}"):${PATH}"
 RUSTC="$(command -v rustc || true)"
 [ -n "${RUSTC}" ] || fail "未找到 rustc"
 
@@ -140,11 +156,10 @@ mkdir -p "${OUT_DIR}"
 
 # ---------------------------------------------------------------------------
 step "1/10 检查前端依赖"
-if [ ! -d "${ROOT}/web/node_modules" ]; then
-    echo "首次构建，安装前端依赖…"
-    (cd "${ROOT}/web" && npm install --no-audit --no-fund --loglevel=error) ||
-        fail "前端依赖安装失败"
-fi
+# node_modules 可能来自一次未完成的安装；每次按提交的锁文件安装，
+# 不让 npx 在本地依赖缺失时临时选一个未锁定的 Vite 版本。
+(cd "${ROOT}/web" && npm ci --include=dev --no-audit --no-fund --loglevel=error) ||
+    fail "前端依赖安装失败"
 
 # 内置的 Nerd Font 子集：终端里跑 oh-my-posh / starship 这类带图标的提示符时，
 # 普通等宽字体没有私有区码点，图标会被画成彩色方块。
@@ -163,14 +178,8 @@ step "2/10 编译 Rust 后端（两个变体）"
 # 每个变体、每个架构各编一次，产物放到 dist/.bins/<variant>/
 compile_all_variants() {
     local variant arch
-    case "${ARCHS}" in
-        x86_64) archs=(x86_64) ;;
-        aarch64) archs=(aarch64) ;;
-        both | all) archs=(x86_64 aarch64) ;;
-        *) fail "未知架构：${ARCHS}" ;;
-    esac
     for variant in "${VARIANT_LIST[@]}"; do
-        for arch in "${archs[@]}"; do
+        for arch in "${ARCH_LIST[@]}"; do
             build_variant_arch "${variant}" "${arch}"
         done
     done
@@ -196,24 +205,24 @@ ensure_target() {
         fail "缺少 Rust 目标 ${target} 的标准库（rustup target add ${target}）"
 }
 
-# build_arch <target> <cargo 参数...>
+# build_arch <target> <rust 目录> <cargo 参数...>
 build_arch() {
-    local target="$1"
-    shift
+    local target="$1" rust_dir="$2"
+    shift 2
     local -a cargo_args=("$@")
     echo "--- 编译 ${target} ${cargo_args[*]} ---"
     ensure_target "${target}"
     if [ "${target}" = "x86_64-unknown-linux-gnu" ]; then
-        (cd "${ROOT}/rust" && "${CARGO}" build --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
+        (cd "${rust_dir}" && "${CARGO}" build --locked --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
             fail "编译 ${target} 失败"
     else
         command -v "aarch64-linux-gnu-gcc" >/dev/null 2>&1 ||
             fail "缺少交叉编译器 aarch64-linux-gnu-gcc，请安装 gcc-aarch64-linux-gnu"
         local cc_var
         cc_var="$(echo "${target}" | tr 'a-z-' 'A-Z_')"
-        (cd "${ROOT}/rust" && env "CARGO_TARGET_${cc_var}_LINKER=aarch64-linux-gnu-gcc" \
+        (cd "${rust_dir}" && env "CARGO_TARGET_${cc_var}_LINKER=aarch64-linux-gnu-gcc" \
             "CARGO_TARGET_${cc_var}_CC=aarch64-linux-gnu-gcc" \
-            "${CARGO}" build --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
+            "${CARGO}" build --locked --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
             fail "编译 ${target} 失败"
     fi
 }
@@ -229,9 +238,9 @@ build_variant_arch() {
     esac
     if [ "${variant}" = "plain" ]; then
         # 普通版：不带 ai feature，AI 模块根本不进二进制
-        build_arch "${target}" --no-default-features
+        build_arch "${target}" "${ROOT}/rust" --no-default-features
     else
-        build_arch "${target}"
+        build_arch "${target}" "${ROOT}/rust"
     fi
     local bin="${ROOT}/rust/target/${target}/release/nas-webterm"
     [ -x "${bin}" ] || fail "未找到编译产物 ${bin}"
@@ -258,7 +267,8 @@ build_web() {
     (cd "${ROOT}/web" && node scripts/variant-bridge.mjs "${variant}") ||
         fail "生成 ${variant} 变体入口失败"
     rm -rf "${ROOT}/app/ui/assets"
-    (cd "${ROOT}/web" && npx vite build >/dev/null) || fail "前端构建失败"
+    (cd "${ROOT}/web" && "${NODE_BIN}" node_modules/vite/bin/vite.js build >/dev/null) ||
+        fail "前端构建失败"
     if [ "${variant}" = "plain" ]; then
         (cd "${ROOT}/web" && node scripts/postbuild.mjs --plain) || fail "普通版后处理失败"
     else
@@ -299,6 +309,9 @@ stage_variant() {
     local stage_display
     stage_display="$(sed -n 's/^display_name[[:space:]]*=[[:space:]]*//p' "${dest}/manifest" | head -n1 | sed 's/[[:space:]]*$//')"
 
+    # 回调未收到 TRIM 路径时也只能使用本变体的目录。
+    sed -i "s|/var/apps/nas-webterm/|/var/apps/${stage_app}/|g" "${dest}"/cmd/*
+
     # 3) cmd/main：应用名 / 显示名 / 版本号 / 普通版打开 --no-ai
     sed -i "s|^APP_NAME=\"nas-webterm\"|APP_NAME=\"${stage_app}\"|" "${dest}/cmd/main"
     # 版本号从 manifest 同步过来，避免 cmd/main 里的兜底值忘改（升级日志会显示旧版本）
@@ -317,13 +330,7 @@ stage_variant() {
     # 5) 后端二进制
     mkdir -p "${dest}/app/server"
     local arch
-    case "${ARCHS}" in
-        x86_64) archs=(x86_64) ;;
-        aarch64) archs=(aarch64) ;;
-        both | all) archs=(x86_64 aarch64) ;;
-        *) fail "未知架构：${ARCHS}" ;;
-    esac
-    for arch in "${archs[@]}"; do
+    for arch in "${ARCH_LIST[@]}"; do
         cp "${ROOT}/dist/.bins/${variant}/nas-webterm-${arch}" "${dest}/app/server/"
         chmod 755 "${dest}/app/server/nas-webterm-${arch}"
     done
@@ -336,12 +343,14 @@ stage_variant() {
 
     # 7) 源码目录：让每个变体目录都能单独构建
     mkdir -p "${dest}/src"
-    cp -a "${ROOT}/rust" "${ROOT}/web" "${ROOT}/tools" "${dest}/src/"
+    tar --exclude=rust/target --exclude=web/node_modules --exclude=tools/fnpack -cf - rust web tools |
+        tar -xf - -C "${dest}/src"
     cp -a "${ROOT}/build.sh" "${dest}/src/build.sh"
     cp -a "${ROOT}/manifest" "${dest}/src/manifest"
     rm -rf "${dest}/src/rust/target" "${dest}/src/web/node_modules"
+    (cd "${dest}/src/web" && node scripts/variant-bridge.mjs "${variant}")
     if [ "${variant}" = "plain" ]; then
-        rm -rf "${dest}/src/rust/src/ai" "${dest}/src/web/src/ai"
+        rm -rf "${dest}/src/rust/src/ai"
         python3 "${ROOT}/tools/strip-ai-source.py" "${dest}/src" ||
             fail "普通版源码剥离失败"
     fi
@@ -386,14 +395,16 @@ verify_variant_source_build() {
         fi
         echo "  普通版：无 AI 源码 ✔"
     fi
-    # 真的编一次（只编本机架构，够验证源码自洽）
-    local arch target
-    case "$(uname -m)" in
-        x86_64) arch=x86_64; target=x86_64-unknown-linux-gnu ;;
-        aarch64 | arm64) arch=aarch64; target=aarch64-unknown-linux-gnu ;;
-    esac
-    ( cd "${src}/rust" && "${CARGO}" build --release --target "${target}" >/dev/null 2>&1 ) ||
-        fail "${variant} 版源码独立编译失败"
+    # 在本轮选中的架构上验证源码自洽；跨架构时复用同一工具链配置。
+    local arch="${ARCH_LIST[0]}"
+    if [ "${CAN_RUN_PACKAGE}" -eq 1 ]; then
+        arch="${HOST_ARCH}"
+    fi
+    build_arch "${arch}-unknown-linux-gnu" "${src}/rust"
+    (cd "${src}/web" && npm ci --include=dev --no-audit --no-fund --loglevel=error &&
+        npm run build && if [ "${variant}" = plain ]; then node scripts/postbuild.mjs --plain; else node scripts/postbuild.mjs; fi) ||
+        fail "${variant} 前端源码独立构建失败"
+    rm -rf "${src}/web/node_modules" "${src}/app"
     echo "  ${variant} 源码独立编译通过 ✔"
     rm -rf "${src}/rust/target"
 }
@@ -405,7 +416,15 @@ done
 # ---------------------------------------------------------------------------
 step "7/10 冒烟测试"
 if [ "${RUN_SMOKE}" -eq 1 ]; then
-    bash "${ROOT}/tools/smoke-test.sh" plain || fail "冒烟测试失败"
+    bash "${ROOT}/tools/verify-startup-config.sh" || fail "启动配置回归测试失败"
+    if [ "${CAN_RUN_PACKAGE}" -ne 1 ]; then
+        echo "本轮产物不含本机架构 ${HOST_ARCH}，跳过需执行二进制的冒烟测试"
+    else
+        for variant in "${VARIANT_LIST[@]}"; do
+            WT_BIN="${OUT_DIR}/${variant}/app/server/nas-webterm-${HOST_ARCH}" \
+                bash "${ROOT}/tools/smoke-test.sh" "${variant}" || fail "${variant} 冒烟测试失败"
+        done
+    fi
 else
     echo "已通过 --no-test 跳过"
 fi
@@ -414,48 +433,68 @@ fi
 step "8/10 浏览器验证"
 if [ "${RUN_BROWSER}" -eq 1 ]; then
     CHROME_BIN="${CHROME_BIN:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
-    if [ -z "${CHROME_BIN}" ]; then
+    if [ "${CAN_RUN_PACKAGE}" -ne 1 ]; then
+        echo "本轮产物不含本机架构 ${HOST_ARCH}，跳过浏览器验证"
+    elif [ -z "${CHROME_BIN}" ]; then
         echo "未找到 chromium，跳过浏览器验证" >&2
     else
-        DEV_PORT="${DEV_PORT:-18098}"
-        # 用**普通版目录**里的前端 + 普通版二进制：两者必须配套，
-        # 拿 AI 版的页面配普通版后端来测，测的就不是要交付的东西了。
-        "${ROOT}/dist/.bins/plain/nas-webterm-$(uname -m | sed 's/arm64/aarch64/')" \
-            --host 127.0.0.1 --port "${DEV_PORT}" \
-            --ui-dir "${ROOT}/dist/plain/app/ui" --gateway-prefix "/app/nas-webterm" \
-            --app-name "nas-webterm" --version "${APP_VER}" \
-            --cwd "${HOME}" --require-admin false \
-            >"${OUT_DIR}/.browser-test.log" 2>&1 &
-        DEV_PID="$!"
-        trap 'kill "${DEV_PID:-}" 2>/dev/null || true' EXIT
-        sleep 3
-        CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-browser.mjs" \
-            --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" \
-            --title "Web" --expect ".xterm" \
-            --api "./api/healthz" --ws "/app/nas-webterm/api/ws" \
-            --type "echo build-check-ok" \
-            --screenshot "${ROOT}/docs/screenshots/build-verify.png" || fail "浏览器验证失败"
-        CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-vt.mjs" \
-            --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" \
-            --screenshot "${ROOT}/docs/screenshots" --name vt-regression ||
-            fail "VT 兼容性回归测试失败"
-        CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-shortcuts.mjs" \
-            --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" ||
-            fail "快捷键验证失败"
-        # 内置 Nerd Font：终端里的 powerline 图标不能显示成方块
-        CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-nerd-font.mjs" \
-            --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" ||
-            fail "Nerd Font 验证失败"
+        DEV_PID="" AI_TEST_PID="" AI_MOCK_PID="" AI_TEST_DIR=""
+        cleanup_browser_checks() {
+            local pid
+            for pid in "${DEV_PID:-}" "${AI_TEST_PID:-}" "${AI_MOCK_PID:-}"; do
+                [ -n "${pid}" ] || continue
+                kill "${pid}" 2>/dev/null || true
+                wait "${pid}" 2>/dev/null || true
+            done
+            if [ -n "${AI_TEST_DIR:-}" ]; then
+                rm -rf -- "${AI_TEST_DIR}"
+            fi
+        }
+        trap cleanup_browser_checks EXIT
+        if [ "${VARIANTS}" != "ai" ]; then
+            DEV_PORT="${DEV_PORT:-18098}"
+            # 用**普通版目录**里的前端 + 普通版二进制：两者必须配套，
+            # 拿 AI 版的页面配普通版后端来测，测的就不是要交付的东西了。
+            "${ROOT}/dist/.bins/plain/nas-webterm-${HOST_ARCH}" \
+                --host 127.0.0.1 --port "${DEV_PORT}" \
+                --ui-dir "${ROOT}/dist/plain/app/ui" --gateway-prefix "/app/nas-webterm" \
+                --app-name "nas-webterm" --version "${APP_VER}" \
+                --cwd "${HOME}" --require-admin false \
+                >"${OUT_DIR}/.browser-test.log" 2>&1 &
+            DEV_PID="$!"
+            sleep 3
+            CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-browser.mjs" \
+                --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" \
+                --title "Web" --expect ".xterm" \
+                --api "./api/healthz" --ws "/app/nas-webterm/api/ws" \
+                --type "echo build-check-ok" \
+                --screenshot "${ROOT}/docs/screenshots/build-verify.png" || fail "浏览器验证失败"
+            CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-vt.mjs" \
+                --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" \
+                --screenshot "${ROOT}/docs/screenshots" --name vt-regression ||
+                fail "VT 兼容性回归测试失败"
+            CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-shortcuts.mjs" \
+                --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" ||
+                fail "快捷键验证失败"
+            # 内置 Nerd Font：终端里的 powerline 图标不能显示成方块
+            CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-nerd-font.mjs" \
+                --url "http://127.0.0.1:${DEV_PORT}/app/nas-webterm/" ||
+                fail "Nerd Font 验证失败"
+            kill "${DEV_PID}" 2>/dev/null || true
+            wait "${DEV_PID}" 2>/dev/null || true
+            DEV_PID=""
+            rm -f "${OUT_DIR}/.browser-test.log"
+        fi
 
         # AI 版的设置窗：字段回填与保存（普通版没有 AI，跳过）
-        if [ -d "${ROOT}/dist/ai/app/ui" ]; then
+        if [ "${VARIANTS}" != "plain" ]; then
             AI_TEST_PORT="${AI_TEST_PORT:-18096}"
             AI_TEST_DIR="$(mktemp -d)"
             AI_MOCK_PORT="${AI_MOCK_PORT:-18097}"
             "${NODE_BIN}" "${ROOT}/tools/mock-ai.mjs" --port "${AI_MOCK_PORT}" >/dev/null 2>&1 &
             AI_MOCK_PID="$!"
             sleep 1
-            "${ROOT}/dist/.bins/ai/nas-webterm-$(uname -m | sed 's/arm64/aarch64/')" \
+            "${ROOT}/dist/.bins/ai/nas-webterm-${HOST_ARCH}" \
                 --host 127.0.0.1 --port "${AI_TEST_PORT}" \
                 --ui-dir "${ROOT}/dist/ai/app/ui" --gateway-prefix "/app/nas-webterm-ai" \
                 --app-name "nas-webterm-ai" --version "${APP_VER}" \
@@ -481,12 +520,12 @@ if [ "${RUN_BROWSER}" -eq 1 ]; then
                 --screenshot "${ROOT}/docs/screenshots/ai-panel.png" ||
                 fail "AI 面板验证失败"
 
-            kill "${AI_TEST_PID}" "${AI_MOCK_PID}" 2>/dev/null || true
-            rm -rf "${AI_TEST_DIR}"
+            cleanup_browser_checks
+            AI_TEST_PID=""
+            AI_MOCK_PID=""
+            AI_TEST_DIR=""
         fi
-
-        kill "${DEV_PID}" 2>/dev/null || true
-        rm -f "${OUT_DIR}/.browser-test.log"
+        trap - EXIT
     fi
 else
     echo "已跳过（加 --with-browser 可开启）"
@@ -531,45 +570,43 @@ for OUT_FILE in "${PRODUCED[@]}"; do
     tar -tzf "${WORK}/app.tgz" > "${LIST_FILE}" || fail "读取 ${NAME} 的 app.tgz 失败"
     grep -q '\.DS_Store' "${LIST_FILE}" && fail "${NAME} 中残留 .DS_Store"
 
-    for arch in x86_64 aarch64; do
+    for arch in "${ARCH_LIST[@]}"; do
         grep -qx "server/nas-webterm-${arch}" "${LIST_FILE}" || fail "${NAME} 缺少 ${arch} 二进制"
     done
     grep -qx 'ui/index.html' "${LIST_FILE}" || fail "${NAME} 缺少 ui/index.html"
+    [ -x "${WORK}/cmd/main" ] || fail "${NAME} 的 cmd/main 缺失或不可执行"
 
-    # 变体自检：真的把这个包装起来跑一遍，看行为对不对
-    STAGED_MAIN="${WORK}/cmd/main"
-    [ -f "${STAGED_MAIN}" ] || fail "${NAME} 解包后找不到 cmd/main"
-    RUN_DIR="${WORK}/run"
-    mkdir -p "${RUN_DIR}/target" "${RUN_DIR}/var" "${RUN_DIR}/home"
-    cp -a "${WORK}/cmd" "${RUN_DIR}/cmd"
-    cp -a "${WORK}/app.tgz" "${RUN_DIR}/"
-    tar -xzf "${RUN_DIR}/app.tgz" -C "${RUN_DIR}/target"
-    PREFIX_N="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${WORK}/manifest" | head -n1 | tr -d '[:space:]')"
-    (
-        cd "${RUN_DIR}"
-        TRIM_APPDEST="${RUN_DIR}/target" TRIM_PKGVAR="${RUN_DIR}/var" \
-        TRIM_PKGHOME="${RUN_DIR}/home" TRIM_APPVER="${APP_VER}" \
-        TRIM_USERNAME="" TRIM_GID="" \
-        "${RUN_DIR}/cmd/main" start >/dev/null 2>&1
-    )
-    sleep 2
-    AI_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
-        --unix-socket "${RUN_DIR}/target/app.sock" \
-        -H 'X-Trim-Username: admin' -H 'X-Trim-Isadmin: true' \
-        "http://localhost/app/${PREFIX_N}/api/ai/config" 2>/dev/null)"
-    (
-        cd "${RUN_DIR}"
-        TRIM_APPDEST="${RUN_DIR}/target" TRIM_PKGVAR="${RUN_DIR}/var" \
-        TRIM_PKGHOME="${RUN_DIR}/home" TRIM_APPVER="${APP_VER}" \
-        TRIM_USERNAME="" TRIM_GID="" \
-        "${RUN_DIR}/cmd/main" stop >/dev/null 2>&1
-    )
-    if printf '%s' "${NAME}" | grep -q -- '-ai-'; then
-        [ "${AI_CODE}" = "200" ] || fail "${NAME} 是 AI 版，但 /api/ai/config 返回 ${AI_CODE}（应为 200）"
-        echo "  AI 版：/api/ai/config → ${AI_CODE} ✔"
+    # 只有本轮包含本机架构时才启动解包产物。交叉包仍做上面的完整性检查。
+    if [ "${CAN_RUN_PACKAGE}" -eq 1 ]; then
+        RUN_DIR="${WORK}/run"
+        mkdir -p "${RUN_DIR}/target" "${RUN_DIR}/var" "${RUN_DIR}/home"
+        cp -a "${WORK}/cmd" "${RUN_DIR}/cmd"
+        tar -xzf "${WORK}/app.tgz" -C "${RUN_DIR}/target"
+        PREFIX_N="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${WORK}/manifest" | head -n1 | tr -d '[:space:]')"
+        if ! AI_CODE="$(
+            export TRIM_APPDEST="${RUN_DIR}/target" TRIM_PKGVAR="${RUN_DIR}/var"
+            export TRIM_PKGHOME="${RUN_DIR}/home" TRIM_APPVER="${APP_VER}"
+            export TRIM_USERNAME="" TRIM_GID=""
+            # 即使启动或 HTTP 检查失败，也先停止这个临时实例，再删除测试目录。
+            trap '"${RUN_DIR}/cmd/main" stop >/dev/null 2>&1 || true' EXIT
+            "${RUN_DIR}/cmd/main" start >/dev/null 2>&1 || exit 1
+            curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
+                --unix-socket "${RUN_DIR}/target/app.sock" \
+                -H 'X-Trim-Username: admin' -H 'X-Trim-Isadmin: true' \
+                "http://localhost/app/${PREFIX_N}/api/ai/config"
+        )"; then
+            fail "${NAME} 的解包服务启动或接口检查失败"
+        fi
+        case "${PREFIX_N}" in
+            nas-webterm-ai) EXPECTED_AI_CODE=200 ;;
+            nas-webterm) EXPECTED_AI_CODE=404 ;;
+            *) fail "${NAME} 的 appname 不正确：${PREFIX_N}" ;;
+        esac
+        [ "${AI_CODE}" = "${EXPECTED_AI_CODE}" ] ||
+            fail "${NAME} 的 /api/ai/config 返回 ${AI_CODE}（应为 ${EXPECTED_AI_CODE}）"
+        echo "  ${PREFIX_N}：/api/ai/config → ${AI_CODE} ✔"
     else
-        [ "${AI_CODE}" = "404" ] || fail "${NAME} 是普通版，但 /api/ai/config 返回 ${AI_CODE}（应为 404）"
-        echo "  普通版：/api/ai/config → ${AI_CODE} ✔"
+        echo "  ${NAME} 不含本机架构 ${HOST_ARCH}，跳过解包启动检查"
     fi
 
     # 普通版：产物里不能有任何 AI 痕迹

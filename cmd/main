@@ -84,10 +84,27 @@ LOG_FILE="${PKG_VAR}/info.log"
 TEMP_LOG="${TRIM_TEMP_LOGFILE:-}"
 SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
-# 安装向导选项持久化（安装/设置变更时写入）
+# 安装/设置回调写入的是逐行 KEY=VALUE 数据，不是 Shell 脚本。
+# 仅识别配置项，原样保留第一个等号后的值（包括空值和带空格的命令）。
+load_settings() {
+    local line key value
+    while IFS= read -r line || [ -n "${line}" ]; do
+        case "${line}" in
+            *=*)
+                key="${line%%=*}"
+                value="${line#*=}"
+                case "${key}" in
+                    DEFAULT_SHELL | DEFAULT_CWD | STARTUP_COMMAND | IDLE_MINUTES | MAX_SESSIONS | STRICT_ADMIN | SOCKET_MODE | SOCKET_GID | AI_DISABLED)
+                        printf -v "${key}" '%s' "${value}"
+                        ;;
+                esac
+                ;;
+        esac
+    done < "$1"
+}
+
 if [ -r "${PKG_VAR}/settings.env" ]; then
-    # shellcheck disable=SC1091
-    . "${PKG_VAR}/settings.env"
+    load_settings "${PKG_VAR}/settings.env"
 fi
 
 DEFAULT_SHELL="${DEFAULT_SHELL:-/bin/bash}"

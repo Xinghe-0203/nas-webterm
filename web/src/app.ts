@@ -274,7 +274,8 @@ export class App {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
     if (!json?.ok) throw new Error(String(json?.error ?? '读取会话失败'));
-    return Array.isArray(json.data) ? (json.data as SessionInfo[]) : [];
+    if (!Array.isArray(json.data)) throw new Error('无效的会话列表');
+    return json.data as SessionInfo[];
   }
 
   /** 只取存活会话：会话 id → 会话信息；接口失败返回 null（不要当成“没有会话”）。 */
@@ -365,6 +366,7 @@ export class App {
   private async syncSessions(): Promise<void> {
     if (this.syncing) return;
     this.syncing = true;
+    const snapshot = new Map(this.tabs.map(t => [t, t.session.sid]));
     try {
       const list = await this.fetchSessions();
       const live = new Map<string, SessionInfo>();
@@ -377,7 +379,7 @@ export class App {
       // 服务端已不存在的会话：移除对应标签页（不重复 DELETE）。
       for (let i = this.tabs.length - 1; i >= 0; i -= 1) {
         const sid = this.tabs[i].session.sid;
-        if (sid && !live.has(sid) && !this.closingSids.has(sid)) {
+        if (sid && snapshot.get(this.tabs[i]) === sid && !live.has(sid) && !this.closingSids.has(sid)) {
           await this.removeTab(i, false);
         }
       }
@@ -387,7 +389,7 @@ export class App {
       // 这段时间先不加，避免同一个会话出现两个标签页。
       const before = this.tabs.length;
       for (const s of live.values()) {
-        if (s.created < 2) continue;
+        if (s.created < 2 || this.closingSids.has(s.id)) continue;
         if (this.tabs.some((t) => t.session.sid === s.id)) continue;
         this.createTab(null, s.id, this.sessionTitle(s));
       }
@@ -417,6 +419,26 @@ export class App {
     const id = ++this.seq;
     const el = document.createElement('div');
     el.className = 'tab';
+    el.setAttribute('role', 'tab');
+    el.setAttribute('aria-selected', 'false');
+    el.tabIndex = -1;
+    el.addEventListener('keydown', (event) => {
+      if (event.target !== el) return;
+      const index = this.tabs.findIndex(t => t.id === id);
+      const count = this.tabs.length;
+      let next: number;
+      switch (event.key) {
+        case 'ArrowLeft': next = (index + count - 1) % count; break;
+        case 'ArrowRight': next = (index + 1) % count; break;
+        case 'Home': next = 0; break;
+        case 'End': next = count - 1; break;
+        case 'Enter': this.activate(index); return;
+        default: return;
+      }
+      event.preventDefault();
+      this.activate(next);
+      this.tabs[next].el.focus();
+    });
     const defaultLabel = cmd ?? `终端 ${id}`;
     const label = title ?? defaultLabel;
     el.title = label;
@@ -547,6 +569,8 @@ export class App {
     this.tabs.forEach((t, i) => {
       const on = i === index;
       t.el.classList.toggle('active', on);
+      t.el.tabIndex = on ? 0 : -1;
+      t.el.setAttribute('aria-selected', String(on));
       t.panel.classList.toggle('active', on);
     });
     const active = this.tabs[index];
@@ -581,14 +605,6 @@ export class App {
     this.tabs.splice(index, 1);
     tab.el.remove();
     tab.panel.remove();
-    try {
-      await tab.session.close(deleteSession);
-    } finally {
-      if (sid) {
-        // 给 DELETE 请求留一点完成时间，避免 2.5s 后的轮询把会话又加回来。
-        window.setTimeout(() => this.closingSids.delete(sid), 5000);
-      }
-    }
     if (this.tabs.length === 0) {
       this.activeIndex = -1;
       this.showEmpty(true);
@@ -600,6 +616,15 @@ export class App {
       this.updateStatusBar();
     }
     this.persist();
+    try {
+      await tab.session.close(deleteSession);
+    } finally {
+      if (sid) {
+        // 给 DELETE 请求留一点完成时间，避免 2.5s 后的轮询把会话又加回来。
+        window.setTimeout(() => this.closingSids.delete(sid), 5000);
+      }
+    }
+
   }
 
   private restartTab(index: number): void {
@@ -610,12 +635,14 @@ export class App {
     const oldSid = tab.session.sid;
     if (oldSid) {
       this.closingSids.add(oldSid);
-      window.setTimeout(() => this.closingSids.delete(oldSid), 5000);
+
     }
     tab.dotEl.classList.remove('on');
     tab.pid = null;
     this.updateStatusBar();
-    void tab.session.restart();
+    void tab.session.restart().finally(() => {
+      if (oldSid) window.setTimeout(() => this.closingSids.delete(oldSid), 5000);
+    });
     this.activate(index);
   }
 

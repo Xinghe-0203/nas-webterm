@@ -89,10 +89,6 @@ export class InlineAi {
       getSid: opts.getSid,
       panel: opts.panel,
       onState: opts.onState,
-      onFinished: () => {
-        // 任务结束后补一个干净的空行，避免 shell 提示符紧贴着上一段输出
-        opts.sendRaw('\r');
-      },
     });
   }
 

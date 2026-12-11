@@ -20,8 +20,6 @@ export interface AgentHooks {
   panel: AiPanel;
   /** 状态变化（顶栏按钮呼吸 / 面板头部状态） */
   onState?: (state: 'idle' | 'running') => void;
-  /** 任务结束后回调（用于在终端里补一个干净的空行） */
-  onFinished?: () => void;
 }
 
 const MAX_HISTORY = 12;
@@ -68,6 +66,7 @@ export class AgentRunner {
   private acc = '';
   /** 本轮实际显示在面板上的文字（已过滤协议标签）→ 本地历史用它 */
   private shown = '';
+  private historyRevision = 0;
   private filter = new ToolFilter();
   /** 本轮是否已经收到 done / error：收到就说明服务端正常收尾了 */
   private sawDone = false;
@@ -89,6 +88,7 @@ export class AgentRunner {
 
   /** 清空对话历史（面板清空由调用方负责），并开始一段新对话。 */
   reset(): void {
+    this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
     this.convId = '';
@@ -97,6 +97,7 @@ export class AgentRunner {
 
   /** 忘掉当前会话但不清面板（删除记录时用）。 */
   forgetConversation(): void {
+    this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
     this.convId = '';
@@ -105,6 +106,7 @@ export class AgentRunner {
 
   /** 从历史里打开一段对话：回显到面板，并接着它继续聊。 */
   openConversation(conv: Conversation): void {
+    this.historyRevision += 1;
     this.turns = [];
     for (const turn of conv.turns) {
       if (turn.user) this.turns.push({ role: 'user', content: turn.user });
@@ -125,7 +127,9 @@ export class AgentRunner {
   async restoreLast(): Promise<void> {
     const id = this.convId;
     if (!id) return;
+    const revision = this.historyRevision;
     const conv = await getConversation(this.hooks.base, id);
+    if (revision !== this.historyRevision) return;
     if (conv === undefined) {
       // 网络抖动 / 服务暂时不可用：保留 id，下次打开页面再试，
       // 不要因为一次请求失败就把用户正在聊的会话忘掉。
@@ -175,6 +179,7 @@ export class AgentRunner {
     }
 
     this.busy = true;
+    this.historyRevision += 1;
     this.acc = '';
     this.shown = '';
     this.filter = new ToolFilter();
@@ -190,7 +195,8 @@ export class AgentRunner {
     this.lastSeq = 0;
     this.renderedSeq = 0;
     this.hooks.onState?.('running');
-    this.abort = new AbortController();
+    const controller = new AbortController();
+    this.abort = controller;
     // 本次请求由服务端单独拼进 messages；历史里只带之前的轮次，
     // 否则同一句话会出现两次（一次裸文本、一次带终端上下文），模型容易重复执行。
     const history = this.turns.slice(-MAX_HISTORY);
@@ -205,7 +211,7 @@ export class AgentRunner {
       await this.streamWithRetry(sid, text, history, this.abort.signal);
     } catch (e) {
       const err = e as Error;
-      if (err.name !== 'AbortError') {
+      if (this.abort === controller && err.name !== 'AbortError') {
         // 这次请求没有拿到任何回复：本地历史里那条用户消息也撤回，
         // 否则下一轮的上下文里会留下一条「没有人回答」的问题。
         const last = this.turns[this.turns.length - 1];
@@ -214,6 +220,7 @@ export class AgentRunner {
         panel.addNotice(`AI 请求失败：${err.message}`, 'error');
       }
     } finally {
+      if (this.abort !== controller) return;
       this.busy = false;
       this.abort = null;
       this.runId = '';
@@ -221,7 +228,6 @@ export class AgentRunner {
       this.shown = '';
       panel.finish();
       this.hooks.onState?.('idle');
-      this.hooks.onFinished?.();
     }
   }
 
@@ -230,26 +236,26 @@ export class AgentRunner {
     text: string,
     history: ChatTurn[],
     signal: AbortSignal,
+    resume: boolean,
   ): Promise<void> {
-    const res = await fetch(`${this.hooks.base}api/ai/agent`, {
+    const path = resume ? "api/ai/agent/resume" : "api/ai/agent";
+    const res = await fetch(`${this.hooks.base}${path}`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: JSON.stringify(resume ? { sid, runId: this.runId, requestId: this.requestId, afterSeq: this.lastSeq } : {
         sid,
         text,
         messages: history,
         // 服务端据此把这一轮追加到同一条聊天记录里；空 = 新会话
         conversationId: this.convId,
-        // 断线重连：带上任务 id 与已收到的序号，服务端据此接回去
-        resumeRunId: this.runId,
-        // 请求 id：同一条消息的网络重试共用，服务端用它精确识别「重试」
         requestId: this.requestId,
         afterSeq: this.lastSeq,
       }),
       signal,
     });
 
+    signal.throwIfAborted();
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => '');
       const err = new Error(`HTTP ${res.status}${detail ? ` ${detail.slice(0, 200)}` : ''}`);
@@ -266,18 +272,19 @@ export class AgentRunner {
       storeConversation(conv);
     }
 
-    await this.consume(res.body);
+    await this.consume(res.body, signal);
   }
 
   /** 读取 SSE 流并逐条处理事件。 */
-  private async consume(body: ReadableStream<Uint8Array>): Promise<void> {
+  private async consume(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
 
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      signal.throwIfAborted();
+      if (done) throw new Error('事件流提前结束');
       buf += decoder.decode(value, { stream: true });
       let idx = buf.indexOf('\n\n');
       while (idx >= 0) {
@@ -310,6 +317,7 @@ export class AgentRunner {
           // 整条回复再叠一遍。
           if (this.sawDone && ev.type === 'md') continue;
           await this.handleEvent(ev);
+          signal.throwIfAborted();
           if (this.sawDone) {
             // 任务已经真正结束：不用再挂在这个连接上等服务端收尾
             // （done 之后还有几秒的兜底记忆提取，会让「发送」按钮
@@ -341,11 +349,11 @@ export class AgentRunner {
     const maxAttempts = 6;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        await this.stream_(sid, text, history, signal);
+        await this.stream_(sid, text, history, signal, attempt > 0);
         return;
       } catch (e) {
         const err = e as Error;
-        if (err.name === 'AbortError') throw e;
+        if (signal.aborted || err.name === 'AbortError') throw e;
         // 4xx（如 409 已有任务在跑）重试没有意义，直接报给用户
         if (err.name === 'HttpClientError') throw e;
         if (attempt === maxAttempts - 1) throw e;
@@ -409,24 +417,22 @@ export class AgentRunner {
       const { view, answer } = panel.addCommand(cmd, step, auto);
       this.steps.set(step, view);
 
-      const decided: Answer = await answer;
       if (auto) {
-        // 服务端已经直接放行，不需要回传决定
         view.markRunning();
         return;
       }
-      if (decided.decision === 'stop') {
-        view.markStopped();
-        void this.decide(this.runId, 'stop');
-        this.abort?.abort();
-        return;
-      }
-      if (decided.decision === 'skip') {
-        view.markSkipped();
-      } else {
-        view.markRunning();
-      }
-      await this.decide(this.runId, decided.decision, decided.command);
+      const owner = this.abort;
+      const runId = this.runId;
+      void answer.then(async (decided: Answer) => {
+        if (!owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
+        const ok = await this.decide(runId, decided.decision, decided.command, step);
+        if (this.abort !== owner || this.sawDone) return;
+        if (!ok) {
+          view.markError('审批未确认，请查看当前任务状态。');
+        } else if (decided.decision === 'skip') view.markSkipped();
+        else if (decided.decision === 'stop') view.markStopped();
+        else view.markRunning();
+      });
       return;
     }
 
@@ -480,17 +486,18 @@ export class AgentRunner {
     }
   }
 
-  private async decide(runId: string, decision: string, command?: string): Promise<void> {
-    if (!runId) return;
+  private async decide(runId: string, decision: string, command?: string, step?: number): Promise<boolean> {
+    if (!runId) return false;
     try {
-      await fetch(`${this.hooks.base}api/ai/agent/decide`, {
+      const response = await fetch(`${this.hooks.base}api/ai/agent/decide`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runId, decision, command }),
+        body: JSON.stringify({ runId, decision, command, step }),
       });
+      return response.ok;
     } catch {
-      /* 送不到服务端时会等到审批超时，不算致命 */
+      return false;
     }
   }
 }

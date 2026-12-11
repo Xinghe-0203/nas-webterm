@@ -79,7 +79,8 @@ export class AiPanel {
   private onOpenSettings: (() => void) | null = null;
   private assistantEl: HTMLElement | null = null;
   private assistantRaw = '';
-  private raf = 0;
+  private renderTimer = 0;
+  private renderDirty = false;
   private emptyEl: HTMLElement | null = null;
   private ready = false;
   private model = '';
@@ -413,11 +414,12 @@ export class AiPanel {
     this.maybeScrollToEnd();
   }
 
-  /** 流式追加一段 Markdown 原文。整段重渲染，节流到一帧一次。 */
+  /** 流式追加一段 Markdown 原文。合并短时间内的更新，结束时立即刷新。 */
   appendMarkdown(delta: string): void {
     if (!delta) return;
     this.startAssistant();
     this.assistantRaw += delta;
+    this.renderDirty = true;
     this.scheduleRender();
   }
 
@@ -923,19 +925,20 @@ export class AiPanel {
   }
 
   private scheduleRender(): void {
-    if (this.raf) return;
-    this.raf = window.requestAnimationFrame(() => {
-      this.raf = 0;
+    if (this.renderTimer) return;
+    this.renderTimer = window.setTimeout(() => {
+      this.renderTimer = 0;
       this.flushRender();
-    });
+    }, 60);
   }
 
   private flushRender(): void {
-    if (this.raf) {
-      window.cancelAnimationFrame(this.raf);
-      this.raf = 0;
+    if (this.renderTimer) {
+      window.clearTimeout(this.renderTimer);
+      this.renderTimer = 0;
     }
-    if (!this.assistantEl) return;
+    if (!this.assistantEl || !this.renderDirty) return;
+    this.renderDirty = false;
     // 双保险：即使流式过滤器在极端分片下漏了协议标签，也不会渲染到界面上
     this.assistantEl.innerHTML = renderMarkdown(stripProtocolTags(this.assistantRaw));
     this.maybeScrollToEnd();

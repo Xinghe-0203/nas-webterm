@@ -86,10 +86,12 @@ struct TurnRecorder {
     filter: crate::ai::protocol::ProtocolFilter,
     /// 是否已经写进存储（save 幂等；Drop 里再兜一次）
     saved: bool,
+    generation: u64,
+    continued: bool,
 }
 
 impl TurnRecorder {
-    fn new(store: Arc<ChatHistory>, conversation_id: String, user: String) -> Self {
+    fn new(store: Arc<ChatHistory>, conversation_id: String, user: String, generation: u64, continued: bool) -> Self {
         Self {
             store,
             conversation_id,
@@ -97,7 +99,7 @@ impl TurnRecorder {
             blocks: Vec::new(),
             assistant: String::new(),
             filter: crate::ai::protocol::ProtocolFilter::new(),
-            saved: false,
+            saved: false, generation, continued,
         }
     }
 
@@ -123,7 +125,7 @@ impl TurnRecorder {
             blocks: std::mem::take(&mut self.blocks),
             at: now_millis(),
         };
-        self.store.append_turn(&self.conversation_id, turn);
+        self.store.finish_turn(&self.conversation_id, turn, self.generation, self.continued);
     }
 
     /// 记一段助手输出（界面上看到的文本）。
@@ -243,7 +245,7 @@ pub struct AgentRun {
     /// 创建时刻：用于清理卡死（前端异常消失、任务 panic）的僵尸 run
     created: std::time::Instant,
     /// 待审批命令 + 决定回传通道
-    pending: Mutex<Option<(PendingCommand, oneshot::Sender<(Decision, Option<String>)>)>>,
+    pending: Mutex<Option<(usize, tokio::time::Instant, oneshot::Sender<(Decision, Option<String>)>)>>,
     /// 当前步骤号（前端用来对齐卡片）
     step: AtomicU64,
     /// 是否已结束（done 已发出，可以开始新任务）
@@ -389,18 +391,14 @@ impl AgentRun {
     }
 
     /// 前端提交审批结果。返回 false 表示没有待审批的命令（可能已超时）。
-    pub fn decide(&self, decision: Decision, command: Option<String>) -> bool {
-        if matches!(decision, Decision::Stop) {
-            self.cancel();
+    pub fn decide(&self, step: Option<usize>, decision: Decision, command: Option<String>) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() || self.is_finished() ||
+            !pending.as_ref().is_some_and(|(expected, expires, _)| Some(*expected) == step && tokio::time::Instant::now() < *expires) {
+            return false;
         }
-        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.take() {
-            Some((_, tx)) => {
-                let _ = tx.send((decision, command));
-                true
-            }
-            None => false,
-        }
+        let (_, _, tx) = pending.take().unwrap();
+        tx.send((decision, command)).is_ok()
     }
 
     /// 还认不认这个任务。
@@ -409,7 +407,7 @@ impl AgentRun {
     /// * 刚结束（30 秒内）→ 也认：客户端可能正好在「done 之后、结果收到之前」
     ///   掉了连接，带着同一条请求重试，这时要接回原结果而不是重跑一遍；
     /// * 结束很久了 → 不认，当成新任务（用户可能真的又问了一遍同样的话）。
-    fn is_retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         if !self.is_finished() {
             return true;
         }
@@ -427,7 +425,7 @@ impl AgentRun {
     }
 
     /// 超过 2 小时还没结束的 run 一律视为僵尸（正常任务有步数上限 + 审批超时）。
-    fn is_stale(&self) -> bool {
+    pub fn is_stale(&self) -> bool {
         self.created.elapsed() > Duration::from_secs(2 * 3600)
     }
 }
@@ -454,7 +452,13 @@ impl AgentStore {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         // 顺手清掉已结束 / 僵尸任务，避免长期累积（每个 run 都会抓住一个 Session 引用）。
         // 已结束的留 30 秒：客户端可能刚好在 done 之后重试，要能接回原结果。
-        runs.retain(|_, r| r.is_retryable() && !r.is_stale());
+        runs.retain(|_, r| {
+            if r.is_stale() && !r.is_finished() {
+                r.cancel();
+                return true; // Keep ownership until the cancelled worker finishes.
+            }
+            r.is_retryable() && !r.is_stale()
+        });
         if runs.values().any(|r| r.sid == sid) {
             return Err("该会话已有 AI 任务正在运行，请等它结束或先停止".to_string());
         }
@@ -543,6 +547,8 @@ pub async fn run_task(
     memory_path: std::path::PathBuf,
     conversation_id: String,
     history_store: Arc<ChatHistory>,
+    generation: u64,
+    continued: bool,
     bus: Arc<EventBus>,
 ) {
     crate::log_info!("AI agent 任务 {} 开始（会话 {}）：{}", run.id, run.sid, user_text);
@@ -551,7 +557,7 @@ pub async fn run_task(
         bus: bus.clone(),
     };
     // 这次任务的一轮对话，结束时写进聊天记录。
-    let mut recorder = TurnRecorder::new(history_store, conversation_id, user_text.clone());
+    let mut recorder = TurnRecorder::new(history_store, conversation_id, user_text.clone(), generation, continued);
     let mut messages: Vec<serde_json::Value> = Vec::new();
     // 只带最近 N 轮（一轮 = 用户 + 助手两条），由设置决定
     let keep = cfg.history_turns().saturating_mul(2);
@@ -865,6 +871,12 @@ pub async fn run_task(
         // 面板要把「命令 + 目的 + 输出」记录下来，auto 的命令也不该凭空消失。
         // 聊天记录不在这里记：用户可能跳过/停止，没真正执行的命令不该
         // 在历史里显示成「已执行」；等审批完、确定要跑时再记（见下方）。
+        let expires = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
+        let approval = (!auto).then(|| {
+            let (tx, rx) = oneshot::channel();
+            *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, expires, tx));
+            rx
+        });
         let _ = bus.publish(ev(serde_json::json!({
                 "type": "command",
                 "step": step,
@@ -877,35 +889,24 @@ pub async fn run_task(
                 "auto": auto,
             })));
 
-        if !auto {
-            let (ptx, mut prx) = oneshot::channel();
-            {
-                let mut guard = run.pending.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some((pending.clone(), ptx));
-            }
-
-            let decided = tokio::select! {
-                r = tokio::time::timeout(APPROVAL_TIMEOUT, &mut prx) => Some(r),
-                // 用户点了「停止」：立刻收尾，不用再等审批。
-                _ = run.wait_stop() => None,
-                // 客户端断开时不要干等 10 分钟审批：等它回来接着批，
-                // 宽限期到了就当没人管，收尾。
-                _ = bus.wait_no_subscribers() => {
-                    if !run.wait_client().await {
-                        run.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        crate::log_info!("AI agent 任务 {} 等待审批时客户端未回来，停止", run.id);
-                        store.finish(&run.id);
-                        return;
-                    }
-                    // 客户端回来了：重新等一次审批决定
-                    tokio::select! {
-                        r = tokio::time::timeout(APPROVAL_TIMEOUT, &mut prx) => Some(r),
-                        _ = run.wait_stop() => None,
-                    }
+        if let Some(mut prx) = approval {
+            let deadline = tokio::time::sleep_until(expires);
+            tokio::pin!(deadline);
+            let disconnected = async {
+                loop {
+                    bus.wait_no_subscribers().await;
+                    if !run.wait_client().await { break; }
                 }
             };
+            let decided = tokio::select! {
+                biased;
+                _ = run.wait_stop() => None,
+                _ = &mut deadline => None,
+                _ = disconnected => None,
+                r = &mut prx => r.ok(),
+            };
             let (decision, edited) = match decided {
-                Some(Ok(Ok(v))) => v,
+                Some(v) if !run.is_cancelled() => v,
                 // 超时 / 用户停止 / 前端断开：按停止处理
                 _ => {
                     run.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1667,6 +1668,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decision_only_consumes_matching_pending_step_once() {
+        let store = AgentStore::new();
+        let run = store.create("session").unwrap();
+        let other = store.create("other").unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        *run.pending.lock().unwrap() = Some((3, tokio::time::Instant::now() + APPROVAL_TIMEOUT, tx));
+        assert!(!other.decide(Some(3), Decision::Skip, None));
+        assert!(!run.decide(None, Decision::Skip, None));
+        assert!(!run.decide(Some(2), Decision::Skip, None));
+        assert!(run.decide(Some(3), Decision::Skip, None));
+        assert_eq!(rx.try_recv().unwrap().0, Decision::Skip);
+        assert!(!run.decide(Some(3), Decision::Skip, None));
+    }
+
+    #[test]
     fn store_keeps_finished_run_for_retry_window() {
         let store = AgentStore::new();
         let run = store.create("sid-1").expect("应该能创建");
@@ -1699,7 +1715,7 @@ mod tests {
         // 标签被切在两片之间：逐片 strip 会漏掉后半片（`cute_command>`），
         // 增量过滤器必须跨片保持状态，直到闭合标签出现才整段丢弃。
         let store = Arc::new(ChatHistory::load(None));
-        let mut rec = TurnRecorder::new(store.clone(), "conv-test".to_string(), "看看磁盘".to_string());
+        let mut rec = TurnRecorder::new(store.clone(), "conv-test".to_string(), "看看磁盘".to_string(), store.generation(), false);
         rec.push_text("先看整体。");
         rec.push_text("<exec");
         rec.push_text("ute_command>\n<command>df -h</command>\n</execute_");

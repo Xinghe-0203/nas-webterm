@@ -3,7 +3,7 @@
 #
 # 先调用 fnos-fpk-app 技能自带的官方校验脚本（结构/manifest/图标/权限/wizard），
 # 再补充本项目特有的检查：
-#   - app/server/ 下同时存在 x86_64 与 aarch64 两个 ELF，且架构正确；
+#   - app/server/ 下存在所选架构的 ELF，且架构正确；
 #   - cmd/main 里的架构分支与二进制命名一致；
 #   - 包内没有混入开发产物（node_modules、target、.git、源码）。
 #
@@ -14,10 +14,15 @@ set -uo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 FPK="${1:-}"
-[ -n "${FPK}" ] || { echo "用法: $0 <path/to/app.fpk>" >&2; exit 2; }
+[ -n "${FPK}" ] || { echo "用法: $0 <path/to/app.fpk> [x86_64|aarch64|both]" >&2; exit 2; }
 [ -f "${FPK}" ] || { echo "找不到文件: ${FPK}" >&2; exit 2; }
 FPK="$(CDPATH= cd -- "$(dirname -- "${FPK}")" && pwd)/$(basename "${FPK}")"
 
+case "${2:-both}" in
+    x86_64|aarch64) arches=("$2") ;;
+    both|all) arches=(x86_64 aarch64) ;;
+    *) echo "不支持的架构：$2" >&2; exit 2 ;;
+esac
 PASS=0
 FAIL=0
 SKIP=0
@@ -69,13 +74,13 @@ fi
 
 printf '\n\033[1m== 2/3 Rust 载荷\033[0m\n'
 mkdir -p "${TMP_DIR}/x"
-tar -xzf "${FPK}" -C "${TMP_DIR}/x" app.tgz manifest 2>/dev/null
+tar -xzf "${FPK}" -C "${TMP_DIR}/x" app.tgz manifest cmd/main 2>/dev/null || { bad "读取包元数据"; exit 1; }
 if [ -f "${TMP_DIR}/x/app.tgz" ]; then
     mkdir -p "${TMP_DIR}/app"
-    tar -xzf "${TMP_DIR}/x/app.tgz" -C "${TMP_DIR}/app" 2>/dev/null
+    tar -xzf "${TMP_DIR}/x/app.tgz" -C "${TMP_DIR}/app" || exit 1
     ok "app.tgz 已解包"
 
-    for arch in x86_64 aarch64; do
+    for arch in "${arches[@]}"; do
         bin="${TMP_DIR}/app/server/nas-webterm-${arch}"
         if [ -x "${bin}" ]; then
             ok "server/nas-webterm-${arch} 存在且可执行"
@@ -97,8 +102,9 @@ if [ -f "${TMP_DIR}/x/app.tgz" ]; then
     done
 
     # 不该进包的东西
+    tar -tzf "${TMP_DIR}/x/app.tgz" > "${TMP_DIR}/entries" || exit 1
     for junk in 'node_modules/' '.git/' 'rust/target/' 'src/main.rs' 'web/src/'; do
-        if tar -tzf "${TMP_DIR}/x/app.tgz" | grep -q -- "${junk}"; then
+        if grep -Fq -- "${junk}" "${TMP_DIR}/entries"; then
             bad "包内无开发产物 ${junk}"
         else
             ok "包内无开发产物 ${junk}"
@@ -116,12 +122,12 @@ else
 fi
 
 printf '\n\033[1m== 3/3 生命周期脚本一致性\033[0m\n'
-if [ -f "${ROOT}/cmd/main" ]; then
-    grep -q 'nas-webterm-${arch}' "${ROOT}/cmd/main" &&
+if [ -f "${TMP_DIR}/x/cmd/main" ]; then
+    grep -q 'nas-webterm-${arch}' "${TMP_DIR}/x/cmd/main" &&
         ok "cmd/main 按架构选择二进制" || bad "cmd/main 按架构选择二进制"
-    grep -q 'socket-mode' "${ROOT}/cmd/main" &&
+    grep -q 'socket-mode' "${TMP_DIR}/x/cmd/main" &&
         ok "cmd/main 传入 socket 权限" || bad "cmd/main 传入 socket 权限"
-    command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning "${ROOT}/cmd/main" >/dev/null 2>&1 &&
+    command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning "${TMP_DIR}/x/cmd/main" >/dev/null 2>&1 &&
         ok "cmd/main shellcheck 无告警" || skip "cmd/main shellcheck" "（未安装 shellcheck）"
 fi
 
