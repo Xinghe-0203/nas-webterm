@@ -36,6 +36,8 @@ export interface AiBridgeDeps {
 
 export class AiBridgeImpl implements AiBridge {
   readonly enabled = true;
+  private historyRequest = 0;
+  private listRequest = 0;
 
   private panel: AiPanel;
   private runner: InlineAi | null = null;
@@ -183,6 +185,7 @@ export class AiBridgeImpl implements AiBridge {
     const el = this.deps.historyEl;
     if (!el || el.dataset.bound === '1') return;
     el.dataset.bound = '1';
+    el.addEventListener('cancel', () => { this.historyRequest += 1; });
     document.getElementById('ai-history-close')?.addEventListener('click', () => {
       this.closeHistory();
     });
@@ -213,6 +216,7 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   private closeHistory(): void {
+    this.historyRequest += 1;
     const el = this.deps.historyEl;
     if (!el) return;
     if (typeof el.close === 'function') el.close();
@@ -228,7 +232,13 @@ export class AiBridgeImpl implements AiBridge {
       statusEl.textContent = '加载中…';
       statusEl.className = 'ai-cfg-status';
     }
+    const request = ++this.listRequest;
     const items = await listConversations(this.deps.base);
+    if (request !== this.listRequest) return;
+    if (!items) {
+      if (statusEl) statusEl.textContent = '聊天记录加载失败，请稍后重试。';
+      return;
+    }
     listEl.replaceChildren();
     if (statusEl) {
       statusEl.textContent = items.length ? '' : '还没有聊天记录。';
@@ -298,7 +308,9 @@ export class AiBridgeImpl implements AiBridge {
 
   /** 打开某条历史会话：回显到面板，并把会话 id 设为当前会话。 */
   private async openConversation(id: string): Promise<void> {
+    const request = ++this.historyRequest;
     const conv = await getConversation(this.deps.base, id);
+    if (request !== this.historyRequest) return;
     if (!conv) {
       const statusEl = document.getElementById('ai-history-status');
       if (statusEl) {

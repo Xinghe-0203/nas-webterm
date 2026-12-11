@@ -66,6 +66,7 @@ export class AgentRunner {
   private acc = '';
   /** 本轮实际显示在面板上的文字（已过滤协议标签）→ 本地历史用它 */
   private shown = '';
+  private historyRevision = 0;
   private filter = new ToolFilter();
   /** 本轮是否已经收到 done / error：收到就说明服务端正常收尾了 */
   private sawDone = false;
@@ -87,6 +88,7 @@ export class AgentRunner {
 
   /** 清空对话历史（面板清空由调用方负责），并开始一段新对话。 */
   reset(): void {
+    this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
     this.convId = '';
@@ -95,6 +97,7 @@ export class AgentRunner {
 
   /** 忘掉当前会话但不清面板（删除记录时用）。 */
   forgetConversation(): void {
+    this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
     this.convId = '';
@@ -103,6 +106,7 @@ export class AgentRunner {
 
   /** 从历史里打开一段对话：回显到面板，并接着它继续聊。 */
   openConversation(conv: Conversation): void {
+    this.historyRevision += 1;
     this.turns = [];
     for (const turn of conv.turns) {
       if (turn.user) this.turns.push({ role: 'user', content: turn.user });
@@ -123,7 +127,9 @@ export class AgentRunner {
   async restoreLast(): Promise<void> {
     const id = this.convId;
     if (!id) return;
+    const revision = this.historyRevision;
     const conv = await getConversation(this.hooks.base, id);
+    if (revision !== this.historyRevision) return;
     if (conv === undefined) {
       // 网络抖动 / 服务暂时不可用：保留 id，下次打开页面再试，
       // 不要因为一次请求失败就把用户正在聊的会话忘掉。
@@ -173,6 +179,7 @@ export class AgentRunner {
     }
 
     this.busy = true;
+    this.historyRevision += 1;
     this.acc = '';
     this.shown = '';
     this.filter = new ToolFilter();
