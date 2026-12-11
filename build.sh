@@ -405,6 +405,7 @@ done
 # ---------------------------------------------------------------------------
 step "7/10 冒烟测试"
 if [ "${RUN_SMOKE}" -eq 1 ]; then
+    bash "${ROOT}/tools/verify-startup-config.sh" || fail "启动配置回归测试失败"
     bash "${ROOT}/tools/smoke-test.sh" plain || fail "冒烟测试失败"
 else
     echo "已通过 --no-test 跳过"
