@@ -155,9 +155,12 @@ struct AgentStartBody {
 /// 断线重连：接回正在跑的任务。
 #[derive(serde::Deserialize)]
 struct AgentResumeBody {
-    /// 要接回的任务 id（前端从响应头 X-Run-Id 拿到的）
-    #[serde(alias = "runId")]
+    #[serde(default, alias = "runId")]
     run_id: String,
+    #[serde(default)]
+    sid: Option<String>,
+    #[serde(default, alias = "requestId")]
+    request_id: Option<String>,
     /// 已经收到的最后一条事件序号（从 SSE 的 id 字段拿）
     #[serde(default, alias = "afterSeq")]
     after_seq: u64,
@@ -179,7 +182,15 @@ async fn ai_agent_resume(
         )
             .into_response();
     };
-    let Some(run) = state.agents.get(&payload.run_id) else {
+    let run = if payload.run_id.is_empty() {
+        payload.sid.as_deref().and_then(|sid| state.agents.find_by_sid(sid)).filter(|run| {
+            payload.request_id.as_deref().is_some_and(|id| !id.is_empty() && id == run.request_id())
+        })
+    } else {
+        state.agents.get(&payload.run_id)
+            .filter(|run| payload.sid.as_deref().is_none_or(|sid| sid == run.sid))
+    };
+    let Some(run) = run else {
         // 任务已经结束或不存在：前端应当按「任务已结束」处理
         return (
             StatusCode::NOT_FOUND,

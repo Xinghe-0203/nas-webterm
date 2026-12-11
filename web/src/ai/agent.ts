@@ -20,8 +20,6 @@ export interface AgentHooks {
   panel: AiPanel;
   /** 状态变化（顶栏按钮呼吸 / 面板头部状态） */
   onState?: (state: 'idle' | 'running') => void;
-  /** 任务结束后回调（用于在终端里补一个干净的空行） */
-  onFinished?: () => void;
 }
 
 const MAX_HISTORY = 12;
@@ -223,7 +221,6 @@ export class AgentRunner {
       this.shown = '';
       panel.finish();
       this.hooks.onState?.('idle');
-      this.hooks.onFinished?.();
     }
   }
 
@@ -232,20 +229,19 @@ export class AgentRunner {
     text: string,
     history: ChatTurn[],
     signal: AbortSignal,
+    resume: boolean,
   ): Promise<void> {
-    const res = await fetch(`${this.hooks.base}api/ai/agent`, {
+    const path = resume ? "api/ai/agent/resume" : "api/ai/agent";
+    const res = await fetch(`${this.hooks.base}${path}`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: JSON.stringify(resume ? { sid, runId: this.runId, requestId: this.requestId, afterSeq: this.lastSeq } : {
         sid,
         text,
         messages: history,
         // 服务端据此把这一轮追加到同一条聊天记录里；空 = 新会话
         conversationId: this.convId,
-        // 断线重连：带上任务 id 与已收到的序号，服务端据此接回去
-        resumeRunId: this.runId,
-        // 请求 id：同一条消息的网络重试共用，服务端用它精确识别「重试」
         requestId: this.requestId,
         afterSeq: this.lastSeq,
       }),
@@ -346,11 +342,11 @@ export class AgentRunner {
     const maxAttempts = 6;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        await this.stream_(sid, text, history, signal);
+        await this.stream_(sid, text, history, signal, attempt > 0);
         return;
       } catch (e) {
         const err = e as Error;
-        if (signal.aborted || !this.runId || err.name === 'AbortError') throw e;
+        if (signal.aborted || err.name === 'AbortError') throw e;
         // 4xx（如 409 已有任务在跑）重试没有意义，直接报给用户
         if (err.name === 'HttpClientError') throw e;
         if (attempt === maxAttempts - 1) throw e;
@@ -425,7 +421,7 @@ export class AgentRunner {
         const ok = await this.decide(runId, decided.decision, decided.command, step);
         if (this.abort !== owner || this.sawDone) return;
         if (!ok) {
-          panel.addNotice('审批未确认，请查看当前任务状态。', 'error');
+          view.markError('审批未确认，请查看当前任务状态。');
         } else if (decided.decision === 'skip') view.markSkipped();
         else if (decided.decision === 'stop') view.markStopped();
         else view.markRunning();
@@ -495,7 +491,6 @@ export class AgentRunner {
       return response.ok;
     } catch {
       return false;
-      /* 送不到服务端时会等到审批超时，不算致命 */
     }
   }
 }
