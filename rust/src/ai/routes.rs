@@ -323,32 +323,12 @@ async fn ai_agent_start(
         None
     };
 
-    // 同一个会话如果已经有任务在跑：
-    //   * 请求带的 resume_run_id 就是它 → 它自己断线重连，接回去；
-    //   * 请求 id 与它相同 → 是同一条消息的重试（首次响应丢了），
-    //     也接回去，别开第二个任务；
-    //   * 老客户端没带请求 id 时，退回「内容一模一样」判断。
-    // 别的情況（用户发了条新消息）照旧返回 409「已有 AI 任务正在运行」——
-    // 静默吞掉新消息比报错更糟。
+    // Explicit resumes were handled above. Only a matching initial request may reuse this run.
     if let Some(existing) = state.agents.find_by_sid(&payload.sid) {
-        let wanted = payload.resume_run_id.as_deref().unwrap_or("");
-        let rid = payload.request_id.as_deref().filter(|s| !s.is_empty());
-        // 任务「逻辑上已完成」（done 已发）时不算占着会话：允许开新任务。
-        // 但它的事件流可能还在收尾（记忆兜底），客户端若带着同一个
-        // runId / 同一个请求 id / 同一句话来，仍然接回去，避免同一轮被重复执行。
-        //
-        // 判断顺序：
-        //   1. runId 一致 → 同一条任务的重连；
-        //   2. 请求 id 一致 → 同一条消息的重试（最准，能区分「又问了一遍同样的话」）；
-        //   3. 老客户端没请求 id 时退回文本比对（仅在没有 runId 时）。
-        let same_request = wanted == existing.id
-            || match rid {
-                Some(id) => {
-                    let existing_id = existing.request_id();
-                    !existing_id.is_empty() && existing_id == id
-                }
-                None => wanted.is_empty() && payload.text == existing.user_text(),
-            };
+        let same_request = match payload.request_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => id == existing.request_id(),
+            None => payload.text == existing.user_text(),
+        };
         if same_request {
             let bus = existing.bus();
             // 把该任务用的会话 id 一起回给前端：否则前端会继续拿自己

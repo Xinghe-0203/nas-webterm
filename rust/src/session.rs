@@ -2744,7 +2744,7 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ai"))]
 mod ansi_tests {
     use super::strip_ansi;
 

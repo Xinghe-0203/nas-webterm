@@ -414,7 +414,7 @@ export class AiPanel {
     this.maybeScrollToEnd();
   }
 
-  /** 流式追加一段 Markdown 原文。整段重渲染，节流到一帧一次。 */
+  /** 流式追加一段 Markdown 原文。合并短时间内的更新，结束时立即刷新。 */
   appendMarkdown(delta: string): void {
     if (!delta) return;
     this.startAssistant();

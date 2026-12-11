@@ -245,7 +245,7 @@ pub struct AgentRun {
     /// 创建时刻：用于清理卡死（前端异常消失、任务 panic）的僵尸 run
     created: std::time::Instant,
     /// 待审批命令 + 决定回传通道
-    pending: Mutex<Option<(usize, oneshot::Sender<(Decision, Option<String>)>)>>,
+    pending: Mutex<Option<(usize, tokio::time::Instant, oneshot::Sender<(Decision, Option<String>)>)>>,
     /// 当前步骤号（前端用来对齐卡片）
     step: AtomicU64,
     /// 是否已结束（done 已发出，可以开始新任务）
@@ -394,10 +394,10 @@ impl AgentRun {
     pub fn decide(&self, step: Option<usize>, decision: Decision, command: Option<String>) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_cancelled() || self.is_finished() ||
-            !pending.as_ref().is_some_and(|(expected, _)| Some(*expected) == step) {
+            !pending.as_ref().is_some_and(|(expected, expires, _)| Some(*expected) == step && tokio::time::Instant::now() < *expires) {
             return false;
         }
-        let (_, tx) = pending.take().unwrap();
+        let (_, _, tx) = pending.take().unwrap();
         tx.send((decision, command)).is_ok()
     }
 
@@ -452,7 +452,13 @@ impl AgentStore {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         // 顺手清掉已结束 / 僵尸任务，避免长期累积（每个 run 都会抓住一个 Session 引用）。
         // 已结束的留 30 秒：客户端可能刚好在 done 之后重试，要能接回原结果。
-        runs.retain(|_, r| r.is_retryable() && !r.is_stale());
+        runs.retain(|_, r| {
+            if r.is_stale() && !r.is_finished() {
+                r.cancel();
+                return true; // Keep ownership until the cancelled worker finishes.
+            }
+            r.is_retryable() && !r.is_stale()
+        });
         if runs.values().any(|r| r.sid == sid) {
             return Err("该会话已有 AI 任务正在运行，请等它结束或先停止".to_string());
         }
@@ -865,9 +871,10 @@ pub async fn run_task(
         // 面板要把「命令 + 目的 + 输出」记录下来，auto 的命令也不该凭空消失。
         // 聊天记录不在这里记：用户可能跳过/停止，没真正执行的命令不该
         // 在历史里显示成「已执行」；等审批完、确定要跑时再记（见下方）。
+        let expires = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
         let approval = (!auto).then(|| {
             let (tx, rx) = oneshot::channel();
-            *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, tx));
+            *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, expires, tx));
             rx
         });
         let _ = bus.publish(ev(serde_json::json!({
@@ -883,7 +890,7 @@ pub async fn run_task(
             })));
 
         if let Some(mut prx) = approval {
-            let deadline = tokio::time::sleep(APPROVAL_TIMEOUT);
+            let deadline = tokio::time::sleep_until(expires);
             tokio::pin!(deadline);
             let disconnected = async {
                 loop {
@@ -1666,7 +1673,7 @@ mod tests {
         let run = store.create("session").unwrap();
         let other = store.create("other").unwrap();
         let (tx, mut rx) = oneshot::channel();
-        *run.pending.lock().unwrap() = Some((3, tx));
+        *run.pending.lock().unwrap() = Some((3, tokio::time::Instant::now() + APPROVAL_TIMEOUT, tx));
         assert!(!other.decide(Some(3), Decision::Skip, None));
         assert!(!run.decide(None, Decision::Skip, None));
         assert!(!run.decide(Some(2), Decision::Skip, None));
