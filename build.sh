@@ -309,6 +309,9 @@ stage_variant() {
     local stage_display
     stage_display="$(sed -n 's/^display_name[[:space:]]*=[[:space:]]*//p' "${dest}/manifest" | head -n1 | sed 's/[[:space:]]*$//')"
 
+    # 回调未收到 TRIM 路径时也只能使用本变体的目录。
+    sed -i "s|/var/apps/nas-webterm/|/var/apps/${stage_app}/|g" "${dest}"/cmd/*
+
     # 3) cmd/main：应用名 / 显示名 / 版本号 / 普通版打开 --no-ai
     sed -i "s|^APP_NAME=\"nas-webterm\"|APP_NAME=\"${stage_app}\"|" "${dest}/cmd/main"
     # 版本号从 manifest 同步过来，避免 cmd/main 里的兜底值忘改（升级日志会显示旧版本）
