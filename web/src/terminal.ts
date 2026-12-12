@@ -69,44 +69,38 @@ export interface TerminalSessionOpts {
 /** 终端未挂载时的输出缓冲上限（字节） */
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
-/**
- * 终端配色：Windows Terminal 的 Campbell（深色）/ Campbell 浅色变体。
- *
- * 这是 PowerShell 7 / Windows Terminal 的出厂配色，蓝、青、黄、绿的饱和度
- * 与终端里常见的 ls / systemctl 输出更协调；比之前那套纯灰阶更容易分辨
- * 错误（红）、警告（黄）、目录（蓝）。
- */
+/** 深色终端与工作区共用石墨底色，目录、警告和错误保持足够的亮度差。 */
 const DARK_THEME = {
-  background: '#0C0C0C',
-  foreground: '#CCCCCC',
-  cursor: '#FFFFFF',
-  cursorAccent: '#0C0C0C',
-  selectionBackground: 'rgba(255,255,255,0.28)',
-  black: '#0C0C0C',
-  red: '#C50F1F',
-  green: '#13A10E',
-  yellow: '#C19C00',
-  blue: '#0037DA',
-  magenta: '#881798',
-  cyan: '#3A96DD',
-  white: '#CCCCCC',
-  brightBlack: '#767676',
-  brightRed: '#E74856',
-  brightGreen: '#16C60C',
-  brightYellow: '#F9F1A5',
-  brightBlue: '#3B78FF',
-  brightMagenta: '#B4009E',
-  brightCyan: '#61D6D6',
-  brightWhite: '#F2F2F2',
+  background: '#111113',
+  foreground: '#E0E0E4',
+  cursor: '#F2F2F3',
+  cursorAccent: '#111113',
+  selectionBackground: 'rgba(139,180,245,0.32)',
+  black: '#111113',
+  red: '#F47F87',
+  green: '#83C99B',
+  yellow: '#E3BB77',
+  blue: '#80AEF0',
+  magenta: '#C6A0EE',
+  cyan: '#73C8CD',
+  white: '#D4D4D8',
+  brightBlack: '#85858F',
+  brightRed: '#FFA0A4',
+  brightGreen: '#A3E0B7',
+  brightYellow: '#F6D79B',
+  brightBlue: '#A0CAFF',
+  brightMagenta: '#DEBEFF',
+  brightCyan: '#96E3E6',
+  brightWhite: '#F7F7F8',
 };
 
 /** 浅色：Campbell 的浅色变体（Windows Terminal 里 "Campbell Powershell" 的思路）。 */
 const LIGHT_THEME = {
-  background: '#F9F9F9',
-  foreground: '#1A1A1A',
-  cursor: '#000000',
-  cursorAccent: '#F9F9F9',
-  selectionBackground: 'rgba(0,0,0,0.22)',
+  background: '#FFFFFF',
+  foreground: '#19202B',
+  cursor: '#1267CC',
+  cursorAccent: '#FFFFFF',
+  selectionBackground: 'rgba(27,120,240,0.22)',
   black: '#1A1A1A',
   red: '#B01818',
   green: '#107C10',
@@ -215,7 +209,7 @@ export class TerminalSession {
       cursorInactiveStyle: 'outline',
       fontFamily: FONT_STACK,
       fontSize: this.fontSizeValue,
-      lineHeight: 1.2,
+      lineHeight: 1.27,
       letterSpacing: 0,
       scrollback: 8000,
       convertEol: false,
@@ -702,6 +696,7 @@ export class TerminalSession {
   /** 清掉搜索高亮。 */
   searchClear(): void {
     this.searchAddon?.clearDecorations();
+    this.term?.clearSelection();
   }
 
   /**

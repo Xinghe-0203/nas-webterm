@@ -39,6 +39,9 @@
         </div>
 
         <div class="titlebar-actions">
+          <button id="search-toggle" class="wt-btn square" title="搜索终端（Ctrl+Shift+F）" aria-label="搜索终端" aria-controls="searchbar" aria-expanded="false">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M15 8.6a6.3 6.3 0 1 1-12.6 0 6.3 6.3 0 0 1 12.6 0Zm-1.8 4.5 4.4 4.4"/></svg>
+          </button>
           <button id="theme-toggle" class="wt-btn square" title="切换深浅色" aria-label="切换深浅色">
             <svg class="icon-sun" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
               <circle cx="10" cy="10" r="3.4" fill="none" stroke="currentColor" stroke-width="1.3" />
@@ -56,6 +59,9 @@
               <circle cx="10" cy="13.9" r=".75" fill="currentColor" />
             </svg>
           </button>
+          <button id="fullscreen" class="wt-btn square" title="进入全屏" aria-label="进入全屏" hidden>
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 7V3h4m6 0h4v4m0 6v4h-4m-6 0H3v-4"/></svg>
+          </button>
         </div>
       </header>
 
@@ -65,7 +71,7 @@
         <div id="searchbar" class="searchbar" hidden aria-label="终端搜索">
           <input id="search-input" type="search" class="search-input" placeholder="搜索终端内容…"
             aria-label="搜索终端内容" spellcheck="false" autocomplete="off" />
-          <span class="search-hint">Enter 下一个 · Shift+Enter 上一个 · Esc 关闭</span>
+          <span id="search-result" role="status"></span>
           <button id="search-prev" type="button" class="wt-btn square search-btn" title="上一个" aria-label="上一个">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
               <path d="M8 12.4V3.8M4.2 7.2 8 3.4l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -86,22 +92,14 @@
           <div class="empty-card">
             <div class="empty-glyph" aria-hidden="true">&gt;_</div>
             <h2>没有打开的会话</h2>
-            <p>所有标签页都已关闭，后台没有残留的终端进程。</p>
+            <p>点击下方按钮或按 Ctrl + Shift + T 打开终端。</p>
             <button id="empty-new" class="wt-btn primary">新建会话</button>
           </div>
         </div>
-        <!-- 右下角机器人入口：悬浮聊天窗默认关闭，点它才打开 -->
+        <!-- 右下角圆点入口：悬浮聊天窗默认关闭，点它才打开 -->
         <button id="ai-launcher" class="ai-launcher" type="button"
           title="打开 AI 助手（Ctrl+Alt+K）" aria-label="打开 AI 助手"
           aria-controls="ai-dock" aria-expanded="false" data-ai-only>
-          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-            <path d="M12 3.2v2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-            <circle cx="12" cy="2.6" r="1.1" fill="currentColor"/>
-            <rect x="4.4" y="6.4" width="15.2" height="12.2" rx="4.2" fill="none" stroke="currentColor" stroke-width="1.5"/>
-            <circle cx="8.9" cy="11.6" r="1.35" fill="currentColor"/>
-            <circle cx="15.1" cy="11.6" r="1.35" fill="currentColor"/>
-            <path d="M9.3 15.3h5.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-          </svg>
           <span class="ai-launcher-dot" aria-hidden="true"></span>
         </button>
         <!-- 悬浮聊天窗内容由 web/src/ai/panel.ts 动态构建 -->
@@ -110,24 +108,31 @@
 
       <footer class="statusbar">
         <div class="status-left">
-
-          <span class="status-item" title="工作目录"><span class="k">cwd</span><span id="stat-cwd" class="v">—</span></span>
-        </div>
-
-        <span id="clipboard-hint" class="clip-hint" hidden></span>
-        <div class="status-right">
-          <span id="conn" class="conn" title="连接状态">
+          <span id="conn" class="conn" role="status" title="连接状态">
             <span class="led"></span>
             <span class="conn-text">未连接</span>
           </span>
-          <button class="statuslink" popovertarget="session-details" aria-label="会话详情">详情</button>
+          <span class="status-item" title="启动目录">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></svg>
+            <span id="stat-cwd" class="v">—</span>
+          </span>
+        </div>
+        <span id="clipboard-hint" class="clip-hint" role="status" hidden></span>
+        <div class="status-right">
+          <button class="statuslink session-toggle" popovertarget="session-details" aria-label="会话详情" title="会话详情">
+            <span id="stat-shell">—</span>
+            <span id="stat-size">—</span>
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="m5 12 5-5 5 5"/></svg>
+          </button>
           <div id="session-details" popover>
-            <span class="status-item" title="默认 shell"><span class="k">shell</span><span id="stat-shell" class="v">—</span></span>
-          <span class="status-item" title="终端行列数"><span class="k">size</span><span id="stat-size" class="v">—</span></span>
-          <span class="status-item" title="字号"><span class="k">font</span><span id="stat-font" class="v">14px</span></span>
+            <strong>会话详情</strong>
+            <span class="status-item">终端字号 <span id="stat-font" class="v">14px</span></span>
             <div id="stat-session"></div>
           </div>
-          <button id="status-help" class="statuslink" title="快捷键与帮助">快捷键</button>
+          <button id="status-help" class="statuslink" title="快捷键与帮助">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4h14q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V6q0-2 2-2ZM5 8h.1M8 8h.1M12 8h.1M15 8h.1M7 12h6"/></svg>
+            快捷键
+          </button>
         </div>
       </footer>
 
@@ -138,7 +143,6 @@
           <div class="modal-head">
             <div>
               <h2>快捷键与帮助</h2>
-              <p class="modal-sub">Windows Terminal 风格的多标签终端</p>
             </div>
             <button id="help-close" class="wt-btn square" title="关闭" aria-label="关闭">
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -179,7 +183,7 @@
           <div class="modal-head">
             <div>
               <h2>AI 设置</h2>
-              <p class="modal-sub">兼容 OpenAI 接口（DeepSeek、通义千问、Ollama…）。Key 只保存在服务端。</p>
+              <p class="modal-sub">支持兼容 OpenAI 的接口，如 DeepSeek、通义千问和 Ollama。</p>
             </div>
             <button type="button" class="wt-btn square" value="close" id="ai-cfg-close" title="关闭" aria-label="关闭">
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -206,70 +210,75 @@
               <small id="ai-cfg-key-hint">保存在服务端，不会回传到浏览器</small>
             </label>
 
-            <div class="ai-field-row">
-              <label class="ai-field">
-                <span class="ai-label">模型</span>
-                <input type="text" id="ai-cfg-model" placeholder="deepseek-chat" spellcheck="false" />
-              </label>
-              <label class="ai-field">
-                <span class="ai-label">温度</span>
-                <input type="number" id="ai-cfg-temp" min="0" max="2" step="0.1" />
-              </label>
-              <label class="ai-field">
-                <span class="ai-label">思考强度</span>
-                <select id="ai-cfg-effort">
-                  <option value="">默认（不指定）</option>
-                  <option value="low">低（更快）</option>
-                  <option value="medium">中</option>
-                  <option value="high">高（更慢更稳）</option>
-                </select>
-              </label>
-            </div>
-
-            <div class="ai-field-row">
-              <label class="ai-field">
-                <span class="ai-label">模型上下文（tokens）</span>
-                <input type="number" id="ai-cfg-window" min="8000" max="4000000" step="1000" placeholder="1000000" />
-                <small>按模型实际窗口填（1M 填 1000000，200k 填 200000）。终端上下文、长期记忆、对话轮数、步数上限都按它自动分配</small>
-              </label>
-              <label class="ai-field">
-                <span class="ai-label">最大回复长度</span>
-                <input type="number" id="ai-cfg-tokens" min="64" max="32768" step="64" />
-                <small>单条回复的 token 上限</small>
-              </label>
-            </div>
-
-            <div class="ai-derived" id="ai-cfg-derived" aria-live="polite"></div>
-
-            <label class="ai-field switch">
-              <input type="checkbox" id="ai-cfg-context" />
-              <span>把终端最近输出作为上下文</span>
-            </label>
-
-            <label class="ai-field switch">
-              <input type="checkbox" id="ai-cfg-memory" />
-              <span>启用长期记忆（跨会话记住重要信息）</span>
-            </label>
-
             <label class="ai-field">
-              <span class="ai-label">长期记忆内容</span>
-              <textarea id="ai-cfg-memory-text" rows="4" spellcheck="false" placeholder="AI 记下的要点，可直接编辑"></textarea>
-              <small>每行一条，保存后立即生效；容量按模型上下文自动分配（约 8%）。系统提示词由应用统一维护。</small>
+              <span class="ai-label">模型</span>
+              <input type="text" id="ai-cfg-model" placeholder="deepseek-chat" spellcheck="false" />
             </label>
 
             <details class="ai-advanced">
-              <summary>高级参数</summary>
+              <summary>生成参数</summary>
               <div class="ai-advanced-body">
+                <div class="ai-field-row">
+                  <label class="ai-field">
+                    <span class="ai-label">温度</span>
+                    <input type="number" id="ai-cfg-temp" min="0" max="2" step="0.01" />
+                  </label>
+                  <label class="ai-field">
+                    <span class="ai-label">思考强度</span>
+                    <select id="ai-cfg-effort">
+                      <option value="">默认（不指定）</option>
+                      <option value="low">低（更快）</option>
+                      <option value="medium">中</option>
+                      <option value="high">高（更慢更稳）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="ai-field-row">
+                  <label class="ai-field">
+                    <span class="ai-label">模型上下文（tokens）</span>
+                    <input type="number" id="ai-cfg-window" min="8000" max="4000000" step="1" placeholder="1000000" />
+                    <small>按实际窗口填写，1M 填 1000000</small>
+                  </label>
+                  <label class="ai-field">
+                    <span class="ai-label">最大回复长度</span>
+                    <input type="number" id="ai-cfg-tokens" min="64" max="32768" step="1" />
+                    <small>单条回复的 token 上限</small>
+                  </label>
+                </div>
+
+                <div class="ai-derived" id="ai-cfg-derived" aria-live="polite"></div>
                 <label class="ai-field switch">
                   <input type="checkbox" id="ai-cfg-stream" />
-                  <span>流式输出（边生成边显示）</span>
+                  <span>流式输出</span>
+                </label>
+              </div>
+            </details>
+
+            <details class="ai-advanced">
+              <summary>上下文与记忆</summary>
+              <div class="ai-advanced-body">
+                <label class="ai-field switch">
+                  <input type="checkbox" id="ai-cfg-context" />
+                  <span>把终端最近输出作为上下文</span>
+                </label>
+
+                <label class="ai-field switch">
+                  <input type="checkbox" id="ai-cfg-memory" />
+                  <span>启用长期记忆（跨会话记住重要信息）</span>
+                </label>
+
+                <label class="ai-field">
+                  <span class="ai-label">长期记忆内容</span>
+                  <textarea id="ai-cfg-memory-text" rows="4" spellcheck="false" placeholder="AI 记下的要点，可直接编辑"></textarea>
+                  <small>每行一条，保存后生效。</small>
                 </label>
               </div>
             </details>
           </div>
 
           <div class="modal-foot ai-form-foot">
-            <span id="ai-cfg-status" class="ai-cfg-status"></span>
+            <span id="ai-cfg-status" class="ai-cfg-status" role="status"></span>
             <div class="ai-form-actions">
               <button type="button" class="wt-btn text" id="ai-cfg-test">测试连接</button>
               <button type="button" class="wt-btn text" id="ai-cfg-clear-key">清除 Key</button>
@@ -285,7 +294,7 @@
             <div>
               <h2>聊天记录</h2>
               <p class="modal-sub">
-                对话保存在这台 NAS 上：刷新页面、换浏览器都不会丢，点一条可以接着聊。
+                选择一条保存在这台 NAS 上的对话继续。
               </p>
             </div>
             <button type="button" class="wt-btn square" id="ai-history-close" title="关闭" aria-label="关闭">

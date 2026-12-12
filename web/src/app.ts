@@ -95,6 +95,8 @@ export class App {
 
   /** 终端搜索栏（Ctrl+Shift+F，作用于当前活动标签页）。 */
   private searchEl = document.getElementById('searchbar') as HTMLElement;
+  private searchToggle = document.getElementById('search-toggle') as HTMLButtonElement;
+  private searchResult = document.getElementById('search-result') as HTMLElement;
   private searchInput = document.getElementById('search-input') as HTMLInputElement;
 
   constructor(opts: AppOptions) {
@@ -135,7 +137,7 @@ export class App {
       onState: () => undefined,
     });
     await this.ai.init();
-    // AI 版默认收起面板，只在右下角留一个机器人入口；
+    // AI 版默认收起面板，只在右下角留一个圆点入口；
     // 普通版的 bridge 是空实现，这里什么也不会发生。
     this.ai.setVisible(false);
     this.updateClipboardNotice();
@@ -345,6 +347,12 @@ export class App {
   private showEmpty(show: boolean): void {
     const empty = document.getElementById('empty-state');
     if (empty) empty.hidden = !show;
+    this.searchToggle.disabled = show;
+    if (show) {
+      this.closeSearch();
+      this.updateConnIndicator('offline');
+      this.updateStatusBar();
+    }
   }
 
   /**
@@ -465,6 +473,7 @@ export class App {
     closeBtn.className = 'close';
     closeBtn.textContent = '×';
     closeBtn.title = '关闭标签页并结束会话';
+    closeBtn.setAttribute('aria-label', '关闭标签页并结束会话');
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.closeTab(this.tabs.findIndex((t) => t.id === id));
@@ -568,11 +577,7 @@ export class App {
     if (index < 0 || index >= this.tabs.length) return;
     // 搜索只针对当前标签页：切走后把搜索栏和高亮一起清掉，
     // 避免在 A 标签页查的词留在 B 标签页的界面上。
-    if (!this.searchEl.hidden) {
-      this.searchEl.hidden = true;
-      this.searchInput.value = '';
-      for (const t of this.tabs) t.session.searchClear();
-    }
+    this.closeSearch();
     this.activeIndex = index;
     this.tabs.forEach((t, i) => {
       const on = i === index;
@@ -583,6 +588,7 @@ export class App {
     });
     const active = this.tabs[index];
     if (active) {
+      active.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       active.session.mount(active.panel);
       active.session.refreshSize();
       active.session.focus();
@@ -700,7 +706,7 @@ export class App {
     if (this.statEls.shell) this.statEls.shell.textContent = this.shell || '—';
     const tab = this.tabs[this.activeIndex];
     const meta = tab?.session.sid ? this.sessionMeta.get(tab.session.sid) : undefined;
-    if (this.statEls.cwd) this.statEls.cwd.textContent = meta?.cwd || this.cwd || '—';
+    if (this.statEls.cwd) this.statEls.cwd.textContent = tab ? meta?.cwd || this.cwd || '—' : '—';
     if (this.statEls.font) this.statEls.font.textContent = `${this.fontSize}px`;
 
     const size = tab?.session.size;
@@ -807,6 +813,27 @@ export class App {
     });
 
     // ---- 终端搜索（Ctrl+Shift+F）----
+    this.searchToggle.addEventListener('click', () => {
+      if (this.searchEl.hidden) this.openSearch();
+      else this.closeSearch();
+    });
+    const fullscreen = document.getElementById('fullscreen') as HTMLButtonElement;
+    if (document.fullscreenEnabled) {
+      fullscreen.hidden = false;
+      document.addEventListener('fullscreenchange', () => {
+        fullscreen.title = document.fullscreenElement ? '退出全屏' : '进入全屏';
+        fullscreen.setAttribute('aria-label', fullscreen.title);
+        this.focusActive();
+      });
+      fullscreen.addEventListener('click', async () => {
+        try {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else await document.documentElement.requestFullscreen();
+        } catch {
+          fullscreen.title = '浏览器阻止了全屏切换';
+        }
+      });
+    }
     this.searchInput.addEventListener('input', () => this.runSearch(false, true));
     this.searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -1201,6 +1228,7 @@ export class App {
   openSearch(): void {
     if (!this.tabs[this.activeIndex]) return;
     this.searchEl.hidden = false;
+    this.searchToggle.setAttribute('aria-expanded', 'true');
     this.searchInput.focus();
     this.searchInput.select();
     if (this.searchInput.value) this.runSearch(false, true);
@@ -1210,6 +1238,8 @@ export class App {
   closeSearch(): void {
     if (this.searchEl.hidden) return;
     this.searchEl.hidden = true;
+    this.searchToggle.setAttribute('aria-expanded', 'false');
+    this.searchResult.textContent = '';
     this.searchInput.value = '';
     for (const t of this.tabs) t.session.searchClear();
     this.tabs[this.activeIndex]?.session.focus();
@@ -1228,7 +1258,10 @@ export class App {
   }
 
   private runSearch(backward: boolean, incremental = false): void {
-    this.searchActive(this.searchInput.value, backward, incremental);
+    const query = this.searchInput.value;
+    const found = this.searchActive(query, backward, incremental);
+    this.searchResult.textContent = query && !found ? '无匹配' : '';
+    if (!query || !found) this.tabs[this.activeIndex]?.session.searchClear();
   }
 
   // ------------------------------------------------------------------ 持久化

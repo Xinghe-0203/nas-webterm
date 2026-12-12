@@ -112,7 +112,7 @@ export function renderMarkdown(src: string): string {
       const rows = body
         .map((row) => `<tr>${row.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)
         .join('');
-      out.push(`<table class="md-table"><thead><tr>${th}</tr></thead><tbody>${rows}</tbody></table>`);
+      out.push(`<div class="md-table-scroll"><table class="md-table"><thead><tr>${th}</tr></thead><tbody>${rows}</tbody></table></div>`);
       continue;
     }
 

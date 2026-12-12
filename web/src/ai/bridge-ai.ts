@@ -38,6 +38,7 @@ export class AiBridgeImpl implements AiBridge {
   readonly enabled = true;
   private historyRequest = 0;
   private listRequest = 0;
+  private memoryRequest = 0;
 
   private panel: AiPanel;
   private runner: AgentRunner | null = null;
@@ -137,7 +138,7 @@ export class AiBridgeImpl implements AiBridge {
     else if (returnFocus) launcher?.focus();
   }
 
-  /** 右下角小球在任务运行时亮一个呼吸点。 */
+  /** 任务进行时，右下角的圆点呈呼吸动效。 */
   private setLauncherState(state: 'idle' | 'running'): void {
     const launcher = document.getElementById('ai-launcher');
     if (launcher) launcher.dataset.state = state;
@@ -166,7 +167,7 @@ export class AiBridgeImpl implements AiBridge {
     this.runner?.stop();
     this.runner?.reset();
     this.panel.reset();
-    this.panel.addNotice('已开始新的对话。');
+    this.panel.focusInput();
   }
 
   /** 打开「聊天记录」：列出服务端保存的所有会话。 */
@@ -352,7 +353,12 @@ export class AiBridgeImpl implements AiBridge {
 
   openSettings(): void {
     const el = this.deps.settingsEl;
-    if (!el) return;
+    if (!el || el.open) return;
+    const memory = el.querySelector<HTMLTextAreaElement>('#ai-cfg-memory-text')!;
+    memory.disabled = true;
+    memory.value = '';
+    memory.placeholder = '正在读取长期记忆…';
+    const request = ++this.memoryRequest;
     this.bindWindowHint();
     if (typeof el.showModal === 'function') {
       el.showModal();
@@ -363,6 +369,7 @@ export class AiBridgeImpl implements AiBridge {
     // 只 refresh 不回填的话，用户看到的永远是空表单。
     void (async () => {
       await this.refreshConfig();
+      if (request !== this.memoryRequest || !el.open) return;
       await this.fillAiSettings();
     })();
   }
@@ -379,6 +386,10 @@ export class AiBridgeImpl implements AiBridge {
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
     const form = document.getElementById('ai-settings-form') as HTMLFormElement | null;
+    form?.addEventListener('invalid', (event) => {
+      const group = (event.target as HTMLElement).closest('details');
+      if (group) group.open = true;
+    }, true);
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       void this.saveSettingsUi();
@@ -510,26 +521,22 @@ export class AiBridgeImpl implements AiBridge {
       const json = await res.json().catch(() => null);
       if (!json?.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
 
-      // 长期记忆是独立的一份文件，走单独的接口
-      const mem = ($('ai-cfg-memory-text') as HTMLTextAreaElement | null)?.value ?? '';
-      try {
-        await fetch(`${this.deps.base}api/ai/memory`, {
+      // 模型可能在对话期间追加了记忆。只提交用户实际改动过的内容。
+      const memory = $('ai-cfg-memory-text') as HTMLTextAreaElement;
+      if (!memory.disabled && memory.value !== memory.defaultValue) {
+        const saved = await fetch(`${this.deps.base}api/ai/memory`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: mem }),
-        });
-      } catch {
-        /* 记忆保存失败不影响其它配置 */
+          body: JSON.stringify({ text: memory.value }),
+        }).catch(() => null);
+        const result = await saved?.json().catch(() => null);
+        if (!result?.ok) throw new Error('模型设置已保存，长期记忆保存失败，请重试。');
       }
       status.textContent = '已保存';
       status.className = 'ai-cfg-status ok';
       await this.refreshConfig();
-      await this.fillAiSettings();
-      window.setTimeout(() => {
-        status.textContent = '';
-        this.closeSettingsUi();
-      }, 500);
+      this.closeSettingsUi();
     } catch (e) {
       status.textContent = (e as Error).message;
       status.className = 'ai-cfg-status err';
@@ -564,6 +571,7 @@ export class AiBridgeImpl implements AiBridge {
     this.renderDerived(cfg);
     void this.loadMemoryText();
     const hint = $('ai-cfg-key-hint');
+    $('ai-cfg-clear-key').hidden = !cfg.hasKey;
     hint.textContent = cfg.hasKey
       ? `当前 Key：${cfg.keyMask}（保存在服务端）`
       : '保存在服务端，不会回传到浏览器';
@@ -606,12 +614,21 @@ export class AiBridgeImpl implements AiBridge {
   private async loadMemoryText(): Promise<void> {
     const el = document.getElementById('ai-cfg-memory-text') as HTMLTextAreaElement | null;
     if (!el) return;
+    const request = ++this.memoryRequest;
+    el.disabled = true;
     try {
       const res = await fetch(`${this.deps.base}api/ai/memory`, { credentials: 'same-origin' });
       const json = await res.json();
-      if (json?.ok) el.value = String(json.data?.text ?? '');
+      if (request !== this.memoryRequest) return;
+      if (!json?.ok) throw new Error();
+      el.value = String(json.data?.text ?? '');
+      el.defaultValue = el.value;
+      el.placeholder = 'AI 记下的要点，可直接编辑';
+      el.disabled = false;
     } catch {
-      /* 拉不到就保持原样 */
+      if (request !== this.memoryRequest) return;
+      el.value = '';
+      el.placeholder = '读取失败，请重新打开设置后再编辑。';
     }
   }
 

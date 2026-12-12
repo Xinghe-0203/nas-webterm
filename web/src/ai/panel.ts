@@ -1,7 +1,7 @@
 /**
  * AI 聊天框（右下角悬浮窗）。
  *
- * 默认关闭，页面右下角只保留一个机器人小球；点开后才出现这块玻璃面板。
+ * 默认关闭，页面右下角只保留一个圆点；点开后才出现这块玻璃面板。
  * 面板像聊天软件：助手消息带头像，思考过程做成和命令卡片一样的下拉卡片，
  * 命令本身仍是一张可折叠卡片。
  *
@@ -54,16 +54,47 @@ const SIZE_KEY = 'nas-webterm.aiBubble';
 const MIN_W = 320;
 const MIN_H = 340;
 
-/** 助手头像 / 右下角入口共用的机器人图标。 */
-const ROBOT_SVG =
-  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">' +
-  '<path d="M12 4v2.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
-  '<circle cx="12" cy="3.4" r="1" fill="currentColor"/>' +
-  '<rect x="4.8" y="7" width="14.4" height="11.5" rx="3.8" fill="none" stroke="currentColor" stroke-width="1.5"/>' +
-  '<circle cx="9.1" cy="11.7" r="1.25" fill="currentColor"/>' +
-  '<circle cx="14.9" cy="11.7" r="1.25" fill="currentColor"/>' +
-  '<path d="M9.4 15.2h5.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
-  '</svg>';
+/** 进行中的步骤和历史记录使用相同的标题栏。 */
+function activityHeader(expanded: boolean, command?: { text: string; step: number }) {
+  const kind = command ? 'ai-step' : 'ai-think';
+  const head = document.createElement('button');
+  head.type = 'button';
+  head.className = kind + '-head';
+  head.setAttribute('aria-expanded', String(expanded));
+
+  const badge = document.createElement('span');
+  badge.className = kind + '-badge';
+  badge.setAttribute('aria-hidden', 'true');
+  badge.innerHTML = command
+    ? '<svg viewBox="0 0 20 20"><path d="m4 5 5 5-5 5m6 0h6"/></svg>'
+    : '<svg viewBox="0 0 20 20"><path d="M7.5 13.5c0-2-3-2.8-3-6a5.5 5.5 0 0 1 11 0c0 3.2-3 4-3 6zm.8 3h3.4"/></svg>';
+
+  const label = document.createElement('span');
+  label.className = kind + '-label';
+  head.append(badge, label);
+  const cmdEl = document.createElement('code');
+  const setCommand = (text: string) => {
+    if (!command) return;
+    cmdEl.textContent = oneLine(text);
+    head.title = '第 ' + (command.step + 1) + ' 步 · ' + cmdEl.textContent;
+  };
+  if (command) {
+    cmdEl.className = 'ai-step-cmd';
+    setCommand(command.text);
+    head.append(cmdEl);
+  } else {
+    label.textContent = '思考过程';
+  }
+
+  const state = document.createElement('span');
+  state.className = kind + '-state';
+  const chevron = document.createElement('span');
+  chevron.className = 'ai-step-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.innerHTML = '<svg viewBox="0 0 20 20"><path d="m5.5 8 4.5 4.5L14.5 8"/></svg>';
+  head.append(state, chevron);
+  return { head, label, state, setCommand };
+}
 
 interface ThinkView {
   card: HTMLElement;
@@ -101,7 +132,7 @@ export class AiPanel {
   private renderDirty = false;
   private emptyEl: HTMLElement | null = null;
   private ready = false;
-  private model = '';
+  private modelButton: HTMLButtonElement;
   private status: Status = 'idle';
   /**
    * 当前被用户展开的卡片。
@@ -147,16 +178,16 @@ export class AiPanel {
     actions.append(
       this.iconButton('ai-panel-history', '聊天记录', [
         // 时钟 + 顺时针箭头：常见的「历史」图标
-        'M8 4.1a3.9 3.9 0 1 1-3.6 2.4',
-        'M8 2.1v2.2H5.8',
-        'M8 5.6v2.7l1.8 1.1',
+        'M2.4 6A5.8 5.8 0 1 1 2.8 11',
+        'M2 2.8V6h3.2',
+        'M8 4.8v3.4l2 1.3',
       ]),
       this.iconButton('ai-panel-new', '新对话', [
         'M8 3.4v9.2M3.4 8h9.2',
       ]),
       this.iconButton('ai-panel-settings', '设置', [
         'M8 5.6a2.4 2.4 0 1 1 0 4.8 2.4 2.4 0 0 1 0-4.8Z',
-        'M8 1.8v1.3M8 12.9v1.3M1.8 8h1.3M12.9 8h1.3M3.7 3.7l.9.9M11.4 11.4l.9.9M12.3 3.7l-.9.9M4.6 11.4l-.9.9',
+        'M6.5 1.6h3l.5 1.6 1.3.8 1.7-.3 1.5 2.6-1.2 1.2v1l1.2 1.2-1.5 2.6-1.7-.3-1.3.8-.5 1.6h-3L6 12.8 4.7 12l-1.7.3-1.5-2.6 1.2-1.2v-1L1.5 6.3 3 3.7l1.7.3L6 3.2Z',
       ]),
       this.iconButton('ai-panel-close', '收起', ['M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6']),
     );
@@ -180,11 +211,16 @@ export class AiPanel {
     this.input.className = 'ai-input';
     this.input.rows = 1;
     this.input.spellcheck = false;
-    this.input.placeholder = '给 AI 发消息：Enter 发送，Shift+Enter 换行';
+    this.input.title = 'Enter 发送，Shift+Enter 换行';
     this.input.setAttribute('aria-label', '给 AI 发消息');
     this.sendBtn = this.sendButton();
     this.stopBtn = this.stopButton();
-    this.composer.append(this.input, this.stopBtn, this.sendBtn);
+    this.modelButton = document.createElement('button');
+    this.modelButton.type = 'button';
+    this.modelButton.className = 'ai-model';
+    this.modelButton.title = '打开模型设置';
+    this.modelButton.addEventListener('click', () => this.onOpenSettings?.());
+    this.composer.append(this.input, this.modelButton, this.stopBtn, this.sendBtn);
 
     this.root.append(head, this.thread, this.composer);
 
@@ -198,7 +234,7 @@ export class AiPanel {
       this.setOpenCard(null);
       this.scrollToEnd();
     });
-    this.root.append(this.jumpEl);
+    this.composer.append(this.jumpEl);
 
     this.input.addEventListener('input', () => this.autoGrow());
     this.input.addEventListener('keydown', (e) => {
@@ -289,30 +325,8 @@ export class AiPanel {
     card.className = 'ai-think';
     card.dataset.state = 'running';
 
-    const head = document.createElement('button');
-    head.type = 'button';
-    head.className = 'ai-think-head';
-    head.setAttribute('aria-expanded', 'true');
-
-    const badge = document.createElement('span');
-    badge.className = 'ai-think-badge';
-    badge.textContent = '✦';
-
-    const label = document.createElement('span');
-    label.className = 'ai-think-label';
-    label.textContent = '思考过程';
-
-    const state = document.createElement('span');
-    state.className = 'ai-think-state';
+    const { head, state } = activityHeader(true);
     state.textContent = '思考中';
-
-    const chevron = document.createElement('span');
-    chevron.className = 'ai-step-chevron';
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.innerHTML =
-      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    head.append(badge, label, state, chevron);
 
     const body = document.createElement('div');
     body.className = 'ai-think-body';
@@ -392,30 +406,8 @@ export class AiPanel {
     card.className = 'ai-think';
     card.dataset.state = 'done';
 
-    const head = document.createElement('button');
-    head.type = 'button';
-    head.className = 'ai-think-head';
-    head.setAttribute('aria-expanded', 'false');
-
-    const badge = document.createElement('span');
-    badge.className = 'ai-think-badge';
-    badge.textContent = '✦';
-
-    const label = document.createElement('span');
-    label.className = 'ai-think-label';
-    label.textContent = '思考过程';
-
-    const state = document.createElement('span');
-    state.className = 'ai-think-state';
+    const { head, state } = activityHeader(false);
     state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
-
-    const chevron = document.createElement('span');
-    chevron.className = 'ai-step-chevron';
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.innerHTML =
-      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    head.append(badge, label, state, chevron);
 
     const body = document.createElement('div');
     body.className = 'ai-think-body';
@@ -445,38 +437,13 @@ export class AiPanel {
     const failed = cmd.timedOut || (cmd.exitCode !== null && cmd.exitCode !== 0);
     card.dataset.state = failed ? 'error' : 'done';
 
-    const head = document.createElement('button');
-    head.type = 'button';
-    head.className = 'ai-step-head';
-    head.setAttribute('aria-expanded', 'false');
-
-    const badge = document.createElement('span');
-    badge.className = 'ai-step-badge';
-    badge.textContent = String(step + 1);
-
-    const label = document.createElement('span');
-    label.className = 'ai-step-label';
+    const { head, label, state: stateEl } = activityHeader(false, { text: cmd.command, step });
     label.textContent = failed ? '执行失败' : '已执行';
-
-    const cmdEl = document.createElement('code');
-    cmdEl.className = 'ai-step-cmd';
-    cmdEl.textContent = oneLine(cmd.command);
-
-    const stateEl = document.createElement('span');
-    stateEl.className = 'ai-step-state';
     stateEl.textContent = cmd.timedOut
       ? '超时'
       : typeof cmd.exitCode === 'number' && cmd.exitCode !== 0
         ? `退出码 ${cmd.exitCode}`
-        : '完成';
-
-    const chevron = document.createElement('span');
-    chevron.className = 'ai-step-chevron';
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.innerHTML =
-      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    head.append(badge, label, cmdEl, stateEl, chevron);
+        : '';
 
     const body = document.createElement('div');
     body.className = 'ai-step-body';
@@ -549,9 +516,8 @@ export class AiPanel {
   }
 
   setModel(label: string): void {
-    this.model = label || '';
-    this.root.title = this.model ? `模型：${this.model}` : '';
-    this.updateComposer();
+    this.modelButton.textContent = label || '配置模型';
+    this.modelButton.title = label ? `模型设置 · ${label}` : '打开模型设置';
   }
 
   setStatus(status: Status, text?: string): void {
@@ -598,12 +564,9 @@ export class AiPanel {
     this.assistantRaw = '';
     const el = document.createElement('article');
     el.className = 'ai-msg ai-msg-assistant';
-    const avatar = document.createElement('div');
-    avatar.className = 'ai-avatar';
-    avatar.innerHTML = ROBOT_SVG;
     const body = document.createElement('div');
     body.className = 'ai-md';
-    el.append(avatar, body);
+    el.append(body);
     this.thread.append(el);
     this.assistantEl = body;
     this.maybeScrollToEnd();
@@ -639,32 +602,7 @@ export class AiPanel {
     card.className = 'ai-step';
     card.dataset.state = auto ? 'running' : 'pending';
 
-    const head = document.createElement('button');
-    head.type = 'button';
-    head.className = 'ai-step-head';
-    head.setAttribute('aria-expanded', auto ? 'false' : 'true');
-
-    const badge = document.createElement('span');
-    badge.className = 'ai-step-badge';
-    badge.textContent = String(step + 1);
-
-    const label = document.createElement('span');
-    label.className = 'ai-step-label';
-
-    const cmdEl = document.createElement('code');
-    cmdEl.className = 'ai-step-cmd';
-    cmdEl.textContent = oneLine(cmd.command);
-
-    const stateEl = document.createElement('span');
-    stateEl.className = 'ai-step-state';
-
-    const chevron = document.createElement('span');
-    chevron.className = 'ai-step-chevron';
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.innerHTML =
-      '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    head.append(badge, label, cmdEl, stateEl, chevron);
+    const { head, label, state: stateEl, setCommand } = activityHeader(!auto, { text: cmd.command, step });
 
     const body = document.createElement('div');
     body.className = 'ai-step-body';
@@ -751,7 +689,7 @@ export class AiPanel {
       // 卡片保持展开，后续输出直接长在里面
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
-      setState('running', 'AI 正在执行', '执行中');
+      setState('running', '执行中', '');
       this.setOpenCard(card);
       this.keepCardVisible(card);
     });
@@ -784,13 +722,14 @@ export class AiPanel {
         textarea.focus();
         return;
       }
-      cmdEl.textContent = oneLine(next);
+      setCommand(next);
+      cmdBlock.textContent = next;
       settle({ decision: 'run', command: next });
       edit.hidden = true;
       actions.hidden = false;
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
-      setState('running', 'AI 正在执行', '执行中');
+      setState('running', '执行中', '');
       this.setOpenCard(card);
       this.keepCardVisible(card);
     });
@@ -802,13 +741,13 @@ export class AiPanel {
     });
 
     if (auto) {
-      label.textContent = 'AI 正在执行';
-      stateEl.textContent = '执行中';
+      label.textContent = '执行中';
+      stateEl.textContent = '';
       resolveAnswer({ decision: 'run' });
       settled = true;
       this.scrollToEnd();
     } else {
-      label.textContent = 'AI 请求执行';
+      label.textContent = '请求执行';
       stateEl.textContent = cmd.danger ? '高危 · 待确认' : '待确认';
       this.setStatus('waiting');
       this.scrollToEnd();
@@ -817,7 +756,7 @@ export class AiPanel {
     const view: StepView = {
       markRunning: () => {
         if (card.dataset.state === 'pending') {
-          setState('running', 'AI 正在执行', '执行中');
+          setState('running', '执行中', '');
           // 保持展开：输出马上会长在这张卡片里
           body.hidden = false;
           head.setAttribute('aria-expanded', 'true');
@@ -834,6 +773,7 @@ export class AiPanel {
           output.textContent = trimmed;
         }
         if (timedOut) {
+          if (card.dataset.state === 'running') setState('error', '执行失败', '超时');
           const note = document.createElement('p');
           note.className = 'ai-step-note';
           note.textContent = '命令执行超时，这里只是已读取的部分输出。';
@@ -846,9 +786,9 @@ export class AiPanel {
           body.append(note);
           if (card.dataset.state === 'running') setState('error', '执行失败', `退出码 ${exitCode}`);
         } else if (card.dataset.state === 'running') {
-          setState('done', '已执行', '完成');
+          setState('done', '已执行', '');
         }
-        // 执行完就自动折叠：卡片只保留一行「第 N 步 · 命令 · 完成」，
+        // 执行完就自动折叠：卡片只保留一行「执行状态和命令」，
         // 需要看输出时点一下标题即可。否则一张张全展开会把对话挤没。
         body.hidden = true;
         head.setAttribute('aria-expanded', 'false');
@@ -857,15 +797,15 @@ export class AiPanel {
       markSkipped: () => this.markCardSkipped(card, label, stateEl, head, body),
       markStopped: () => this.markCardStopped(card, label, stateEl, head, body),
       markError: (message: string) => {
-        setState('error', '执行失败', '失败');
+        setState('error', '执行失败', '');
         const note = document.createElement('p');
         note.className = 'ai-step-danger';
         note.textContent = message;
         body.append(note);
       },
       markDone: () => {
-        if (card.dataset.state === 'running') setState('done', '已执行', '完成');
-        // 执行完就自动折叠：卡片只保留一行「第 N 步 · 命令 · 完成」，
+        if (card.dataset.state === 'running') setState('done', '已执行', '');
+        // 执行完就自动折叠：卡片只保留一行「执行状态和命令」，
         // 需要看输出时点一下标题即可。否则一张张全展开会把对话挤没。
         body.hidden = true;
         head.setAttribute('aria-expanded', 'false');
@@ -929,8 +869,8 @@ export class AiPanel {
     this.input.placeholder = busy
       ? 'AI 正在处理上一条请求…'
       : this.ready
-        ? '给 AI 发消息：Enter 发送，Shift+Enter 换行'
-        : '尚未配置模型，先打开设置';
+        ? '询问当前终端…  Enter 发送'
+        : '配置模型后即可发送消息';
     this.root.dataset.busy = busy ? '1' : '0';
   }
 
@@ -1011,7 +951,7 @@ export class AiPanel {
   ): void {
     card.dataset.state = 'skipped';
     label.textContent = '已跳过';
-    stateEl.textContent = '跳过';
+    stateEl.textContent = '';
     body.hidden = true;
     head.setAttribute('aria-expanded', 'false');
     this.clearOpenCard(card);
@@ -1027,7 +967,7 @@ export class AiPanel {
   ): void {
     card.dataset.state = 'stopped';
     label.textContent = '已停止';
-    stateEl.textContent = '停止';
+    stateEl.textContent = '';
     body.hidden = true;
     head.setAttribute('aria-expanded', 'false');
     this.clearOpenCard(card);
@@ -1096,19 +1036,35 @@ export class AiPanel {
     if (!this.thread.isConnected) this.root.append(this.thread);
   }
 
-  /**
-   * 空状态：只留一句话，不再堆建议词卡片。
-   * 没有配置模型时给一个直接可点的入口。
-   */
+  /** 提问建议只填入草稿，用户可以修改后再发送。 */
   private renderEmpty(): void {
     const wrap = document.createElement('div');
     wrap.className = 'ai-empty';
-    const line = document.createElement('p');
+    const orb = document.createElement('div');
+    orb.className = 'ai-orb';
+    orb.setAttribute('aria-hidden', 'true');
+    const heading = document.createElement('h2');
+    heading.textContent = this.ready ? '需要我帮你做什么？' : '连接你的 AI 模型';
+    wrap.append(orb, heading);
     if (this.ready) {
-      line.textContent = '在下方输入问题，Enter 发送。';
-      wrap.append(line);
+      const suggestions = [
+        ['查看磁盘空间', '帮我查看各个磁盘的空间占用，哪些分区快满了？'],
+        ['分析系统负载', '检查当前 CPU 和内存占用，列出资源占用最高的进程。'],
+        ['解释终端输出', '解释终端最近的输出，如果有报错，请说明原因和处理方法。'],
+      ];
+      for (const [label, prompt] of suggestions) {
+        const button = this.actionButton(label, 'ghost');
+        button.classList.add('ai-suggestion');
+        button.addEventListener('click', () => {
+          this.input.setRangeText(prompt, this.input.selectionStart, this.input.selectionEnd, 'end');
+          this.autoGrow();
+          this.focusInput();
+        });
+        wrap.append(button);
+      }
     } else {
-      line.textContent = '还没有配置模型。';
+      const line = document.createElement('p');
+      line.textContent = '启用助手并配置接口，就能在这里分析终端输出、排查问题。';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ai-btn primary';

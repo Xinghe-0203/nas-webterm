@@ -170,10 +170,10 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     );
     check('顶栏与聊天框里都不再有 AI 图标/标题', noTopAi === true);
 
-    // AI 版默认收起：右下角只留机器人小球，终端输入不会把面板弹开。
+    // AI 版默认收起：右下角只留圆点，终端输入不会把面板弹开。
     check('AI 面板默认关闭', (await cdp.eval('window.__webterm__.aiVisible')) === false);
     check(
-      '默认显示右下角机器人入口',
+      '默认显示右下角圆点入口',
       (await cdp.eval("!document.getElementById('ai-launcher')?.hidden")) === true,
     );
     check(
@@ -198,11 +198,11 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     check('终端里输入中文仍交给 shell（不再弹 AI）', termChinese.includes('帮我看看磁盘'));
     check('终端输入不自动打开聊天框', (await cdp.eval('window.__webterm__.aiVisible')) === false);
 
-    // 点右下角机器人小球打开悬浮窗
+    // 点右下角圆点打开悬浮窗
     await cdp.eval("document.getElementById('ai-launcher').click()");
     await sleep(600);
     const visible = await waitFor(cdp, 'window.__webterm__.aiVisible', 5000);
-    check('点击机器人小球可以打开面板', visible === true);
+    check('点击圆点可以打开面板', visible === true);
     check(
       '面板打开后小球收起',
       (await cdp.eval("document.getElementById('ai-launcher')?.hidden")) === true,
@@ -259,7 +259,7 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     const card = await waitFor(cdp, "document.querySelector('.ai-step')", 8000);
     check('生成命令卡片', Boolean(card));
     const label = String(await cdp.eval("document.querySelector('.ai-step-label')?.textContent || ''"));
-    check('卡片标题是「AI 正在执行」', label.includes('执行') || label.includes('请求'), `label=${label}`);
+    check('标题显示命令执行状态', label.includes('执行') || label.includes('请求'), `label=${label}`);
     const collapsed = await cdp.eval("document.querySelector('.ai-step-body')?.hidden === true");
     check('命令默认折叠', collapsed === true || collapsed === null);
 
@@ -340,6 +340,14 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
       JSON.stringify(after),
     );
 
+    // 第一轮已完成，保留步骤、正文和表格同屏的回归截图。
+    if (args.screenshot) {
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      const data = shot.result?.data;
+      check('对话截图已生成', Boolean(data), args.screenshot);
+      if (data) fs.writeFileSync(args.screenshot, Buffer.from(data, 'base64'));
+    }
+
     // ---- 6. 框里的输入框能发消息 ----
     // 先等这一轮彻底结束（状态点回到待命、发送按钮出现），否则会撞上「上一条还在进行」
     const idle = await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 10000);
@@ -386,20 +394,11 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     await sleep(400);
     check('新对话清空消息', (await cdp.eval("document.querySelectorAll('.ai-msg').length === 0")) === true);
 
-    // ---- 截图 ----
-    if (args.screenshot) {
-      await cdp.eval("document.querySelector('.ai-input').focus()");
-      await typeText(cdp, '帮我看看磁盘');
-      await press(cdp);
-      await waitFor(cdp, 'Boolean(document.querySelector(".ai-step-output:not([hidden])"))', 15000);
-      await sleep(1500);
-      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      const data = shot.result?.data ?? '';
-      if (data) {
-        fs.writeFileSync(args.screenshot, Buffer.from(data, 'base64'));
-        check('截图已保存', true, args.screenshot);
-      }
-    }
+    await cdp.eval("document.querySelector('.ai-suggestion')?.click()");
+    check(
+      '提问建议只填入草稿',
+      (await cdp.eval("Boolean(document.querySelector('.ai-input')?.value.includes('磁盘') && !document.querySelector('.ai-msg-user'))")) === true,
+    );
   } catch (e) {
     check('执行过程无异常', false, String(e).slice(0, 200));
   } finally {

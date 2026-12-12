@@ -5,9 +5,9 @@
  * 前置：应用以开发模式启动，AI 配置指向 `tools/mock-ai.mjs --reasoning`。
  *
  * 覆盖：
- *   1. AI 面板默认关闭，右下角有机器人小球；点小球才打开悬浮窗；
+ *   1. AI 面板默认关闭，右下角有圆点；点圆点才打开悬浮窗；
  *   2. 模型思考时出现可展开的「思考过程」卡片，正文实时追加；
- *   3. 开始回复后思考卡自动收起，助手消息带机器人头像；
+ *   3. 开始回复后思考卡自动收起，助手正文与思考、命令左对齐；
  *   4. 命令执行后的最终结论留在面板与 /api/ai/history 里；
  *   5. 刷新页面后仍默认关闭；打开后思考卡、命令卡与最终结论都按原样恢复。
  *
@@ -154,14 +154,14 @@ async function sendFromPanel(cdp, text) {
 
     check('AI 面板默认关闭', (await cdp.eval('window.__webterm__.aiVisible')) === false);
     check(
-      '右下角默认显示机器人入口',
-      (await cdp.eval("document.getElementById('ai-launcher') && !document.getElementById('ai-launcher').hidden")) === true,
+      '右下角默认显示圆点入口',
+      (await cdp.eval("document.querySelector('#ai-launcher .ai-launcher-dot')?.getBoundingClientRect().width > 10 && !document.getElementById('ai-launcher').hidden")) === true,
     );
     await cdp.eval("document.getElementById('ai-launcher').click()");
     const visible = await waitFor(cdp, 'window.__webterm__.aiVisible', 6000);
-    check('点机器人小球打开悬浮窗', visible === true);
+    check('点圆点打开悬浮窗', visible === true);
     check(
-      '打开后机器人小球收起',
+      '打开后圆点收起',
       (await cdp.eval("document.getElementById('ai-launcher')?.hidden")) === true,
     );
 
@@ -186,11 +186,11 @@ async function sendFromPanel(cdp, text) {
     await sleep(500);
 
     check(
-      '助手消息带机器人头像',
-      (await cdp.eval("document.querySelector('.ai-msg-assistant .ai-avatar') !== null")) === true,
+      '助手正文与思考、命令左对齐',
+      (await cdp.eval("(() => { const rows = ['.ai-msg-assistant .ai-md', '.ai-think-badge', '.ai-step-badge'].map(sel => document.querySelector(sel)?.getBoundingClientRect().left); return !document.querySelector('.ai-avatar') && Math.max(...rows) - Math.min(...rows) < 1; })()")) === true,
     );
     check(
-      '不存在只有头像的空助手气泡',
+      '不存在空助手回复',
       (await cdp.eval(
         "Array.from(document.querySelectorAll('.ai-msg-assistant .ai-md')).every((el) => el.textContent.trim().length > 0)",
       )) === true,
