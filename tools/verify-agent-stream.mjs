@@ -21,10 +21,24 @@ function response(id, events) {
 
 function fixture() {
   const pending = Promise.withResolvers();
-  const view = { markDone() {}, markStopped() {}, markRunning() {} };
+  const view = { markDone() {}, markStopped() {}, markRunning() {}, setOutput() {}, markSkipped() {}, markError() {} };
   const notices = [];
+  // 面板接口要覆盖 agent.ts 实际会调到的全部方法（2026-12 新增了
+  // endAllThinking / appendMarkdown 等；缺一个就会在 done 分支里抛 TypeError，
+  // 任务重试 6 次后失败）。
   const panel = {
-    addUser() {}, startAssistant() {}, setStatus() {}, finish() {}, endAssistant() {},
+    addUser() {},
+    startAssistant() {},
+    appendMarkdown() {},
+    endAssistant() {},
+    setStatus() {},
+    startThinking() {},
+    appendThinking() {},
+    endThinking() {},
+    endAllThinking() {},
+    finish() {},
+    reset() {},
+    renderConversation() {},
     addNotice(message) { notices.push(message); },
     addCommand() { return { view, answer: pending.promise }; },
   };

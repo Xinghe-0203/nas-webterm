@@ -2,6 +2,15 @@
 
 use std::path::PathBuf;
 
+// AI-ONLY-BEGIN ai-feature-const
+/// 编译期是否带 AI 能力（普通版用 --no-default-features 编译，为 false）。
+#[cfg(feature = "ai")]
+pub const AI_FEATURE: bool = true;
+// AI-ONLY-END ai-feature-const
+/// 普通版：AI 代码根本不进二进制。
+#[cfg(not(feature = "ai"))]
+pub const AI_FEATURE: bool = false;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// unix socket 路径（fnOS 统一网关约定为 ${TRIM_APPDEST}/app.sock）
@@ -46,8 +55,10 @@ pub struct Config {
     /// 普通版：不加载、不注册任何 AI 相关能力（分版构建时由 cmd/main 传入）
     pub no_ai: bool,
 
+    // AI-ONLY-BEGIN ai-config-field
     /// AI 助手配置文件路径（JSON）。为空时只在内存里保存，重启即丢。
     pub ai_config: Option<PathBuf>,
+    // AI-ONLY-END ai-config-field
 }
 
 impl Default for Config {
@@ -73,7 +84,9 @@ impl Default for Config {
             log_max_bytes: 0,
             require_admin: true,
             no_ai: false,
+            // AI-ONLY-BEGIN ai-config-default
             ai_config: None,
+            // AI-ONLY-END ai-config-default
         }
     }
 }
@@ -158,7 +171,9 @@ impl Config {
                     cfg.require_admin = parse_bool(&value()?)
                         .ok_or_else(|| "--require-admin 需要 true/false".to_string())?
                 }
+                // AI-ONLY-BEGIN ai-config-arg
                 "--ai-config" => cfg.ai_config = Some(PathBuf::from(value()?)),
+                // AI-ONLY-END ai-config-arg
                 "--help" | "-h" => {
                     return Err(usage().to_string());
                 }
@@ -205,5 +220,8 @@ pub fn usage() -> &'static str {
      --log-file <path>          日志文件（追加写，超限自动轮转）\n\
      --log-max-bytes <n>        日志轮转阈值（字节，默认 8MB）\n\
      --require-admin <bool>     是否要求管理员身份（默认 true）\n\
-     --ai-config <path>         AI 助手配置文件（JSON，含 API Key）\n"
+     // AI-ONLY-BEGIN ai-config-help
+     --ai-config <path>         AI 助手配置文件（JSON，含 API Key）\n\
+     // AI-ONLY-END ai-config-help
+"
 }

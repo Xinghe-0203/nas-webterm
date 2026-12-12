@@ -149,11 +149,16 @@ fi
 HEALTH="$(curl -s --max-time 10 --unix-socket "${SOCKET}" -H 'X-Trim-Username: admin' -H 'X-Trim-Isadmin: true' "http://localhost${PREFIX}/api/healthz" 2>/dev/null)"
 check "GET /api/healthz 返回 ok" "$(printf '%s' "${HEALTH}" | grep -q '"ok":true' && echo 1 || echo 0)" "${HEALTH:0:80}"
 
+# 健康检查是给监控/排障用的：不带网关注入的管理员头也必须能读
+# （服务只监听 0600 的 unix socket，能连上的本来就是 root/网关）。
+ANON_HEALTH="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket "${SOCKET}" "http://localhost${PREFIX}/api/healthz" 2>/dev/null)"
+check "GET /api/healthz 无需管理员头（200）" "$([ "${ANON_HEALTH}" = "200" ] && echo 1 || echo 0)" "status=${ANON_HEALTH}"
+
 CONFIG="$(curl -s --max-time 10 --unix-socket "${SOCKET}" -H 'X-Trim-Username: admin' -H 'X-Trim-Isadmin: true' "http://localhost${PREFIX}/api/config" 2>/dev/null)"
 check "GET /api/config 返回 shell 配置" "$(printf '%s' "${CONFIG}" | grep -q '"shell"' && echo 1 || echo 0)" "${CONFIG:0:80}"
 
 # --- 8. 管理员校验 ----------------------------------------------------------
-DENIED="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket "${SOCKET}" -H 'X-Trim-Username: guest' -H 'X-Trim-Isadmin: false' "http://localhost${PREFIX}/api/healthz" 2>/dev/null)"
+DENIED="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket "${SOCKET}" -H 'X-Trim-Username: guest' -H 'X-Trim-Isadmin: false' "http://localhost${PREFIX}/api/config" 2>/dev/null)"
 check "非管理员被拒绝（403）" "$([ "${DENIED}" = "403" ] && echo 1 || echo 0)" "status=${DENIED}"
 
 # --- 9. WebSocket 升级 ------------------------------------------------------

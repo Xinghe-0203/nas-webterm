@@ -27,7 +27,7 @@ set -u
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.2.7"
+APP_VERSION="1.3.0"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"

@@ -85,6 +85,7 @@ const FIELD_IDS = [
   'ai-cfg-key-hint',
   'ai-cfg-status',
   'ai-cfg-save',
+  'ai-cfg-test',
 ];
 
 (async () => {
@@ -255,7 +256,15 @@ const FIELD_IDS = [
     );
     check('重新打开设置窗回填的是新值', refilled.model === newModel, `model=${refilled.model}`);
 
-    // 7) 还原，避免污染真实配置
+    // 7) 测试连接：用表单里的地址 / Key / 模型发一次最小请求（mock 会返回 OK）
+    await cdp.eval("document.getElementById('ai-cfg-test') && document.getElementById('ai-cfg-test').click()");
+    await sleep(3000);
+    const testStatus = String(
+      await cdp.eval("(document.getElementById('ai-cfg-status')||{}).textContent||''"),
+    );
+    check('测试连接成功（mock 返回 OK）', testStatus.includes('连接成功'), testStatus.slice(0, 80));
+
+    // 8) 还原，避免污染真实配置
     await cdp.eval(`(async () => {
       const r = await fetch('api/ai/config', {
         method: 'POST',

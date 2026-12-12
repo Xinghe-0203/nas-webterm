@@ -1,5 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
@@ -58,16 +60,6 @@ export interface TerminalSessionOpts {
   onSize?: (cols: number, rows: number) => void;
   /** 服务端明确拒绝（会话数超限等）时回调：提示用户，且不再自动重连 */
   onError?: (message: string, code: string) => void;
-  /**
-   * 键盘输入拦截器。返回 true 表示这次输入已被上层消费（AI 模式），
-   * 不再写进 PTY。普通命令必须原样返回 false，否则终端就没法用了。
-   */
-  interceptInput?: (data: string) => boolean;
-  /**
-   * Shift+Enter：强制把当前行当自然语言交给 AI（xterm 默认会把它变成普通回车）。
-   * 返回 true 表示已处理。
-   */
-  onShiftEnter?: () => boolean;
   /** 右键粘贴（Windows Terminal 的默认行为）；返回 true 表示已处理 */
   onPasteRequest?: () => boolean;
   /** Ctrl+Shift+C；返回 true 表示已处理（没有选中内容时返回 false） */
@@ -162,6 +154,7 @@ export class TerminalSession {
   private ws: WebSocket | null = null;
   private term: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
+  private searchAddon: SearchAddon | null = null;
   private ro: ResizeObserver | null = null;
   private outQueue: Uint8Array[] = [];
   private outQueueBytes = 0;
@@ -242,6 +235,18 @@ export class TerminalSession {
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
 
+    // 搜索（Ctrl+Shift+F）：日志里找关键字比翻屏快得多
+    const searchAddon = new SearchAddon();
+    term.loadAddon(searchAddon);
+    this.searchAddon = searchAddon;
+
+    // 日志里的 http(s) 地址可以直接点开（新标签页，不带 opener）
+    term.loadAddon(
+      new WebLinksAddon((_event, uri) => {
+        window.open(uri, '_blank', 'noopener,noreferrer');
+      }),
+    );
+
     term.open(container);
     this.term = term;
     this.fitAddon = fitAddon;
@@ -255,19 +260,10 @@ export class TerminalSession {
       /* 浏览器不支持 WebGL 时回落到 DOM/Canvas 渲染 */
     }
 
-    // Shift+Enter 在 xterm 里等同于普通回车，没法直接分辨。
-    // 这里在 keydown 阶段先截住它：交给上层决定要不要当成「对 AI 说话」。
-    // Ctrl+Shift+C / V 同理：Windows Terminal 的复制粘贴快捷键，
+    // Ctrl+Shift+C / V：Windows Terminal 的复制粘贴快捷键，
     // 但没有选中内容时要让浏览器自己处理（否则用户复制不了页面上的字）。
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
-      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        const handled = this.opts.onShiftEnter?.() ?? false;
-        if (handled) {
-          e.preventDefault();
-          return false;
-        }
-      }
       // Ctrl+Shift+C：复制选中内容。终端焦点在这里，所以由这一层统一处理，
       // 文档级的全局快捷键不要再管 C/V，否则一次按键会被处理两遍（粘贴两次）。
       if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
@@ -328,7 +324,6 @@ export class TerminalSession {
         this.sendTerminalResponse(data);
         return;
       }
-      if (this.opts.interceptInput?.(data)) return;
       this.sendInput(data);
     });
     term.onBinary((data) => this.sendBinary(data));
@@ -606,6 +601,7 @@ export class TerminalSession {
     this.term?.dispose();
     this.term = null;
     this.fitAddon = null;
+    this.searchAddon = null;
     this.outQueue = [];
     this.outQueueBytes = 0;
     this.pendingAltEnter = false;
@@ -685,6 +681,27 @@ export class TerminalSession {
 
   clearSelection(): void {
     this.term?.clearSelection();
+  }
+
+  /**
+   * 在当前终端里查找文本。返回是否命中（供状态栏 / 自动化验证断言）。
+   *
+   * `backward` = 往回找；`incremental` = 输入过程中即时跳转（不累积装饰）。
+   */
+  searchFind(query: string, backward = false, incremental = false): boolean {
+    const addon = this.searchAddon;
+    if (!addon) return false;
+    if (!query) {
+      addon.clearDecorations();
+      return false;
+    }
+    const options = { caseSensitive: false, regex: false, incremental };
+    return backward ? addon.findPrevious(query, options) : addon.findNext(query, options);
+  }
+
+  /** 清掉搜索高亮。 */
+  searchClear(): void {
+    this.searchAddon?.clearDecorations();
   }
 
   /**

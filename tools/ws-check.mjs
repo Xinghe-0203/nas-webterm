@@ -42,11 +42,34 @@ const ws = new WebSocket(URL_);
 ws.binaryType = 'arraybuffer';
 
 let ready = false;
+let readyInfo = null;
 let output = '';
+let sent = false;
+let finished = false;
 
 const timer = setTimeout(() => {
   fail(`超时：未观察到完整交互（已收到 ${output.length} 字节输出）`);
 }, 15000);
+
+function finish(sid) {
+  if (finished) return;
+  finished = true;
+  clearTimeout(timer);
+  console.log('✓ 命令回显正确：', JSON.stringify(output.slice(-160)));
+  try {
+    ws.close();
+  } catch {
+    /* 忽略 */
+  }
+  if (sid) {
+    const httpBase = URL_.replace(/^ws/, 'http').replace(/\/api\/ws.*$/, '');
+    fetch(`${httpBase}/api/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' })
+      .catch(() => {})
+      .finally(() => process.exit(0));
+  } else {
+    process.exit(0);
+  }
+}
 
 ws.addEventListener('open', () => {
   console.log('✓ WebSocket 已连接');
@@ -59,28 +82,26 @@ ws.addEventListener('message', (event) => {
   if (kind === S_READY) {
     const info = JSON.parse(payload.toString('utf8'));
     ready = true;
+    readyInfo = info;
     console.log(`✓ 收到 READY 帧 sid=${info.sid} shell=${info.shell} pid=${info.pid} ${info.cols}x${info.rows}`);
     setTimeout(() => {
+      sent = true;
       ws.send(frame(C_INPUT, Buffer.from(`${COMMAND}\n`)));
     }, 600);
     return;
   }
   if (kind === S_OUTPUT) {
     output += payload.toString('utf8');
-    if (output.includes(MARK)) {
-      clearTimeout(timer);
-      console.log('✓ 命令回显正确：', JSON.stringify(output.slice(-160)));
-      const sid = readyInfo ? readyInfo.sid : null;
-      ws.close();
-      if (sid) {
-        const httpBase = URL_.replace(/^ws/, 'http').replace(/\/api\/ws.*$/, '');
-        fetch(`${httpBase}/api/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' })
-          .catch(() => {})
-          .finally(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
+    // 终端会先把命令回显出来（里面也有 MARK），真正的「命令输出」在下一行。
+    // 等 MARK 出现两次（回显 + 输出），或者回显后 500ms 没有更多内容再收尾。
+    if (!sent || !output.includes(MARK)) return;
+    if (output.split(MARK).length > 2) {
+      finish(readyInfo ? readyInfo.sid : null);
+      return;
     }
+    setTimeout(() => {
+      if (output.includes(MARK)) finish(readyInfo ? readyInfo.sid : null);
+    }, 500);
     return;
   }
   if (kind === S_EXIT) {
@@ -89,6 +110,8 @@ ws.addEventListener('message', (event) => {
 });
 
 ws.addEventListener('error', () => {
+  // 我们已经拿到结果并主动关闭连接时，关闭瞬间的 error 事件不再算失败
+  if (finished) return;
   clearTimeout(timer);
   fail('WebSocket 连接失败');
 });

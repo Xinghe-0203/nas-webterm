@@ -24,8 +24,8 @@
 1. 从 [Releases](https://github.com/Xinghe-0203/nas-webterm/releases) 下载最新的 `.fpk`；
    也可以自己构建（见第 6 节，产物在 `dist/`）。两个版本任选一个：
 
-   - 普通版：`nas-webterm-1.2.7.fpk`
-   - AI 版：`nas-webterm-ai-1.2.7.fpk`
+   - 普通版：`nas-webterm-1.3.0.fpk`
+   - AI 版：`nas-webterm-ai-1.3.0.fpk`
 
 2. 打开飞牛：**应用中心 → 我的应用 → 手动安装**，选对应的 `.fpk`。
 3. 安装向导直接点下一步（默认值即可）。
@@ -47,6 +47,7 @@
    - 接口地址：例如 `https://api.deepseek.com/v1`
    - API Key
    - 模型名：例如 `deepseek-chat`
+   填完可以点 **测试连接** 先验证（几秒内返回延迟或上游错误原文），确认可用再保存。
 3. 保存，然后点右下角机器人小球打开聊天窗，在里面说：
    - 「看看磁盘满了吗」
    - 「把 /tmp 里三天前的日志删掉」
@@ -70,9 +71,9 @@
 | `Ctrl+Shift+T` | 新建标签页 |
 | `Ctrl+Shift+W` | 关闭当前标签页 |
 | `Ctrl+Tab` | 下一个标签页 |
+| `Ctrl+Shift+F` | 搜索当前终端（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭） |
 | `Ctrl+Alt+K` | 显示 / 收起 AI 面板 |
 | `Ctrl+Alt+A` | 打开 AI 设置 |
-| `Shift+Enter` | 把输入强制当自然语言发给 AI |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴 |
 | `Ctrl +` / `-` / `0` | 放大 / 缩小 / 重置字号 |
 
@@ -88,9 +89,11 @@
 | 全屏 TUI | vim / htop / top 等全屏程序关掉页面再打开也能正确重建 |
 | 真彩色 | 256 色 / truecolor、鼠标、括号粘贴、中日韩宽度 |
 | 内置 Nerd Font | oh-my-posh / starship 图标正常显示，不会变方块 |
+| 终端搜索 | `Ctrl+Shift+F` 查找输出、上下跳转，切换标签页自动清除 |
+| 可点击链接 | 终端里的 http(s) 地址点一下即在新标签页打开 |
 | 深/浅主题 | 一键切换并记住 |
 | 进程守护 | 服务异常退出后自动重启；关标签页回收整棵进程树 |
-| AI 助手（AI 版） | 自然语言 → 命令 → 审批 → 执行 → 回灌输出 → 总结 |
+| AI 助手（AI 版） | 自然语言 → 命令 → 审批 → 执行 → 回灌输出 → 总结；设置里可一键「测试连接」 |
 | 聊天记录（AI 版） | 每轮对话落盘；刷新/换设备还在；可打开历史继续聊 |
 | 断线不丢任务（AI 版） | 手机切后台 / 网络抖动时任务不中断，自动重连续上，输出不丢不重 |
 | 长期记忆（AI 版） | 模型用 `<remember>` 记住重要信息，跨会话保留 |
@@ -193,8 +196,8 @@ cd nas-webterm
 
 | 依赖 | 用途 |
 | --- | --- |
-| Rust 1.75+ | 后端 |
-| Node.js 18+ | 前端 |
+| Rust 1.82+（用 rustup 装最新 stable） | 后端（代码用到 Option::is_none_or 等 1.82 起的 API） |
+| Node.js 22+ | 前端构建与测试脚本（脚本用到内置 WebSocket） |
 | gcc-aarch64-linux-gnu | 交叉编译 ARM（不装就加 `--arch x86_64`） |
 | fnpack | 打 `.fpk`，脚本会自动下载 |
 | chromium | 浏览器测试（可选） |
@@ -228,6 +231,7 @@ node tools/verify-ai-history-ui.mjs --url ...# 聊天记录界面 25 项
 node tools/verify-ai-resume.mjs --url ...    # 断线重连 21 项
 node tools/verify-ai-resume-ui.mjs --url ... # 断线重连（浏览器）8 项
 node tools/verify-ai-thinking.mjs --url ...  # 悬浮窗 / 思考过程 19 项（mock 需 --reasoning）
+node tools/verify-prompt-marker.mjs --bin ...# bash 完成标记（rcfile 兼容）8 项，需要 AI 版二进制
 bash tools/verify-env-ownership.sh          # 环境变量归属 6 项
 bash tools/verify-startup-config.sh         # 启动命令 / 升级默认值 回归
 ```
@@ -248,8 +252,9 @@ bash tools/verify-startup-config.sh         # 启动命令 / 升级默认值 回
 
 ## 8. 版本
 
-当前 **1.2.7**，主要更新：
+当前 **1.3.0**，主要更新：
 
+- 1.3.0：终端搜索（`Ctrl+Shift+F`）与可点击链接；AI 设置新增「测试连接」；修复 AI 读取中文终端输出时的乱码；多行 shell 代码块整段执行（不再按行拆散）；bash 完成标记改用 rcfile 注入，用户 `.bashrc` 覆盖 `PROMPT_COMMAND` 也不影响命令完成判断；CSP 去掉 `script-src 'unsafe-inline'`（每请求 nonce）、卸载「删除配置」时一并清 AI 密钥/记忆/聊天记录、`/api/healthz` 不再要求管理员头；删除废弃的终端内 AI 拦截与 `/api/ai/detect`、`/api/ai/commands`
 - 1.2.7：AI 助手改为右下角悬浮窗（默认收起，点机器人小球打开）；新增可展开的「思考过程」；修复聊天记录恢复丢失最终结论、日志换行污染；构建期检查 glibc 兼容性
 - 1.2.6：AI 任务断线自动重连（手机切后台不再丢输出）、协议标签不再污染聊天记录
 - 1.2.5：AI 聊天记录持久化、聊天记录面板、刷新自动恢复

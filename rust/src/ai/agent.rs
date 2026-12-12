@@ -1411,7 +1411,14 @@ fn clean_output(raw: &str, command: &str) -> String {
     let mut consumed = 0usize;
     while consumed < 8 {
         let Some(first) = lines.first() else { break };
-        let t = normalize_space(first);
+        // bash 的续行提示符（PS2，默认 "> "）：多行命令回显时每行前面都有它。
+        // 只有已经在匹配命令回显（consumed > 0）时才剥——普通输出行如果
+        // 以 "> " 开头，只要拼不成命令前缀，下面的前缀判断就会停下。
+        let t = if consumed > 0 {
+            normalize_space(first.strip_prefix("> ").unwrap_or(first))
+        } else {
+            normalize_space(first)
+        };
         if t.is_empty() {
             lines.remove(0);
             consumed += 1;
@@ -1492,45 +1499,7 @@ fn clamp_chars(s: &str, max: usize) -> String {
     format!("…（前面还有 {} 字符已省略）\n{}", chars.len() - max, tail)
 }
 
-// ---------------------------------------------------------------- 意图识别
-
-/// 判断用户输入是「shell 命令」还是「自然语言」。
-///
-/// 与前端 `web/src/detect.ts` 保持同一套规则（前端在按下回车时同步判断，
-/// 这里用于 `/api/ai/detect` 与测试）。判断顺序（命中即返回）：
-///
-/// 1. 以 `!` 开头 → 强制当命令（去掉 `!`）
-/// 2. 以 `#` 或 `?` 开头 → 强制当自然语言
-/// 3. 含换行且每行都像命令 → 命令（粘贴多行脚本）
-/// 4. 有 shell 元字符 → 命令
-/// 5. 首个可执行 token（跳过 sudo/env/timeout）是路径 / 已知命令 → 命令
-/// 6. 带 `-x` / `--long` 参数 → 命令
-/// 7. 多词纯英文且首词是歧义词 → 自然语言
-/// 8. 其余 → 自然语言
-pub fn detect_kind(text: &str) -> (&'static str, String) {
-    let t = text.trim();
-    if let Some(rest) = t.strip_prefix('!') {
-        return ("command", rest.trim().to_string());
-    }
-    if let Some(rest) = t.strip_prefix('#').or_else(|| t.strip_prefix('?')) {
-        return ("natural", rest.trim().to_string());
-    }
-    if t.contains('\n') {
-        let all_cmds = t
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .all(looks_like_command_line);
-        if all_cmds {
-            return ("command", t.to_string());
-        }
-        return ("natural", t.to_string());
-    }
-    if looks_like_command_line(t) {
-        ("command", t.to_string())
-    } else {
-        ("natural", t.to_string())
-    }
-}
+// ---------------------------------------------------------------- 命令判定
 
 /// 中日韩字符判定：首词是中文就说明这是人话，不是命令。
 fn is_cjk(c: char) -> bool {
@@ -1542,64 +1511,6 @@ fn is_cjk(c: char) -> bool {
         || (0x3040..=0x30FF).contains(&u) // 日文假名
         || (0xAC00..=0xD7AF).contains(&u) // 韩文
 }
-
-/// 服务端扫描 PATH 得到的命令清单，供前端判断「这一行是命令还是自然语言」。
-///
-/// 写死一张命令表永远会漏掉用户自己装的工具（opencode、lazygit、fnpack…），
-/// 漏掉的后果是把命令当成一句话发给模型。这里同时把 shell 内建和常见别名
-/// 带上，并在结果里统一小写（前端只做大小写无关的精确匹配）。
-pub fn command_catalog() -> Vec<String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for word in BUILTINS.iter().chain(SHELL_WORDS.iter()) {
-        set.insert(word.to_ascii_lowercase());
-    }
-
-    // 会话里 shell 用的 PATH 是固定的这一串（见 session::child_env），
-    // 同时把服务进程自己的 PATH 合并进来（开发模式下可能是自定义的）。
-    let mut paths: Vec<String> = vec![
-        "/usr/local/sbin".into(),
-        "/usr/local/bin".into(),
-        "/usr/sbin".into(),
-        "/usr/bin".into(),
-        "/sbin".into(),
-        "/bin".into(),
-    ];
-    if let Ok(extra) = std::env::var("PATH") {
-        for dir in extra.split(':') {
-            if !dir.is_empty() {
-                paths.push(dir.to_string());
-            }
-        }
-    }
-
-    for dir in paths {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with('.') {
-                continue;
-            }
-            // 只收普通可执行文件；符号链接也允许（很多命令是 update-alternatives 的链接）
-            let Ok(meta) = std::fs::metadata(entry.path()) else {
-                continue;
-            };
-            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-                continue;
-            }
-            if name.len() > 64 || name.contains(char::is_whitespace) {
-                continue;
-            }
-            set.insert(name.to_ascii_lowercase());
-        }
-    }
-    set.into_iter().collect()
-}
-
 
 /// shell 内建命令 + 常见别名（不需要在 PATH 里找）
 const BUILTINS: &[&str] = &[
@@ -1901,85 +1812,49 @@ mod tests {
             if text == "先确认内存和缓存" && *seconds == 2));
     }
 
+    /// 一个代码块里的单行是否像命令（无语言标注的裸代码块靠它判断能否执行）。
     #[test]
-    fn detect_shell_command() {
-        assert_eq!(detect_kind("ls -la").0, "command");
-        assert_eq!(detect_kind("pwd").0, "command");
-        assert_eq!(detect_kind("systemctl status nginx").0, "command");
-        assert_eq!(detect_kind("/usr/bin/env bash").0, "command");
-    }
-
-    #[test]
-    fn detect_natural_language() {
-        assert_eq!(detect_kind("帮我看看磁盘满了吗").0, "natural");
-        assert_eq!(detect_kind("install docker please").0, "natural");
-        assert_eq!(detect_kind("my instance is slow, help me").0, "natural");
-        // 中文开头的输入即使后面跟了英文命令名，也还是人话
-        assert_eq!(detect_kind("帮我看看 df -h 的输出").0, "natural");
-        assert_eq!(detect_kind("看一下内存占用 ls 一下").0, "natural");
-    }
-
-    /// 用户自己装的 CLI 也必须当命令执行。
-    /// `opencode` 这类工具不在任何写死的词表里，过去会被当成一句话发给 AI。
-    #[test]
-    fn installed_tool_is_command() {
-        assert_eq!(detect_kind("opencode --help").0, "command");
-        assert_eq!(detect_kind("htop -d 5").0, "command");
-        // 带中文参数也还是命令（cat 在固定词表里）
-        assert_eq!(detect_kind("cat 你好.txt").0, "command");
-        assert_eq!(detect_kind("grep 中文 note.md").0, "command");
-        // 单独一个 opencode：只有真的装了才会被判成命令，没装的机器上跳过
-        if is_in_path("opencode") {
-            assert_eq!(detect_kind("opencode").0, "command");
+    fn command_lines_are_recognized() {
+        for line in [
+            "ls -la",
+            "pwd",
+            "systemctl status nginx",
+            "/usr/bin/env bash",
+            "opencode --help",
+            "htop -d 5",
+            "cat 你好.txt",
+            "grep 中文 note.md",
+            "sudo -u root systemctl restart nginx",
+            "env FOO=1 python3 app.py",
+            "timeout 10 ping -c 3 host",
+            "nohup ./server > out.log 2>&1 &",
+            "ls > out.txt",
+            "echo a=1",
+        ] {
+            assert!(looks_like_command_line(line), "{line}");
         }
-        // 无论装没装，都能在 PATH 扫描结果里找到它（前提是装了）
+        // 用户自己装的 CLI 即使不在固定词表里，也要认成命令（前提是真装了）
         if is_in_path("opencode") {
-            assert!(command_catalog().iter().any(|c| c == "opencode"));
+            assert!(looks_like_command_line("opencode"));
         }
     }
 
-    /// 没有安装的命令 + 英文句子仍然按自然语言处理。
+    /// 自然语言 / 英文句子不能被当成命令执行。
     #[test]
-    fn unknown_words_stay_natural() {
-        assert_eq!(detect_kind("hello").0, "natural");
-        assert_eq!(detect_kind("please check my disks").0, "natural");
-        // 括号、方括号、引号不该让英文句子变成命令
-        assert_eq!(detect_kind("check (please) the disk").0, "natural");
-        assert_eq!(detect_kind("why is it slow [help]").0, "natural");
-        // 但 `=`、`>`、`|` 这类还是命令
-        assert_eq!(detect_kind("echo a=1").0, "command");
-        assert_eq!(detect_kind("ls > out.txt").0, "command");
-    }
-
-    /// 前缀命令要跳过：`sudo systemctl restart x` 真正执行的是 systemctl。
-    #[test]
-    fn wrapper_commands_are_skipped() {
-        assert_eq!(detect_kind("sudo -u root systemctl restart nginx").0, "command");
-        assert_eq!(detect_kind("env FOO=1 python3 app.py").0, "command");
-        assert_eq!(detect_kind("timeout 10 ping -c 3 host").0, "command");
-        assert_eq!(detect_kind("nohup ./server > out.log 2>&1 &").0, "command");
-    }
-
-    #[test]
-    fn command_catalog_has_basics() {
-        let catalog = command_catalog();
-        assert!(catalog.iter().any(|c| c == "ls"));
-        assert!(catalog.iter().any(|c| c == "bash" || c == "sh" || c == "dash"));
-    }
-
-    #[test]
-    fn force_markers() {
-        let (k, v) = detect_kind("!ls -la");
-        assert_eq!(k, "command");
-        assert_eq!(v, "ls -la");
-        assert_eq!(detect_kind("#ls -la").0, "natural");
-        assert_eq!(detect_kind("?df -h").0, "natural");
-    }
-
-    #[test]
-    fn multiline_commands() {
-        assert_eq!(detect_kind("cd /tmp\nls -la").0, "command");
-        assert_eq!(detect_kind("cd /tmp\n帮我看看").0, "natural");
+    fn natural_language_is_not_a_command() {
+        for line in [
+            "帮我看看磁盘满了吗",
+            "install docker please",
+            "my instance is slow, help me",
+            "帮我看看 df -h 的输出",
+            "看一下内存占用 ls 一下",
+            "hello",
+            "please check my disks",
+            "check (please) the disk",
+            "why is it slow [help]",
+        ] {
+            assert!(!looks_like_command_line(line), "{line}");
+        }
     }
 
     #[test]
@@ -2025,5 +1900,16 @@ mod tests {
         assert!(out.contains("systemd"));
         assert!(!out.contains("ps aux"));
         assert!(!out.contains("root@nas"));
+    }
+
+    /// 多行命令（for 循环等）回显时每行前面带 bash 的 PS2 续行提示符 `> `，
+    /// 它不属于程序输出，清洗时要一并剥掉。
+    #[test]
+    fn clean_output_strips_ps2_continuation_echo() {
+        let raw = "for f in a b; do\r\n> printf '%s\\n' \"$f\"\r\n> done\r\n\r\na\r\nb\r\n";
+        let out = clean_output(raw, "for f in a b; do\nprintf '%s\\n' \"$f\"\ndone");
+        assert!(out.contains('a') && out.contains('b'), "{out}");
+        assert!(!out.contains("printf"), "{out}");
+        assert!(!out.contains("done"), "{out}");
     }
 }

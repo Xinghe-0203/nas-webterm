@@ -7,8 +7,11 @@
     <meta name="color-scheme" content="dark light" />
     <link rel="icon" type="image/png" href="__FN_BASE_RAW__images/icon_64.png" />
     <title>Web 终端</title>
-    <script>
-      // 网关前缀由 Rust 服务在响应时注入；这里只是占位。
+    <!--
+      内联脚本：网关前缀由 Rust 服务在响应时注入（nonce 由服务端按请求生成，
+      CSP 里不再需要 script-src 'unsafe-inline'）。
+    -->
+    <script nonce="__FN_NONCE__">
       window.__FN__ = {
         base: "__FN_BASE_RAW__",
         baseRaw: "__FN_BASE_RAW__",
@@ -58,6 +61,27 @@
 
       <main class="workspace">
         <div id="panes" class="panes"></div>
+        <!-- 终端搜索（Ctrl+Shift+F）：绝对定位在工作区右上角 -->
+        <div id="searchbar" class="searchbar" hidden aria-label="终端搜索">
+          <input id="search-input" type="search" class="search-input" placeholder="搜索终端内容…"
+            aria-label="搜索终端内容" spellcheck="false" autocomplete="off" />
+          <span class="search-hint">Enter 下一个 · Shift+Enter 上一个 · Esc 关闭</span>
+          <button id="search-prev" type="button" class="wt-btn square search-btn" title="上一个" aria-label="上一个">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path d="M8 12.4V3.8M4.2 7.2 8 3.4l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="search-next" type="button" class="wt-btn square search-btn" title="下一个" aria-label="下一个">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path d="M8 3.6v8.6M4.2 8.8 8 12.6l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="search-close" type="button" class="wt-btn square search-btn" title="关闭搜索" aria-label="关闭搜索">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
         <div id="empty-state" class="empty-state" hidden>
           <div class="empty-card">
             <div class="empty-glyph" aria-hidden="true">&gt;_</div>
@@ -127,12 +151,11 @@
             <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></span><span>关闭当前标签页</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>Tab</kbd></span><span>切换到下 / 上一个标签页</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd><kbd>V</kbd></span><span>复制选中内容 / 粘贴</span>
+            <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></span><span>在终端里搜索（Enter 下一个 / Shift+Enter 上一个）</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>V</kbd></span><span>粘贴（浏览器原生，任何访问方式都可用）</span>
             <span class="keys"><kbd>右键</kbd></span><span>粘贴剪贴板</span>
             <span class="keys" data-ai-only><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></span><span data-ai-only>显示 / 收起 AI 面板</span>
             <span class="keys" data-ai-only><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>A</kbd></span><span data-ai-only>打开 AI 设置</span>
-            <span class="keys" data-ai-only><kbd>Shift</kbd><kbd>Enter</kbd></span><span data-ai-only>把当前输入当自然语言发给 AI</span>
-            <span class="keys" data-ai-only><kbd>!</kbd> / <kbd>#</kbd></span><span data-ai-only>强制当命令 / 强制当对话</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>+</kbd><kbd>-</kbd><kbd>0</kbd></span><span>放大 / 缩小 / 复位字号</span>
             <span class="keys"><kbd>Alt</kbd><kbd>Shift</kbd><kbd>1</kbd>…<kbd>9</kbd></span><span>跳到第 N 个标签页</span>
             <span class="keys"><kbd>中键</kbd></span><span>关闭点击的标签页</span>
@@ -248,6 +271,7 @@
           <div class="modal-foot ai-form-foot">
             <span id="ai-cfg-status" class="ai-cfg-status"></span>
             <div class="ai-form-actions">
+              <button type="button" class="wt-btn text" id="ai-cfg-test">测试连接</button>
               <button type="button" class="wt-btn text" id="ai-cfg-clear-key">清除 Key</button>
               <button type="submit" class="wt-btn primary" id="ai-cfg-save">保存</button>
             </div>

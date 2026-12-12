@@ -227,7 +227,9 @@ print('DECRQM=' + d4.hex())
     await typeText(cdp, 'vim -u NONE -c q');
     await sleep(1600);
     const afterVim = await cdp.eval('window.__webterm__.activeBufferText()');
-    check('vim 正常启动并退出（回归）', /root@[^\n]*#/.test(afterVim),
+    // 提示符因环境而异（NAS 上是 root@...#，开发机上是 user@host:~$），
+    // 这里只验证「vim 退出后 shell 提示符回来了」，不写死 root 前缀。
+    check('vim 正常启动并退出（回归）', /[A-Za-z0-9_.-]+@[^\n]*[#$]/.test(afterVim),
       JSON.stringify(afterVim.slice(-100)));
 
     const shotDir = args.screenshot || path.join(process.cwd(), 'docs', 'screenshots');

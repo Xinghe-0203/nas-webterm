@@ -341,6 +341,58 @@ async function pressCombo(cdp, key, code, keyCode, mods = 8) {
     const tabsAfter = await cdp.eval('window.__webterm__.tabCount');
     check('Ctrl+Shift+T 新建标签页', tabsAfter === tabsBefore + 1, `${tabsBefore} → ${tabsAfter}`);
 
+    // ---- 终端搜索（Ctrl+Shift+F）----
+    // 先在当前（新）标签页里制造一段可搜索的输出，再走快捷键打开搜索栏。
+    const needle = `SEARCH-${Date.now().toString().slice(-6)}`;
+    let wrote = false;
+    for (let i = 0; i < 30 && !wrote; i += 1) {
+      wrote = Boolean(await cdp.eval(
+        `(() => {
+          const s = window.__webterm__.activeSession();
+          if (!s) return false;
+          s.writeInput(${JSON.stringify(`printf '%s\\n' ${needle}\r`)});
+          return true;
+        })()`,
+      ));
+      if (!wrote) await sleep(250);
+    }
+    await sleep(900);
+    const bufSearch = String(await cdp.eval('window.__webterm__.activeBufferText()'));
+    check('搜索前终端里有目标文本', bufSearch.includes(needle), '');
+
+    await cdp.eval('window.__webterm__.focusActive()');
+    await sleep(150);
+    await pressCombo(cdp, 'f', 'KeyF', 70, 2 | 8); // Ctrl+Shift+F
+    await sleep(300);
+    const searchOpen = Boolean(await cdp.eval(`(() => {
+      const bar = document.getElementById('searchbar');
+      const input = document.getElementById('search-input');
+      return !!bar && !bar.hidden && document.activeElement === input;
+    })()`));
+    check('Ctrl+Shift+F 打开搜索栏并聚焦输入框', searchOpen, '');
+
+    await cdp.eval(`(() => {
+      const input = document.getElementById('search-input');
+      input.value = ${JSON.stringify(needle)};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(400);
+    const searchHit = Boolean(
+      await cdp.eval(`window.__webterm__.searchActive(${JSON.stringify(needle)})`),
+    );
+    check('搜索命中终端里的目标文本', searchHit, needle);
+
+    // Esc 关闭搜索栏
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+    });
+    await sleep(300);
+    const searchClosed = Boolean(await cdp.eval(
+      "document.getElementById('searchbar').hidden",
+    ));
+    check('Esc 关闭搜索栏', searchClosed, '');
+
     ws.close();
   } catch (e) {
     check('执行过程无异常', false, String(e).slice(0, 200));

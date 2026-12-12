@@ -6,9 +6,9 @@
 #   dist/plain/   普通版：纯终端，源码里没有任何 AI 代码
 #   dist/ai/      AI 版：终端 + AI 助手
 #
-# 两个目录各自再打包成 .fpk：
-#   dist/nas-webterm-1.2.1.fpk        （appname = nas-webterm）
-#   dist/nas-webterm-ai-1.2.1.fpk    （appname = nas-webterm-ai）
+# 两个目录各自再打包成 .fpk（版本号取自 manifest）：
+#   dist/nas-webterm-<版本>.fpk        （appname = nas-webterm）
+#   dist/nas-webterm-ai-<版本>.fpk    （appname = nas-webterm-ai）
 #
 # 变体差异只有两处，都在这一份源码里用「构建期开关」表达：
 #   * Rust：Cargo feature `ai`。普通版用 --no-default-features 编译，
@@ -453,6 +453,13 @@ if [ "${RUN_SMOKE}" -eq 1 ]; then
             WT_BIN="${OUT_DIR}/${variant}/app/server/nas-webterm-${HOST_ARCH}" \
                 bash "${ROOT}/tools/smoke-test.sh" "${variant}" || fail "${variant} 冒烟测试失败"
         done
+        # AI 版：提示符完成标记必须能扛住用户 .bashrc 覆盖 PROMPT_COMMAND
+        # （否则 agent 会退回「输出安静 900ms」的猜测，把慢命令当成执行完成）。
+        if [ -x "${OUT_DIR}/ai/app/server/nas-webterm-${HOST_ARCH}" ]; then
+            "${NODE_BIN}" "${ROOT}/tools/verify-prompt-marker.mjs" \
+                --bin "${OUT_DIR}/ai/app/server/nas-webterm-${HOST_ARCH}" ||
+                fail "提示符完成标记回归失败"
+        fi
     fi
 else
     echo "已通过 --no-test 跳过"
@@ -531,19 +538,17 @@ if [ "${RUN_BROWSER}" -eq 1 ]; then
                 --ai-config "${AI_TEST_DIR}/ai.json" >/dev/null 2>&1 &
             AI_TEST_PID="$!"
             sleep 2
+            # 先把 AI 配置指向 mock（含 Key）：设置窗的「测试连接」也要用它，
+            # 所以必须在设置窗验证之前配置好（与 AI 面板/思考过程共用同一份配置）。
+            curl -s -X POST "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/api/ai/config" \
+                -H 'Content-Type: application/json' \
+                -d "{\"enabled\":true,\"baseUrl\":\"http://127.0.0.1:${AI_MOCK_PORT}/v1\",\"apiKey\":\"sk-build-test\",\"model\":\"mock\",\"autoExecSafe\":true}" \
+                >/dev/null || true
             CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-ai-settings.mjs" \
                 --url "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/" ||
                 fail "AI 设置保存验证失败"
 
             # AI 面板：文字只出现在面板里、命令卡片可折叠
-            curl -s -X POST "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/api/ai/config" \
-                -H 'Content-Type: application/json' \
-                -d "{\"enabled\":true,\"baseUrl\":\"http://127.0.0.1:${AI_TEST_PORT}/v1\",\"apiKey\":\"sk-build-test\",\"model\":\"mock\",\"autoExecSafe\":true}" \
-                >/dev/null || true
-            # mock 模型要指向上面起的那个 mock 服务
-            curl -s -X POST "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/api/ai/config" \
-                -H 'Content-Type: application/json' \
-                -d "{\"baseUrl\":\"http://127.0.0.1:${AI_MOCK_PORT}/v1\"}" >/dev/null || true
             CHROME_BIN="${CHROME_BIN}" "${NODE_BIN}" "${ROOT}/tools/verify-ai-panel.mjs" \
                 --url "http://127.0.0.1:${AI_TEST_PORT}/app/nas-webterm-ai/" \
                 --screenshot "${ROOT}/docs/screenshots/ai-panel.png" ||

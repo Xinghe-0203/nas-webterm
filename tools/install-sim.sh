@@ -122,7 +122,7 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --http1.1 --unix-so
 check "网关 WebSocket 升级 101" "$([ "${CODE}" = "101" ] && echo 1 || echo 0)" "status=${CODE}"
 
 CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket "${SOCKET}" \
-    -H 'X-Trim-Username: guest' -H 'X-Trim-Isadmin: false' "http://localhost${PREFIX}/api/healthz")"
+    -H 'X-Trim-Username: guest' -H 'X-Trim-Isadmin: false' "http://localhost${PREFIX}/api/config")"
 check "非管理员 403" "$([ "${CODE}" = "403" ] && echo 1 || echo 0)" "status=${CODE}"
 
 # --- 停止与卸载 -------------------------------------------------------------
@@ -131,9 +131,17 @@ check "非管理员 403" "$([ "${CODE}" = "403" ] && echo 1 || echo 0)" "status=
 check "停止后 status 返回 3" "$([ $? -eq 3 ] && echo 1 || echo 0)" ""
 check "停止后 socket 已清理" "$([ ! -S "${SOCKET}" ] && echo 1 || echo 0)" ""
 
+# 「同时删除配置」必须连 AI 数据一起清掉：ai.json 里是 API Key，
+# 记忆/聊天记录里是用户与机器信息，只删日志会把这些裸在数据目录里。
+printf '%s' '{"apiKey":"sk-test"}' > "${SIM}/var/ai.json"
+printf '测试记忆\n' > "${SIM}/var/ai-memory.md"
+printf '[]' > "${SIM}/var/ai-history.json"
+
 export wizard_delete_data="true"
 "${SIM}/pkg/cmd/uninstall_callback" >/dev/null 2>&1
 check "uninstall_callback 删除数据" "$([ ! -f "${SIM}/var/settings.env" ] && echo 1 || echo 0)" ""
+check "uninstall_callback 删除 AI 密钥/记忆/聊天记录" \
+    "$([ ! -f "${SIM}/var/ai.json" ] && [ ! -f "${SIM}/var/ai-memory.md" ] && [ ! -f "${SIM}/var/ai-history.json" ] && echo 1 || echo 0)" ""
 
 printf '\n结果：%d 通过，%d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ] || exit 1

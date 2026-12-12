@@ -1122,10 +1122,14 @@ export class AiPanel {
 
   private scheduleRender(): void {
     if (this.renderTimer) return;
+    // 整段重渲染耗时随文本长度线性增长：回复几十 KB 时还按 60ms 刷一次，
+    // 会把主线程占满（输入与滚动都发涩）。内容越长间隔越大，上限 200ms。
+    const length = this.assistantRaw.length;
+    const delay = length > 60_000 ? 200 : length > 20_000 ? 120 : 60;
     this.renderTimer = window.setTimeout(() => {
       this.renderTimer = 0;
       this.flushRender();
-    }, 60);
+    }, delay);
   }
 
   private flushRender(): void {

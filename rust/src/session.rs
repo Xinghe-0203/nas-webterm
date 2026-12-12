@@ -611,14 +611,45 @@ impl Session {
         let marker = format!("{}-{}", cfg.instance_tag(), id);
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(&cwd);
-        for (k, v) in child_env(&shell, &cwd, &cfg.instance_tag(), &marker, &id) {
+        for (k, v) in child_env(&shell, &cwd, &cfg.instance_tag(), &marker) {
             cmd.env(k, v);
         }
+        // AI-ONLY-BEGIN prompt-rcfile-use
+        // bash 的完成标记走 --rcfile：加载用户的 .bashrc 后再把标记函数
+        // 插到 PROMPT_COMMAND 最前面。只靠环境变量 PROMPT_COMMAND 的话，
+        // starship / oh-my-posh / 用户 .bashrc 会把它覆盖，标记就没了。
+        // （--no-default-features 编译时下面的 cfg 把它排除在二进制之外。）
+        #[cfg(feature = "ai")]
+        let mut prompt_rcfile: Option<std::path::PathBuf> = None;
+        #[cfg(feature = "ai")]
+        if shell_is_bash(&shell) {
+            match write_prompt_rcfile(&id) {
+                Ok(path) => {
+                    cmd.arg("--rcfile");
+                    cmd.arg(&path);
+                    prompt_rcfile = Some(path);
+                }
+                Err(e) => crate::log_warn!(
+                    "会话 {} 的 bash rcfile 写入失败（完成标记不可用）: {}",
+                    id,
+                    e
+                ),
+            }
+        }
+        // AI-ONLY-END prompt-rcfile-use
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("启动 shell 失败: {}", e))?;
+        let child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(e) => {
+                // AI-ONLY-BEGIN prompt-rcfile-cleanup-spawn-err
+                #[cfg(feature = "ai")]
+                if let Some(path) = prompt_rcfile.as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                // AI-ONLY-END prompt-rcfile-cleanup-spawn-err
+                return Err(format!("启动 shell 失败: {}", e));
+            }
+        };
         let pid = child.process_id();
         let killer = child.clone_killer();
         let mut reader = pair
@@ -1252,6 +1283,10 @@ impl Session {
         if let Some(mut killer) = self.killer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = killer.kill();
         }
+        // AI-ONLY-BEGIN prompt-rcfile-kill
+        #[cfg(feature = "ai")]
+        remove_prompt_rcfile(&self.id);
+        // AI-ONLY-END prompt-rcfile-kill
         crate::log_info!(
             "会话 {} 已结束 (pid={}, replay={}KB)",
             self.id,
@@ -1777,6 +1812,10 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(cfg: Config) -> Arc<Self> {
+        // AI-ONLY-BEGIN prompt-rcfile-startup-cleanup
+        #[cfg(feature = "ai")]
+        cleanup_stale_prompt_rcfiles();
+        // AI-ONLY-END prompt-rcfile-startup-cleanup
         Arc::new(SessionManager {
             cfg,
             sessions: Mutex::new(HashMap::new()),
@@ -2335,11 +2374,7 @@ fn child_env(
     cwd: &str,
     app_name: &str,
     marker: &str,
-    session_id: &str,
 ) -> Vec<(String, String)> {
-    // 普通版没有提示符标记，session_id 这个参数用不到；
-    // 标记为已使用，两边编译都不产生未使用参数警告。
-    let _ = session_id;
     let home = home_dir();
     let user = current_user();
     let lang = detect_locale();
@@ -2366,21 +2401,6 @@ fn child_env(
         ("LESS".into(), "-R".into()),
         ("PAGER".into(), "less".into()),
     ];
-    // AI-ONLY-BEGIN prompt-marker
-    // AI agent 的「命令执行完成」哨兵：由 bash 在每次显示提示符前输出。
-    // 不走终端输入、也不改用户的 PS1，因此命令回显里看不到任何多余字符，
-    // 同时能比「输出安静 N 毫秒」更准确地判断命令是否真的结束。
-    #[cfg(feature = "ai")]
-    if shell_is_bash(shell) {
-        env.push((
-            "PROMPT_COMMAND".into(),
-            format!(
-                "__naswt_ec=$?; printf '\\033]1337;nas-webterm-prompt:{};%s;%s\\007' \"$$\" \"$__naswt_ec\"",
-                session_id
-            ),
-        ));
-    }
-    // AI-ONLY-END prompt-marker
     env
 }
 
@@ -2392,6 +2412,85 @@ fn prompt_marker_prefix(session_id: &str) -> String {
 }
 
 // AI-ONLY-END prompt-marker-prefix
+
+// AI-ONLY-BEGIN prompt-rcfile
+/// 写出 bash 的 `--rcfile`：先加载用户自己的 `.bashrc`（提示符、别名、
+/// 编程环境都与平时一致），再把完成标记函数插到 `PROMPT_COMMAND` 最前面。
+///
+/// 为什么不只用环境变量 `PROMPT_COMMAND`：starship / oh-my-posh 以及用户
+/// 自己的 `.bashrc` 都会重设它，被覆盖后标记就消失，AI 只能退回「输出安静
+/// 900ms」的猜测——apt / docker pull 中途停顿会被误判成命令执行完成，
+/// 下一条命令就写进了还在运行的程序里。rcfile 在用户配置**之后**再挂标记，
+/// 不会被覆盖。
+///
+/// 标记函数放在最前面，才能拿到上一条命令真实的退出码（`$?`）。
+#[cfg(feature = "ai")]
+fn write_prompt_rcfile(session_id: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!(".naswt-rc-{}", session_id));
+    let body = format!(
+        r#"# nas-webterm: AI 完成标记（会话 {sid}，勿手改）
+if [ -r "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+__naswt_mark() {{
+    __naswt_ec=$?
+    printf '\033]1337;nas-webterm-prompt:{sid};%s;%s\007' "$$" "$__naswt_ec"
+}}
+case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
+    'declare -a'*) PROMPT_COMMAND=('__naswt_mark' "${{PROMPT_COMMAND[@]}}") ;;
+    *) PROMPT_COMMAND="__naswt_mark${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}" ;;
+esac
+"#,
+        sid = session_id
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(body.as_bytes())?;
+    Ok(path)
+}
+
+/// 会话结束时删掉 rcfile。里面没有秘密，但没必要留垃圾文件。
+#[cfg(feature = "ai")]
+fn remove_prompt_rcfile(session_id: &str) {
+    let path = std::env::temp_dir().join(format!(".naswt-rc-{}", session_id));
+    let _ = std::fs::remove_file(path);
+}
+
+/// 清理上次运行遗留的 rcfile（服务被 SIGKILL / OOM 时来不及逐个删）。
+#[cfg(feature = "ai")]
+fn cleanup_stale_prompt_rcfiles() {
+    let dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(".naswt-rc-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now.duration_since(modified).unwrap_or_default().as_secs() > 3600
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        crate::log_info!("清理了 {} 个上次运行遗留的 bash rcfile", removed);
+    }
+}
+// AI-ONLY-END prompt-rcfile
 
 /// 是否 bash：只有 bash 支持用 PROMPT_COMMAND 注入完成标记。
 // AI-ONLY-BEGIN shell-is-bash
@@ -2689,7 +2788,12 @@ mod tests {
 #[cfg(feature = "ai")]
 pub fn strip_ansi(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
+    // 按字节收集可见内容，最后统一按 UTF-8 解码。
+    //
+    // 不能把每个字节 `b as char` 直接 push 进 String：那会把 UTF-8 的
+    // 多字节序列（中文、emoji）拆成一个个 U+00XX 字符，终端里看到的
+    // 中文到了 AI 上下文里就成了乱码（"中" 变成 "ä¸"）。
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -2699,7 +2803,7 @@ pub fn strip_ansi(input: &str) -> String {
                 i += 1;
                 continue;
             }
-            out.push(b as char);
+            out.push(b);
             i += 1;
             continue;
         }
@@ -2745,7 +2849,9 @@ pub fn strip_ansi(input: &str) -> String {
             }
         }
     }
-    out
+    // 删掉控制字符/转义序列后，剩下的字节仍可能留下被截断的 UTF-8 片段
+    // （回放缓冲区按字节裁剪时发生过），用 lossy 解码保证不 panic。
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(all(test, feature = "ai"))]
@@ -2773,5 +2879,63 @@ mod ansi_tests {
     fn drops_truncated_sequence() {
         // 缓冲区截断留下的半个 CSI：不能当成正文输出
         assert_eq!(strip_ansi("ok\x1b[38;5"), "ok");
+    }
+
+    #[test]
+    fn keeps_non_ascii_bytes_intact() {
+        // 旧实现用 `b as char` 逐字节拼字符串，会把 UTF-8 多字节序列拆成
+        // Latin-1 字符：终端里的「中文」进到 AI 上下文就成了乱码。
+        assert_eq!(strip_ansi("\x1b[32m中文输出\x1b[0m"), "中文输出");
+        assert_eq!(strip_ansi("磁盘 🚀 正常"), "磁盘 🚀 正常");
+        // 与 ASCII、转义混排也一样
+        assert_eq!(
+            strip_ansi("\x1b[1m总用量\x1b[0m: 12G\r\n"),
+            "总用量: 12G\r\n"
+        );
+    }
+
+    #[test]
+    fn drops_orphan_control_bytes() {
+        // 保留 \n / \t / \r，其它 C0 控制字符丢掉
+        assert_eq!(strip_ansi("a\x00b\x07c"), "abc");
+        assert_eq!(strip_ansi("a\tb\nc\r"), "a\tb\nc\r");
+    }
+}
+
+#[cfg(all(test, feature = "ai"))]
+mod prompt_rcfile_tests {
+    use super::{remove_prompt_rcfile, write_prompt_rcfile};
+
+    #[test]
+    fn rcfile_loads_user_bashrc_and_prepends_marker() {
+        let sid = format!("s-test-rc-{}", std::process::id());
+        let path = write_prompt_rcfile(&sid).expect("应该能写出 rcfile");
+        let body = std::fs::read_to_string(&path).expect("读回 rcfile");
+        // 用户自己的 bashrc 要先加载（提示符主题、别名、环境都不能丢）
+        assert!(
+            body.contains(r#"if [ -r "$HOME/.bashrc" ]; then"#),
+            "缺少 .bashrc 加载: {body}"
+        );
+        // 标记格式必须与 prompt_marker_prefix 完全一致
+        assert!(
+            body.contains("nas-webterm-prompt:s-test-rc-"),
+            "标记前缀不一致: {body}"
+        );
+        // 标记要插在 PROMPT_COMMAND 最前面（才能拿到上一条命令的退出码），
+        // 并且兼容数组形式的 PROMPT_COMMAND（bash 5.1+）
+        assert!(body.contains(
+            r#"PROMPT_COMMAND="__naswt_mark${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#
+        ));
+        assert!(body.contains(r#"PROMPT_COMMAND=('__naswt_mark' "${PROMPT_COMMAND[@]}")"#));
+        // rcfile 在 /tmp 里，权限收紧
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("stat rcfile")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "rcfile 权限应为 0600: {mode:o}");
+
+        remove_prompt_rcfile(&sid);
+        assert!(!path.exists(), "会话结束后 rcfile 应被删除");
     }
 }

@@ -47,6 +47,7 @@ pub struct AppState {
     pub cfg: Config,
     /// 进程启动时刻：用于 `/api/healthz` 返回真实的运行时长（秒）。
     pub started_at: std::time::Instant,
+    // AI-ONLY-BEGIN appstate-ai
     /// AI 助手配置（API Key 只存在后端，接口返回掩码）。
     ///
     /// 普通版编译时没有 `feature = "ai"`，这个字段连同相关代码都不存在。
@@ -55,6 +56,7 @@ pub struct AppState {
     /// 进行中的 agent 任务（终端内 AI 模式）
     #[cfg(feature = "ai")]
     pub agents: Arc<crate::ai::agent::AgentStore>,
+    // AI-ONLY-END appstate-ai
 }
 
 impl AppState {
@@ -67,8 +69,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     // 网关把完整路径 `/app/<appname>/...` 转发过来，因此路由直接按带前缀的路径注册。
     // （axum 的 Router::layer 在路由匹配之后才执行中间件，无法用来剥离前缀。）
     let prefix = state.cfg.gateway_prefix.clone();
+    // 健康检查不进管理员校验：监控/排障脚本（以及 README 里的 curl 示例）
+    // 不带网关注入的 X-Trim-Isadmin 头。它只暴露版本、会话计数与内存，
+    // 而且 socket 是 0600 —— 能连上的本来只有 root/网关。
+    let public = Router::new().route(&format!("{}/api/healthz", prefix), get(healthz));
     let api = Router::new()
-        .route(&format!("{}/api/healthz", prefix), get(healthz))
         .route(&format!("{}/api/config", prefix), get(app_config))
         .route(
             &format!("{}/api/sessions", prefix),
@@ -79,15 +84,22 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(kill_session),
         )
         .route(&format!("{}/api/ws", prefix), get(ws_handler));
-    // AI 路由：普通版编译时这段代码不存在，接口也不会被注册
+    // AI-ONLY-BEGIN ai-routes
+    // AI 路由：普通版编译时这段代码不存在；AI 版也可能被 --no-ai 关掉
     #[cfg(feature = "ai")]
-    let api = crate::ai::routes::register_routes(api, state.clone(), &prefix);
+    let api = if state.cfg.no_ai {
+        api
+    } else {
+        crate::ai::routes::register_routes(api, state.clone(), &prefix)
+    };
+    // AI-ONLY-END ai-routes
     let api = api.layer(middleware::from_fn_with_state(
         state.clone(),
         admin_guard,
     ));
 
     Router::new()
+        .merge(public)
         .merge(api)
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
@@ -150,18 +162,49 @@ pub async fn admin_guard(State(state): State<Arc<AppState>>, req: axum::extract:
     next.run(req).await
 }
 
+/// 每个 HTML 响应一个随机 nonce：首页有一段内联脚本（注入网关前缀），
+/// 用 nonce 放行它就能把 CSP 里的 `script-src 'unsafe-inline'` 去掉。
+#[derive(Clone)]
+pub struct CspNonce(pub String);
+
+/// 生成一个 per-response 的 CSP nonce（16 字节随机数的 hex）。
+fn csp_nonce() -> String {
+    use std::io::Read as _;
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf.iter().map(|b| format!("{:02x}", b)).collect();
+        }
+    }
+    // 极端环境（无 /dev/urandom）也要保证响应能发出去：pid + 纳秒可接受，
+    // 因为页面本身只有管理员能开，nonce 的作用是给 CSP 一个可信白名单。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
+}
+
 /// 统一安全响应头。
-async fn security_headers(State(_state): State<Arc<AppState>>, req: axum::extract::Request, next: Next) -> Response {
+async fn security_headers(
+    State(_state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // 先把 nonce 放进请求扩展，首页模板会把它写进内联脚本的 nonce 属性。
+    let nonce = csp_nonce();
+    req.extensions_mut().insert(CspNonce(nonce.clone()));
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-             script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; font-src 'self' data:; \
-             frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
-        ),
+    let csp = format!(
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+         script-src 'self' 'nonce-{}'; connect-src 'self'; font-src 'self' data:; \
+         frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+        nonce
     );
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
     headers.insert(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
@@ -223,8 +266,9 @@ async fn app_config(State(state): State<Arc<AppState>>) -> Response {
             "idleMinutes": state.cfg.idle_minutes,
             "maxSessions": state.cfg.max_sessions,
             "base": state.base_raw(),
-            // 普通版为 false：前端据此完全不渲染 AI 面板与相关入口
-            "aiEnabled": cfg!(feature = "ai"),
+            // 普通版为 false；AI 版被 --no-ai 关掉时也为 false。
+            // 前端据此完全不渲染 AI 面板与相关入口。
+            "aiEnabled": crate::config::AI_FEATURE && !state.cfg.no_ai,
         }
     }))
     .into_response()
@@ -668,7 +712,11 @@ fn send_signal(session: &Arc<Session>, signal: &str) {
 }
 
 /// 静态资源 / 首页。
-async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+async fn static_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(nonce): axum::extract::Extension<CspNonce>,
+    uri: Uri,
+) -> Response {
     let path = uri.path();
     let prefix = state.cfg.gateway_prefix.clone();
     // 剥掉网关前缀，得到相对 ui 目录的路径
@@ -681,7 +729,7 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Respons
         path.trim_start_matches('/').to_string()
     };
     if rel.is_empty() || rel == "index.html" {
-        return serve_index(&state).await;
+        return serve_index(&state, &nonce.0).await;
     }
     // URL 里的路径是百分号编码的：文件名里带编码字符的资源要解码后才找得到。
     // 解码后的路径依然交给 resolve_asset 做组件级校验（`..` 会被拒绝）。
@@ -715,7 +763,7 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Respons
 }
 
 /// 读取首页模板并注入网关前缀等变量。
-async fn serve_index(state: &Arc<AppState>) -> Response {
+async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
     let index_path = state.cfg.ui_dir.join("index.html");
     let template = match tokio::fs::read_to_string(&index_path).await {
         Ok(t) => t,
@@ -732,6 +780,7 @@ async fn serve_index(state: &Arc<AppState>) -> Response {
     };
     let base = state.base_raw();
     let html = template
+        .replace("__FN_NONCE__", nonce)
         .replace("__FN_BASE_RAW__", &base)
         .replace("__FN_BASE__", &base)
         .replace("__FN_VERSION__", &state.cfg.version)

@@ -7,8 +7,11 @@
 //!
 //! 进程以 root 运行，通过 unix socket 接入飞牛统一网关，不开放任何 TCP 端口。
 
+// AI-ONLY-BEGIN ai-mod
+// 普通版编译时（--no-default-features）这个模块根本不存在。
 #[cfg(feature = "ai")]
 mod ai;
+// AI-ONLY-END ai-mod
 mod config;
 mod log;
 mod proto;
@@ -88,17 +91,22 @@ async fn run(cfg: Config) -> Result<(), String> {
     // 这一步必须在拿到监听之后做（dev 模式是 TCP，socket 模式在下面），
     // 否则同时启动两个实例时会把对方正在用的会话误杀。
     //
-    // AI 助手：普通版编译时就没有这个模块（--no-default-features），连配置都不碰
+    // AI 助手：普通版编译时就没有这个模块（--no-default-features），连配置都不碰；
+    // AI 版被 --no-ai 关掉时也不读 ai.json（密钥文件只在真正启用时加载）。
+    // AI-ONLY-BEGIN ai-store
     #[cfg(feature = "ai")]
-    let ai_store = Arc::new(ai::AiStore::load(cfg.ai_config.clone()));
+    let ai_store = Arc::new(ai::AiStore::load(if cfg.no_ai { None } else { cfg.ai_config.clone() }));
+    // AI-ONLY-END ai-store
     let state = Arc::new(AppState {
         mgr: mgr.clone(),
         cfg: cfg.clone(),
         started_at: std::time::Instant::now(),
+        // AI-ONLY-BEGIN appstate-ai
         #[cfg(feature = "ai")]
         ai: ai_store,
         #[cfg(feature = "ai")]
         agents: Arc::new(ai::agent::AgentStore::new()),
+        // AI-ONLY-END appstate-ai
     });
     let app = web::router(state);
 

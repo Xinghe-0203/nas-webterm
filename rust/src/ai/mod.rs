@@ -754,13 +754,25 @@ pub fn call_model_stream(
     cfg: &AiConfig,
     body: &serde_json::Value,
 ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    call_model_stream_with_timeout(cfg, body, REQUEST_TIMEOUT)
+}
+
+/// 与 [`call_model_stream`] 相同，但可以指定本次请求的超时（秒）。
+///
+/// 设置窗里的「测试连接」用较短超时：配置错误（地址/Key/模型不对）
+/// 应该几秒内就报出来，而不是让用户干等两分钟。
+pub fn call_model_stream_with_timeout(
+    cfg: &AiConfig,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     if cfg.api_key.trim().is_empty() {
         return Err("尚未配置 API Key".to_string());
     }
     let url = completions_url(&cfg.base_url);
-    let cfg_path = write_curl_conf(cfg, &url)?;
+    let cfg_path = write_curl_conf(cfg, &url, timeout_secs.max(1))?;
     let payload = serde_json::to_vec(body).map_err(|e| format!("序列化请求失败: {}", e))?;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
@@ -847,7 +859,7 @@ fn cleanup_stale_curl_conf() {
 }
 
 /// 把 curl 配置写到 0600 的临时文件（密钥不进命令行，避免被 `ps` 看到）。
-fn write_curl_conf(cfg: &AiConfig, url: &str) -> Result<PathBuf, String> {
+fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -860,15 +872,21 @@ fn write_curl_conf(cfg: &AiConfig, url: &str) -> Result<PathBuf, String> {
             .unwrap_or(0)
     );
     let cfg_path = std::env::temp_dir().join(format!(".nas-webterm-ai-{}.conf", stamp));
-    // curl 配置里，值中的反斜杠和引号要转义
-    let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    // curl 配置里，值中的反斜杠和引号要转义；换行会让值提前结束并注入
+    // 额外的 curl 选项，必须一并转义掉（密钥理论上不会带换行，但不该靠假设）。
+    let escape = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
     let conf = format!(
         "silent\nshow-error\nno-buffer\nhttp1.1\n\
          max-time = {}\n\
          header = \"Content-Type: application/json\"\n\
          header = \"Authorization: Bearer {}\"\n\
          url = \"{}\"\n",
-        REQUEST_TIMEOUT,
+        timeout_secs,
         escape(cfg.api_key.trim()),
         escape(url)
     );
@@ -1091,8 +1109,25 @@ pub fn extract_commands(text: &str) -> Vec<ExtractedCommand> {
                 let content_is_command = !cmds.is_empty()
                     && cmds.iter().all(|c| crate::ai::agent::looks_like_command_line(c));
                 if shell_lang || content_is_command {
-                    for cmd in cmds {
-                        out.push(classify(&cmd));
+                    // **一个代码块只算一条命令**，多行内容原样保留。
+                    //
+                    // 旧实现按行拆开逐条执行：`for f in *; do` 这种循环会先
+                    // 单独执行 `for …; do`（bash 报语法错），再把循环体
+                    // `rm -f "$f"` 当成独立命令跑一遍——半条脚本被拆散执行，
+                    // 既做不成事，还有可能误删。整段写进 PTY 与用户自己粘贴
+                    // 多行脚本的效果一致，shell 会按行读完整个复合命令。
+                    //
+                    // 只丢掉块首的空行与整行注释（模型习惯先在代码块里写一句
+                    // 说明）；块中间的 `#` 行要保留——heredoc 的正文也可能以
+                    // `#` 开头，删了会改坏脚本身。
+                    let block: String = buf
+                        .lines()
+                        .skip_while(|l| l.trim().is_empty() || l.trim().starts_with('#'))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let block = block.trim();
+                    if !block.is_empty() {
+                        out.push(classify(block));
                     }
                 }
                 fence = None;
@@ -1213,7 +1248,10 @@ fn normalize_model_command(raw: &str) -> String {
     s.trim_end_matches('\r').trim().to_string()
 }
 
-/// 一个代码块里可能有多行命令：按行拆开，跳过空行与纯注释。
+/// 把一个代码块拆成若干行（去掉空行与纯注释），用于**判断**这个块像不像命令。
+///
+/// 注意：执行粒度是「一个代码块 = 一条命令」（见 `extract_commands`），
+/// 这里拆行只用于启发式判断（每行是否都像命令、有没有 shell 语言标注）。
 fn split_commands(block: &str) -> Vec<String> {
     block
         .lines()
@@ -1334,7 +1372,7 @@ fn approval_reason(cmd: &str) -> Option<String> {
     ] {
         probe = probe.replace(safe, " ");
     }
-    if probe.contains('>') {
+    if has_unquoted_redirect(&probe) {
         return Some("会写入或覆盖文件".to_string());
     }
 
@@ -1361,6 +1399,38 @@ fn split_command_segments(cmd: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// 命令里是否有**引号外**的 `>`（即真正的输出重定向）。
+///
+/// 旧实现直接 `contains('>')`：`grep -E "a > b" file`、`echo "x > y"`
+/// 这类只是在参数里出现大于号的普通命令，也会被要求人工确认。
+/// 这里按 shell 的引号规则扫一遍：单引号内、双引号内（含 `\"` 转义）
+/// 与反斜杠转义的 `>` 都不算重定向。
+fn has_unquoted_redirect(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    // 双引号里的反斜杠转义：跳过下一个字符
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => {
+                    chars.next();
+                }
+                '>' => return true,
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 /// 单段命令是否需要确认。
@@ -1705,6 +1775,28 @@ mod tests {
     }
 
     #[test]
+    fn multiline_shell_block_stays_one_command() {
+        // 旧实现按行拆开逐条执行：`for …; do` 会先单独报语法错，循环体
+        // `rm -f "$f"` 再被当成独立命令跑一遍——半条脚本被拆散执行。
+        // 现在一个代码块 = 一条命令，整段写进 PTY（与用户粘贴一致）。
+        let reply = "执行：\n```bash\nfor f in *.log; do\n  rm -f \"$f\"\ndone\n```\n";
+        let cmds = extract_commands(reply);
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].command.starts_with("for f in *.log; do"), "{}", cmds[0].command);
+        assert!(cmds[0].command.contains("rm -f \"$f\""));
+        assert!(cmds[0].command.ends_with("done"));
+        // 多行删除脚本仍然需要审批
+        assert!(cmds[0].needs_approval, "{:?}", cmds[0]);
+
+        // 裸代码块（无语言标注）同理：整块只算一条命令
+        let reply = "```\ncd /tmp\nls -la\n```\n";
+        let cmds = extract_commands(reply);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].command, "cd /tmp\nls -la");
+        assert!(!cmds[0].needs_approval);
+    }
+
+    #[test]
     fn extracts_tool_tag_variants() {
         // 属性、空格、大小写混写
         let reply = "<EXECUTE_COMMAND language=\"bash\">\n  <COMMAND>free -h</COMMAND>\n  <PURPOSE>查看内存</PURPOSE>\n</EXECUTE_COMMAND>\n";
@@ -1825,6 +1917,33 @@ mod tests {
         // 只是文本里出现关键字，不能误判
         assert!(!classify("grep reboot /var/log/syslog").danger);
         assert!(!classify("chmod -R 777 /data/app").danger);
+    }
+
+    #[test]
+    fn quoted_redirect_does_not_require_approval() {
+        // 大于号只出现在引号里（参数 / 匹配模式 / awk 条件）：不是重定向，
+        // 旧实现直接 `contains('>')` 会把这些普通查询命令也拦下来。
+        for cmd in [
+            "grep -E \"a > b\" /tmp/log",
+            "grep 'x > y' file",
+            "echo \"a > b\"",
+            "echo '1 > 2'",
+            "awk '{ if ($1 > 2) print }' file",
+            "printf 'a > b\\n'",
+            "echo a\\>b",
+        ] {
+            assert!(!classify(cmd).needs_approval, "{cmd} 不应该需要确认");
+        }
+        // 真正的重定向仍然必须确认
+        for cmd in [
+            "echo hi > /tmp/a",
+            "echo hi >> /tmp/a",
+            "echo a > 'out file'",
+            "cat x 2> err.log",
+            "ls &>/tmp/out",
+        ] {
+            assert!(classify(cmd).needs_approval, "{cmd} 应该需要确认");
+        }
     }
 
     #[test]

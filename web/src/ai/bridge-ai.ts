@@ -6,7 +6,7 @@
  */
 
 import { AiPanel } from './panel';
-import { InlineAi } from './inline';
+import { AgentRunner } from './agent';
 import type { AiPublicConfig } from './config';
 import type { AiBridge } from './bridge';
 import {
@@ -40,7 +40,7 @@ export class AiBridgeImpl implements AiBridge {
   private listRequest = 0;
 
   private panel: AiPanel;
-  private runner: InlineAi | null = null;
+  private runner: AgentRunner | null = null;
   private cfg: AiPublicConfig | null = null;
   private deps: AiBridgeDeps & {
     panelRoot: HTMLElement;
@@ -77,7 +77,7 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   async init(): Promise<void> {
-    const { base, getSid, sendRaw, onBlocked, panelRoot, settingsEl, onState } = this.deps;
+    const { base, getSid, panelRoot, settingsEl, onState } = this.deps;
 
     document.getElementById('ai-launcher')?.addEventListener('click', () => this.toggle());
     this.panel.bindHeader(
@@ -91,21 +91,16 @@ export class AiBridgeImpl implements AiBridge {
       () => this.runner?.stop(),
     );
 
-    // InlineAi 负责「面板 → agent → 往终端里执行命令」这条链路，
-    // 但不参与终端输入判定：终端里敲什么都原样交给 shell。
-    this.runner = new InlineAi({
+    // AgentRunner 负责「面板 → agent → 服务端执行命令」这条链路。
+    // 终端本身是纯终端：输入只进 shell，AI 只从面板输入框接收请求。
+    this.runner = new AgentRunner({
       base,
       getSid,
-      sendRaw,
-      isReady: () => Boolean(this.cfg?.enabled && this.cfg?.hasKey),
-      openSettings: () => this.openSettings(),
-      onBlocked,
-      ensureVisible: () => this.setVisible(true),
+      panel: this.panel,
       onState: (state) => {
         this.setLauncherState(state);
         onState(state);
       },
-      panel: this.panel,
     });
 
     this.bindSettingsUi(settingsEl);
@@ -155,11 +150,12 @@ export class AiBridgeImpl implements AiBridge {
   submitText(text: string): void {
     if (!this.cfg?.enabled || !this.cfg?.hasKey) {
       this.setVisible(true);
+      this.deps.onBlocked('AI 尚未启用或未配置 API Key。按 Ctrl+Alt+A 打开设置。');
       this.openSettings();
       return;
     }
     this.setVisible(true);
-    this.runner?.submitText(text);
+    void this.runner?.run(text);
   }
 
   stop(): void {
@@ -379,7 +375,7 @@ export class AiBridgeImpl implements AiBridge {
     this.deps.sendRaw(text);
   }
 
-  /** 设置弹窗的绑定（保存 / 关闭 / 点遮罩关闭）。 */
+  /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
     const form = document.getElementById('ai-settings-form') as HTMLFormElement | null;
@@ -390,12 +386,54 @@ export class AiBridgeImpl implements AiBridge {
     document.getElementById('ai-cfg-clear-key')?.addEventListener('click', () => {
       void this.clearAiKeyUi();
     });
+    document.getElementById('ai-cfg-test')?.addEventListener('click', () => {
+      void this.testConnectionUi();
+    });
     document.getElementById('ai-cfg-close')?.addEventListener('click', () => {
       this.closeSettingsUi();
     });
     el.addEventListener('click', (e) => {
       if (e.target === el) this.closeSettingsUi();
     });
+  }
+
+  /**
+   * 「测试连接」：把表单里当前填的地址 / Key / 模型发一次最小请求。
+   *
+   * 不用先保存：很多人就是在「保存后 AI 没反应」这一步才发现地址或模型
+   * 填错了，还要反复保存-打开面板-发消息才能定位问题。
+   */
+  private async testConnectionUi(): Promise<void> {
+    const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const status = $('ai-cfg-status');
+    const btn = $('ai-cfg-test') as HTMLButtonElement;
+    const patch: Record<string, string> = {
+      baseUrl: ($('ai-cfg-base') as HTMLInputElement).value.trim(),
+      model: ($('ai-cfg-model') as HTMLInputElement).value.trim(),
+    };
+    const key = ($('ai-cfg-key') as HTMLInputElement).value.trim();
+    if (key) patch.apiKey = key;
+    btn.disabled = true;
+    status.textContent = '正在测试连接…';
+    status.className = 'ai-cfg-status';
+    try {
+      const res = await fetch(`${this.deps.base}api/ai/test`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = await res.json().catch(() => null);
+      if (!json?.ok) throw new Error(String(json?.error ?? `HTTP ${res.status}`));
+      const data = json.data as { latencyMs?: number; model?: string } | undefined;
+      status.textContent = `连接成功（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
+      status.className = 'ai-cfg-status ok';
+    } catch (e) {
+      status.textContent = `连接失败：${(e as Error).message}`;
+      status.className = 'ai-cfg-status err';
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   /**

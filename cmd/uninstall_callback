@@ -11,8 +11,21 @@ case "${wizard_delete_data:-false}" in
                 exit 0
                 ;;
         esac
-        rm -f "${PKG_VAR}"/info.log "${PKG_VAR}"/settings.env \
-              "${PKG_VAR}"/webterm.pid 2>/dev/null
+        # 1) 运行日志（含轮转备份）、启动/守护 pid、停止标记
+        rm -f "${PKG_VAR}"/info.log "${PKG_VAR}"/info.log.1 "${PKG_VAR}"/info.log.2 \
+              "${PKG_VAR}"/webterm.pid "${PKG_VAR}"/webterm.sup.pid \
+              "${PKG_VAR}"/webterm.stopping 2>/dev/null
+        # 2) 安装设置
+        rm -f "${PKG_VAR}"/settings.env 2>/dev/null
+        # 3) AI 数据：ai.json 里是 API Key，记忆/聊天记录里有用户与机器信息。
+        #    用户既然选择了「同时删除配置」，这些必须一起清掉——
+        #    只删日志会让密钥一直裸在数据目录里。
+        rm -f "${PKG_VAR}"/ai.json "${PKG_VAR}"/ai.json.tmp \
+              "${PKG_VAR}"/ai-memory.md "${PKG_VAR}"/ai-memory.md.tmp \
+              "${PKG_VAR}"/ai-history.json "${PKG_VAR}"/ai-history.json.tmp 2>/dev/null
+        # 4) 原子写入留下的临时文件与启动锁
+        rm -f "${PKG_VAR}"/.settings.* "${PKG_VAR}"/.upgrade-settings.* 2>/dev/null
+        rm -rf "${PKG_VAR}/.start.lock" 2>/dev/null || true
         ;;
 esac
 

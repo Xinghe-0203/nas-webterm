@@ -422,6 +422,74 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   height: 100%;
 }
 
+/* ==========================================================================
+   终端搜索栏（Ctrl+Shift+F）
+   ========================================================================== */
+
+.searchbar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--glass-line-strong);
+  border-radius: var(--r-md);
+  background: var(--chrome-strong);
+  box-shadow: var(--shadow-menu);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.searchbar[hidden] {
+  display: none;
+}
+
+.search-input {
+  width: 210px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-sm);
+  background: var(--glass);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  outline: none;
+}
+
+.search-input:focus {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px var(--amber-soft);
+}
+
+.search-hint {
+  max-width: 240px;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.search-btn {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+}
+
+@media (max-width: 720px) {
+  .search-hint {
+    display: none;
+  }
+
+  .search-input {
+    width: 140px;
+  }
+}
+
 /* 所有标签页都关闭后的空白页：不偷偷新建 shell，后台保持 0 个会话。 */
 .empty-state {
   position: absolute;

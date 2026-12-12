@@ -1,0 +1,13 @@
+# 统一换行符：仓库内容一律 LF。
+#
+# 这些脚本最终在 Linux / 飞牛 NAS 上执行（cmd/main 由应用中心直接调用），
+# 工作区里只要出现 CRLF，bash 就会报 `$'\r': command not found`。
+# 不同系统 clone（Windows 的 core.autocrlf=true）时由这里强制成 LF。
+* text=auto eol=lf
+
+# 二进制资源不做文本归一化（也让 git diff 按二进制处理）
+*.png   binary
+*.PNG   binary
+*.ico   binary
+*.woff2 binary
+*.woff  binary

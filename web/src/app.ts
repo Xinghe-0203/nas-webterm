@@ -93,6 +93,10 @@ export class App {
     session: document.getElementById('stat-session'),
   };
 
+  /** 终端搜索栏（Ctrl+Shift+F，作用于当前活动标签页）。 */
+  private searchEl = document.getElementById('searchbar') as HTMLElement;
+  private searchInput = document.getElementById('search-input') as HTMLInputElement;
+
   constructor(opts: AppOptions) {
     this.base = opts.base;
     this.fontSize = this.readSavedFontSize(opts.fontSize ?? 14);
@@ -514,11 +518,8 @@ export class App {
       onSize: () => {
         if (this.tabs[this.activeIndex]?.id === id) this.updateStatusBar();
       },
-      // 普通命令原样进 PTY；自然语言交给 AI 面板
-      // 终端就是纯终端：输入一律交给 shell，不再做「说中文转给 AI」的拦截。
-      // 要用 AI 请在右侧助手面板的输入框里说。
-      interceptInput: () => false,
-      onShiftEnter: () => false,
+      // 终端就是纯终端：输入一律交给 shell，不做「说中文转给 AI」的拦截。
+      // 要用 AI 请在右下角助手面板的输入框里说。
       onPasteRequest: () => {
         // 返回 false 表示「这次按键不该被吃掉」——让浏览器的原生粘贴照常发生。
         // 剪贴板 API 只在安全上下文（HTTPS / localhost）下存在，
@@ -565,6 +566,13 @@ export class App {
 
   private activate(index: number): void {
     if (index < 0 || index >= this.tabs.length) return;
+    // 搜索只针对当前标签页：切走后把搜索栏和高亮一起清掉，
+    // 避免在 A 标签页查的词留在 B 标签页的界面上。
+    if (!this.searchEl.hidden) {
+      this.searchEl.hidden = true;
+      this.searchInput.value = '';
+      for (const t of this.tabs) t.session.searchClear();
+    }
     this.activeIndex = index;
     this.tabs.forEach((t, i) => {
       const on = i === index;
@@ -797,6 +805,31 @@ export class App {
       e.stopPropagation();
       this.openHelp();
     });
+
+    // ---- 终端搜索（Ctrl+Shift+F）----
+    this.searchInput.addEventListener('input', () => this.runSearch(false, true));
+    this.searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.runSearch(e.shiftKey);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSearch();
+      }
+    });
+    document.getElementById('search-prev')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.runSearch(true);
+    });
+    document.getElementById('search-next')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.runSearch(false);
+    });
+    document.getElementById('search-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeSearch();
+    });
     const helpDialog = document.getElementById('help-dialog') as HTMLDialogElement | null;
     document.getElementById('help-close')?.addEventListener('click', () => {
       if (helpDialog && typeof helpDialog.close === 'function') helpDialog.close();
@@ -851,6 +884,11 @@ export class App {
           if (key === 'w') {
             e.preventDefault();
             void this.closeTab(this.activeIndex);
+            return;
+          }
+          if (key === 'f') {
+            e.preventDefault();
+            this.openSearch();
             return;
           }
           // 复制 / 粘贴由终端自己处理（web/src/terminal.ts 的自定义键处理）。
@@ -1157,6 +1195,42 @@ export class App {
     this.menuEl.hidden = true;
   }
 
+  // ------------------------------------------------------------------ 搜索
+
+  /** 打开终端搜索栏（Ctrl+Shift+F）。没有活动标签页时什么也不做。 */
+  openSearch(): void {
+    if (!this.tabs[this.activeIndex]) return;
+    this.searchEl.hidden = false;
+    this.searchInput.focus();
+    this.searchInput.select();
+    if (this.searchInput.value) this.runSearch(false, true);
+  }
+
+  /** 关闭搜索栏并清掉高亮。 */
+  closeSearch(): void {
+    if (this.searchEl.hidden) return;
+    this.searchEl.hidden = true;
+    this.searchInput.value = '';
+    for (const t of this.tabs) t.session.searchClear();
+    this.tabs[this.activeIndex]?.session.focus();
+  }
+
+  /**
+   * 在当前活动终端里查找文本。返回是否命中。
+   *
+   * 供快捷键、搜索栏和自动化验证共用：`backward` 往回找，
+   * `incremental` 表示还在输入（不累积高亮装饰）。
+   */
+  searchActive(query: string, backward = false, incremental = false): boolean {
+    const tab = this.tabs[this.activeIndex];
+    if (!tab || !query) return false;
+    return tab.session.searchFind(query, backward, incremental);
+  }
+
+  private runSearch(backward: boolean, incremental = false): void {
+    this.searchActive(this.searchInput.value, backward, incremental);
+  }
+
   // ------------------------------------------------------------------ 持久化
 
   private defaultCommand(): string | null {
@@ -1203,6 +1277,11 @@ export class App {
   activeBufferText(): string {
     const tab = this.tabs[this.activeIndex];
     return tab ? tab.session.bufferText() : '';
+  }
+
+  /** 当前活动终端会话（供自动化验证与快捷键测试使用）。 */
+  activeSession(): TerminalSession | null {
+    return this.tabs[this.activeIndex]?.session ?? null;
   }
 
   /** 聚焦当前活动终端。 */

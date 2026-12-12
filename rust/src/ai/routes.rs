@@ -86,48 +86,148 @@ pub async fn ai_set_config(
     }
 }
 
-// ---------------------------------------------------------------- agent 接口
-
+/// 测试连接：用当前（或表单里尚未保存的）配置发一次最小请求。
+///
+/// 配置错误（地址写错、Key 无效、模型名不对）在真实对话里的表现是
+/// 「AI 一直不回」，用户很难判断是哪一项错了。这里在设置窗里直接跑一次
+/// `ping`，几秒内返回成功/失败与上游错误原文，不用先保存再试。
 #[derive(serde::Deserialize)]
-struct DetectBody {
-    text: String,
+struct AiTestBody {
+    #[serde(default, alias = "baseUrl")]
+    base_url: Option<String>,
+    #[serde(default, alias = "apiKey")]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
-/// 判断用户输入是 shell 命令还是自然语言。
-///
-/// 前端在终端里敲回车时同步判断（见 web/src/detect.ts），这个接口用于
-/// 兜底与自动化测试，规则与前端保持一致。
-async fn ai_detect(body: Option<axum::Json<DetectBody>>) -> Response {
-    let Some(axum::Json(payload)) = body else {
+async fn ai_test_config(
+    State(state): State<Arc<AppState>>,
+    body: Option<axum::Json<AiTestBody>>,
+) -> Response {
+    let mut cfg = state.ai.get();
+    if let Some(axum::Json(patch)) = body {
+        if let Some(v) = patch.base_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let v = v.trim_end_matches('/');
+            if !(v.starts_with("http://") || v.starts_with("https://")) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "ok": false, "error": "接口地址必须以 http:// 或 https:// 开头",
+                    })),
+                )
+                    .into_response();
+            }
+            cfg.base_url = v.to_string();
+        }
+        // 空串 / `-` = 沿用已保存的 Key（设置窗里 Key 是密码框，留空表示不改）
+        if let Some(k) = patch
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && *k != "-")
+        {
+            cfg.api_key = k.to_string();
+        }
+        if let Some(m) = patch.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            cfg.model = m.to_string();
+        }
+    }
+    if cfg.api_key.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"ok": false, "error": "缺少请求体"})),
+            axum::Json(serde_json::json!({"ok": false, "error": "尚未配置 API Key"})),
         )
             .into_response();
+    }
+    // 最小请求：8 个 token、确定性输出、不传思考强度
+    cfg.stream = true;
+    cfg.max_tokens = 8;
+    cfg.temperature = 0.0;
+    cfg.reasoning_effort = String::new();
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": "你是连通性测试助手，只回复 OK。"}),
+        serde_json::json!({"role": "user", "content": "ping"}),
+    ];
+    let request = crate::ai::request_body(&cfg, &messages);
+    let started = std::time::Instant::now();
+    // 配置错误应当在几秒内就暴露，而不是让用户等满 120 秒
+    let mut rx = match crate::ai::call_model_stream_with_timeout(&cfg, &request, 20) {
+        Ok(rx) => rx,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response()
+        }
     };
-    let (kind, text) = crate::ai::agent::detect_kind(&payload.text);
+    let mut text = String::new();
+    let mut upstream_error: Option<String> = None;
+    let mut finished: Option<(bool, String)> = None;
+    while let Some(event) = rx.recv().await {
+        match event {
+            crate::ai::StreamEvent::Line(line) => {
+                match crate::ai::parse_sse_line(&line) {
+                    Some(d) => {
+                        if let Some(err) = d.error {
+                            upstream_error.get_or_insert(err);
+                        }
+                        text.push_str(&d.text);
+                    }
+                    None => {
+                        // 非 SSE 输出（上游直接返回 {"error":…} 或网关错误页）
+                        let raw = line.trim();
+                        if !raw.is_empty() && text.is_empty() && upstream_error.is_none() {
+                            upstream_error = Some(raw.to_string());
+                        }
+                    }
+                }
+            }
+            crate::ai::StreamEvent::Finished { success, stderr } => {
+                finished = Some((success, stderr));
+                break;
+            }
+        }
+    }
+    let latency_ms = started.elapsed().as_millis();
+    let (success, stderr) = finished.unwrap_or((false, "请求未返回结果".to_string()));
+    if let Some(err) = upstream_error {
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "error": crate::ai::friendly_model_error(&err),
+                "latencyMs": latency_ms,
+            })),
+        )
+            .into_response();
+    }
+    if !success && text.trim().is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "error": format!("连接失败：{}", crate::ai::friendly_model_error(&stderr)),
+                "latencyMs": latency_ms,
+            })),
+        )
+            .into_response();
+    }
+    let reply: String = text.trim().chars().take(80).collect();
     axum::Json(serde_json::json!({
         "ok": true,
-        "data": {"kind": kind, "text": text},
+        "data": {
+            "model": cfg.model,
+            "baseUrl": cfg.base_url,
+            "latencyMs": latency_ms,
+            "reply": reply,
+        },
     }))
     .into_response()
 }
 
-/// PATH 里的命令清单（含 shell 内建），供前端判断「命令 or 自然语言」。
-///
-/// 写死一张命令表永远会漏掉用户后来装的工具；这里每次请求都扫一遍目录，
-/// 成本是几十微秒，前端只在页面启动时拉一次。
-pub async fn ai_commands() -> Response {
-    // 扫描 PATH 要读几十个目录，是阻塞 IO：放到阻塞线程池，别卡 async worker
-    let commands = tokio::task::spawn_blocking(crate::ai::agent::command_catalog)
-        .await
-        .unwrap_or_default();
-    axum::Json(serde_json::json!({
-        "ok": true,
-        "data": {"commands": commands},
-    }))
-    .into_response()
-}
+// ---------------------------------------------------------------- agent 接口
 
 #[derive(serde::Deserialize)]
 struct AgentStartBody {
@@ -646,16 +746,17 @@ async fn ai_agent_decide(
 /// 的人只要伪造一个用户名头就能拿到 root shell。
 
 /// 把 AI 相关路由挂到 api 路由树上。
+///
+/// 管理员校验由 `web::router` 统一加一次，这里不再重复包一层中间件。
 pub fn register_routes(
     api: Router<Arc<AppState>>,
-    state: Arc<AppState>,
+    _state: Arc<AppState>,
     prefix: &str,
 ) -> Router<Arc<AppState>> {
     api.route(
         &format!("{}/api/ai/config", prefix),
         get(ai_get_config).post(ai_set_config),
     )
-    .route(&format!("{}/api/ai/commands", prefix), get(ai_commands))
     .route(
         &format!("{}/api/ai/history", prefix),
         get(ai_history_list).delete(ai_history_clear),
@@ -663,10 +764,6 @@ pub fn register_routes(
     .route(
         &format!("{}/api/ai/history/{{id}}", prefix),
         get(ai_history_get).delete(ai_history_delete),
-    )
-    .route(
-        &format!("{}/api/ai/detect", prefix),
-        axum::routing::post(ai_detect),
     )
     .route(
         &format!("{}/api/ai/agent", prefix),
@@ -684,8 +781,8 @@ pub fn register_routes(
         &format!("{}/api/ai/memory", prefix),
         get(ai_get_memory).post(ai_set_memory),
     )
-    .layer(axum::middleware::from_fn_with_state(
-        state,
-        crate::web::admin_guard,
-    ))
+    .route(
+        &format!("{}/api/ai/test", prefix),
+        axum::routing::post(ai_test_config),
+    )
 }
