@@ -1,41 +1,53 @@
 import { defineConfig, type Plugin } from 'vite';
-import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { pageTemplate } from './scripts/page';
 
 /**
  * 清理上一轮的构建产物。
  *
  * 不能用 emptyOutDir：app/ui/config 是飞牛桌面入口配置，必须保留。
  */
-function cleanOldAssets(uiDir: string): Plugin {
+function cleanOldAssets(): Plugin {
+  const generated = /^(?:index-[\w-]+\.(?:js|css)|addon-webgl-[\w-]+\.js|nerd-[\w-]+\.woff2)$/;
+  let uiDir: string;
   return {
     name: 'nas-webterm-clean-assets',
-    buildStart() {
-      const assetsDir = join(uiDir, 'assets');
-      if (existsSync(assetsDir)) rmSync(assetsDir, { recursive: true, force: true });
-      if (!existsSync(uiDir)) return;
-      for (const entry of readdirSync(uiDir)) {
-        const p = join(uiDir, entry);
-        if (statSync(p).isFile() && /^index-[^/]*\.(js|css)$/.test(entry)) {
-          rmSync(p, { force: true });
+    apply: 'build',
+    configResolved(config) {
+      uiDir = resolve(config.root, config.build.outDir);
+    },
+    // 新产物写入成功后才清理。使用本轮实际输出目录，避免 --outDir 误删别的变体。
+    writeBundle(_options, bundle) {
+      for (const prefix of ['', 'assets/']) {
+        const dir = join(uiDir, prefix);
+        if (!existsSync(dir)) continue;
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile() || !generated.test(entry.name) || bundle[prefix + entry.name]) continue;
+          rmSync(join(dir, entry.name), { force: true });
         }
       }
     },
   };
 }
 
-export default defineConfig(({ mode }) => {
-  // WITH_AI=0 构建普通版：AI 模块不进 bundle，AI 相关 DOM 也不进页面
-  const withAi = process.env.WITH_AI !== '0';
-  const uiDir = new URL('../app/ui', import.meta.url).pathname;
+export default defineConfig(({ command, mode }) => {
+  const srcDir = fileURLToPath(new URL('./src', import.meta.url));
+  const stripped = existsSync(join(srcDir, 'bridge-null.ts'));
+  if (stripped && mode === 'ai') throw new Error('普通版源码不包含 AI 实现');
+  const gateway = command === 'build' && (mode === 'ai' || mode === 'plain');
+  const plain = stripped || mode === 'plain' || (mode !== 'ai' && process.env.WITH_AI === '0');
 
   return {
     base: './',
-    define: {
-      // 供前端在编译期判断是不是 AI 版
-      __WITH_AI__: JSON.stringify(withAi),
+    resolve: {
+      // 直接替换构建图的入口，不写回源码；普通版不引用任何外部 AI 模块。
+      alias: plain && !stripped
+        ? [{ find: './variant-bridge', replacement: join(srcDir, 'ai/bridge-null.ts') }]
+        : [],
     },
-    plugins: [cleanOldAssets(uiDir)],
+    plugins: [cleanOldAssets(), pageTemplate(plain, gateway)],
     build: {
       outDir: '../app/ui',
       emptyOutDir: false,
@@ -43,14 +55,6 @@ export default defineConfig(({ mode }) => {
       target: 'es2020',
       sourcemap: false,
       chunkSizeWarningLimit: 1500,
-      rollupOptions: {
-        // 普通版直接不打包 ai/ 目录下的模块
-        ...(withAi
-          ? {}
-          : {
-              external: [/.*\/ai\/.*/],
-            }),
-      },
     },
     server: {
       port: 5173,

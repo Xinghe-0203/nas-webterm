@@ -32,14 +32,21 @@ const QUOTE_RE = /^\s*>\s?(.*)$/;
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?[\s:|-]+\|[\s:|-]*$/;
 
-/**
- * 把模型回复渲染成一段安全 HTML。
- * 每次增量到达时整段重渲染：消息通常只有几百字，重新渲染比增量修补可靠得多
- * （行内标记、列表、表格的结构会随新片段变化）。
- */
+/** 一次性渲染（历史记录、非流式文本）。 */
 export function renderMarkdown(src: string): string {
+  const { stable, tail } = renderMarkdownParts(src);
+  return stable + tail;
+}
+
+/**
+ * 只在解析器已经走过的完整空行处提交前缀。不能直接按两个换行切分：
+ * 围栏代码内部也能有空行，行末的半个表格、列表、引用仍会被后续片段改变。
+ */
+export function renderMarkdownParts(src: string) {
   const lines = src.replace(/\r\n?/g, '\n').split('\n');
   const out: string[] = [];
+  let stableLines = 0;
+  let stableTags = 0;
   let i = 0;
   let para: string[] = [];
   let list: 'ul' | 'ol' | null = null;
@@ -88,6 +95,10 @@ export function renderMarkdown(src: string): string {
       flushPara();
       closeList();
       i += 1;
+      if (i < lines.length) {
+        stableLines = i;
+        stableTags = out.length;
+      }
       continue;
     }
 
@@ -172,7 +183,13 @@ export function renderMarkdown(src: string): string {
 
   flushPara();
   closeList();
-  return out.join('');
+  // 最后一个 CR 有可能和下一片的 LF 组成换行，此时先保留原文。
+  if (!stableLines || src.endsWith('\r')) return { stable: '', tail: out.join(''), pending: src };
+  return {
+    stable: out.slice(0, stableTags).join(''),
+    tail: out.slice(stableTags).join(''),
+    pending: lines.slice(stableLines).join('\n'),
+  };
 }
 
 function splitRow(line: string): string[] {
@@ -207,8 +224,9 @@ function inline(text: string): string {
   s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   s = s.replace(/(^|[^*A-Za-z0-9])\*([^*\n]+)\*/g, '$1<em>$2</em>');
 
-  s = s.replace(/\u0001(\d+)\u0002/g, (_m, idx: string) => {
-    return `<code class="md-inline-code">${escapeHtml(codes[Number(idx)])}</code>`;
+  s = s.replace(/\u0001(\d+)\u0002/g, (match, idx: string) => {
+    const code = codes[Number(idx)];
+    return code === undefined ? match : `<code class="md-inline-code">${escapeHtml(code)}</code>`;
   });
 
   return s;

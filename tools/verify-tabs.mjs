@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { terminalScrollChecks } from './terminal-scroll.ts';
 
 const args = { wait: 6000 };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -137,7 +138,7 @@ async function openPage(port) {
     if (!ready) throw new Error('Chromium 未就绪');
 
     const { cdp } = await openPage(port);
-    await sleep(args.wait);
+    await sleep(Number(args.wait));
 
     // 1) 初始状态
     const initial = JSON.parse(
@@ -179,13 +180,24 @@ async function openPage(port) {
     check('切回第一个标签页仍保留自己的输出', tab1.includes('TAB-ONE'), '');
     check('第一个标签页不含第二个标签页的输出', !tab1.includes('TAB-TWO'), '');
 
+    await cdp.eval(`void (window.__scrollChecks = (${terminalScrollChecks.toString()})())`);
+    for (;;) {
+      const { value, done } = await cdp.eval('window.__scrollChecks.next()');
+      if (done) {
+        for (const [name, ok, detail] of value) check(name, ok, detail);
+        break;
+      }
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...value });
+    }
+    await cdp.eval('delete window.__scrollChecks');
+
     const sessions = JSON.parse(await cdp.eval(`fetch('${new URL('./api/sessions', BASE + '/')}', { cache: 'no-store' }).then((r) => r.text())`));
     check('服务端存在 2 个 PTY 会话', Array.isArray(sessions.data) && sessions.data.length === 2,
       `sessions=${Array.isArray(sessions.data) ? sessions.data.length : '?'}`);
 
     // 5) 刷新页面：标签页恢复 + 输出回放
     await cdp.send('Page.reload', { ignoreCache: true });
-    await sleep(args.wait + 2000);
+    await sleep(Number(args.wait) + 2000);
     const restored = JSON.parse(
       await cdp.eval(`(() => {
         const app = window.__webterm__;
@@ -208,13 +220,14 @@ async function openPage(port) {
     check('关闭后服务端会话被回收', Array.isArray(sessions2.data) && sessions2.data.length === 1,
       `sessions=${Array.isArray(sessions2.data) ? sessions2.data.length : '?'}`);
 
-    // 截图留档
-    const shotDir = args.screenshot || path.join(process.cwd(), 'docs', 'screenshots');
-    fs.mkdirSync(shotDir, { recursive: true });
-    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    if (shot.result?.data) {
-      fs.writeFileSync(path.join(shotDir, 'verify-tabs.png'), Buffer.from(shot.result.data, 'base64'));
-      console.log(`  截图：${path.join(shotDir, 'verify-tabs.png')}`);
+    if (args.screenshot) {
+      const shotDir = path.resolve(args.screenshot);
+      fs.mkdirSync(shotDir, { recursive: true });
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      if (shot.result?.data) {
+        fs.writeFileSync(path.join(shotDir, 'verify-tabs.png'), Buffer.from(shot.result.data, 'base64'));
+        console.log(`  截图：${path.join(shotDir, 'verify-tabs.png')}`);
+      }
     }
   } finally {
     kill();

@@ -175,6 +175,44 @@ const FIELD_IDS = [
       JSON.stringify(filled),
     );
 
+    // 切换供应商时同时检查实际选项、温度禁用状态和旧值迁移。
+    const profiles = JSON.parse(await cdp.eval(`(() => {
+      const model = document.getElementById('ai-cfg-model');
+      const effort = document.getElementById('ai-cfg-effort');
+      const temp = document.getElementById('ai-cfg-temp');
+      const changeModel = (v) => {
+        model.value = v;
+        model.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      const choose = (v) => {
+        effort.value = v;
+        effort.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const state = () => ({
+        ids: Array.from(effort.options, o => o.value).join(','),
+        value: effort.value,
+        disabled: temp.disabled,
+      });
+      changeModel('mock');
+      choose('medium');
+      changeModel('deepseek-flash');
+      const migrated = state();
+      choose('disabled');
+      const off = state();
+      choose('max');
+      changeModel('deepseek-v4-pro');
+      const max = state();
+      changeModel('mock');
+      return JSON.stringify({ migrated, off, max, other: state() });
+    })()`));
+    check('DeepSeek 只显示默认、关闭、low/high/max，旧 medium 映射到 high',
+      profiles.migrated.ids === ',disabled,low,high,max' && profiles.migrated.value === 'high');
+    check('仅关闭 DeepSeek 思考后启用温度',
+      profiles.migrated.disabled && profiles.off.value === 'disabled' && !profiles.off.disabled);
+    check('同档模型保留 max，其他兼容模型不沿用 DeepSeek 专属参数',
+      profiles.max.value === 'max' && profiles.max.disabled &&
+      profiles.other.ids === ',minimal,low,medium,high' && profiles.other.value === '' && !profiles.other.disabled);
+
     // 3) 改模型名 + 其它字段 → 保存
     const newModel = `probe-model-${Date.now().toString().slice(-6)}`;
     const before = await cdp.eval(`(async () => {
@@ -193,6 +231,7 @@ const FIELD_IDS = [
         return true;
       };
       set('ai-cfg-model', ${JSON.stringify(newModel)});
+      document.getElementById('ai-cfg-model').dispatchEvent(new Event('input', { bubbles: true }));
       set('ai-cfg-base', ${JSON.stringify(beforeObj.baseUrl || 'https://api.deepseek.com/v1')});
       set('ai-cfg-temp', '0.35');
       set('ai-cfg-tokens', '4096');
@@ -271,7 +310,7 @@ const FIELD_IDS = [
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: ${JSON.stringify(beforeObj.model || 'deepseek-chat')},
+          model: ${JSON.stringify(beforeObj.model || 'deepseek-flash')},
           baseUrl: ${JSON.stringify(beforeObj.baseUrl || 'https://api.deepseek.com/v1')},
           temperature: ${JSON.stringify(beforeObj.temperature ?? 0.2)},
           maxTokens: ${JSON.stringify(beforeObj.maxTokens ?? 2048)},

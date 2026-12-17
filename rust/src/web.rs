@@ -102,7 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(public)
         .merge(api)
         .fallback(static_handler)
-        .layer(middleware::from_fn_with_state(state.clone(), security_headers))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -162,49 +162,18 @@ pub async fn admin_guard(State(state): State<Arc<AppState>>, req: axum::extract:
     next.run(req).await
 }
 
-/// 每个 HTML 响应一个随机 nonce：首页有一段内联脚本（注入网关前缀），
-/// 用 nonce 放行它就能把 CSP 里的 `script-src 'unsafe-inline'` 去掉。
-#[derive(Clone)]
-pub struct CspNonce(pub String);
-
-/// 生成一个 per-response 的 CSP nonce（16 字节随机数的 hex）。
-fn csp_nonce() -> String {
-    use std::io::Read as _;
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return buf.iter().map(|b| format!("{:02x}", b)).collect();
-        }
-    }
-    // 极端环境（无 /dev/urandom）也要保证响应能发出去：pid + 纳秒可接受，
-    // 因为页面本身只有管理员能开，nonce 的作用是给 CSP 一个可信白名单。
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{}", std::process::id(), nanos)
-}
-
-/// 统一安全响应头。
-async fn security_headers(
-    State(_state): State<Arc<AppState>>,
-    mut req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    // 先把 nonce 放进请求扩展，首页模板会把它写进内联脚本的 nonce 属性。
-    let nonce = csp_nonce();
-    req.extensions_mut().insert(CspNonce(nonce.clone()));
+/// 首页只从同源模块加载脚本，无需为每个 HTTP / WebSocket 请求生成 nonce。
+async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    let csp = format!(
-        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-         script-src 'self' 'nonce-{}'; connect-src 'self'; font-src 'self' data:; \
-         frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
-        nonce
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+             script-src 'self'; connect-src 'self'; font-src 'self' data:; \
+             frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+        ),
     );
-    if let Ok(value) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, value);
-    }
     headers.insert(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
@@ -712,11 +681,7 @@ fn send_signal(session: &Arc<Session>, signal: &str) {
 }
 
 /// 静态资源 / 首页。
-async fn static_handler(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(nonce): axum::extract::Extension<CspNonce>,
-    uri: Uri,
-) -> Response {
+async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = uri.path();
     let prefix = state.cfg.gateway_prefix.clone();
     // 剥掉网关前缀，得到相对 ui 目录的路径
@@ -729,7 +694,7 @@ async fn static_handler(
         path.trim_start_matches('/').to_string()
     };
     if rel.is_empty() || rel == "index.html" {
-        return serve_index(&state, &nonce.0).await;
+        return serve_index(&state).await;
     }
     // URL 里的路径是百分号编码的：文件名里带编码字符的资源要解码后才找得到。
     // 解码后的路径依然交给 resolve_asset 做组件级校验（`..` 会被拒绝）。
@@ -763,7 +728,7 @@ async fn static_handler(
 }
 
 /// 读取首页模板并注入网关前缀等变量。
-async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
+async fn serve_index(state: &Arc<AppState>) -> Response {
     let index_path = state.cfg.ui_dir.join("index.html");
     let template = match tokio::fs::read_to_string(&index_path).await {
         Ok(t) => t,
@@ -778,14 +743,7 @@ async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
                 .into_response();
         }
     };
-    let base = state.base_raw();
-    let html = template
-        .replace("__FN_NONCE__", nonce)
-        .replace("__FN_BASE_RAW__", &base)
-        .replace("__FN_BASE__", &base)
-        .replace("__FN_VERSION__", &state.cfg.version)
-        .replace("__FN_APPNAME__", &state.cfg.app_name)
-        .replace("__FN_DISPLAY_NAME__", &state.cfg.display_name);
+    let html = render_index(&template, &state.base_raw(), &state.cfg);
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -794,6 +752,39 @@ async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
         html,
     )
         .into_response()
+}
+
+/// 所有占位符都位于带引号的 HTML 属性中。只扫描原始模板一次，
+/// 避免多次复制整个页面，也不会把配置值中形似占位符的文本再次展开。
+fn render_index(mut template: &str, base: &str, cfg: &Config) -> String {
+    let mut html = String::with_capacity(template.len());
+    while let Some((before, tail)) = template.split_once("__FN_") {
+        html.push_str(before);
+        template = tail;
+        let (value, rest) = match tail.split_once("__") {
+            Some(("BASE_RAW" | "BASE", rest)) => (base, rest),
+            Some(("VERSION", rest)) => (cfg.version.as_str(), rest),
+            Some(("APPNAME", rest)) => (cfg.app_name.as_str(), rest),
+            Some(("DISPLAY_NAME", rest)) => (cfg.display_name.as_str(), rest),
+            _ => {
+                html.push_str("__FN_");
+                continue;
+            }
+        };
+        for c in value.chars() {
+            match c {
+                '&' => html.push_str("&amp;"),
+                '"' => html.push_str("&quot;"),
+                '\'' => html.push_str("&#39;"),
+                '<' => html.push_str("&lt;"),
+                '>' => html.push_str("&gt;"),
+                _ => html.push(c),
+            }
+        }
+        template = rest;
+    }
+    html.push_str(template);
+    html
 }
 
 /// 百分号解码（只处理 %XX，不把 `+` 当空格）。
@@ -889,6 +880,25 @@ pub fn dev_addr(cfg: &Config) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_escapes_attributes_and_does_not_expand_configuration() {
+        let cfg = Config {
+            display_name: "终端 \"A\" & 'B' <demo>".into(),
+            app_name: "__FN_DISPLAY_NAME__".into(),
+            version: "1.2.3".into(),
+            ..Config::default()
+        };
+        let template = r#"<html data-fn-base="__FN_BASE_RAW__" data-fn-app-name="__FN_APPNAME__" data-fn-display-name="__FN_DISPLAY_NAME__" data-fn-version="__FN_VERSION__"><script src="__FN_BASE_RAW__assets/app.js"></script>"#;
+        assert_eq!(
+            render_index(template, "/app/a&b/", &cfg),
+            r#"<html data-fn-base="/app/a&amp;b/" data-fn-app-name="__FN_DISPLAY_NAME__" data-fn-display-name="终端 &quot;A&quot; &amp; &#39;B&#39; &lt;demo&gt;" data-fn-version="1.2.3"><script src="/app/a&amp;b/assets/app.js"></script>"#
+        );
+        assert_eq!(
+            render_index("__FN_OTHER____FN_BASE____FN_", "/", &cfg),
+            "__FN_OTHER__/__FN_"
+        );
+    }
 
     #[test]
     fn percent_decode_decodes_hex_escapes() {

@@ -136,6 +136,9 @@ const PROBE = `(() => {
     })()`);
     await sleep(1500);
 
+    // Chromium 默认没有 window.gc。两次都通过 CDP 回收，再比较仍在使用的堆，
+    // 防止将本轮尚未触发 GC 的临时对象误判为泄漏。
+    await cdp.send('HeapProfiler.collectGarbage');
     const before = JSON.parse(await cdp.eval(PROBE));
     console.log(`基线：heap=${(before.heap / 1048576).toFixed(2)}MB dom=${before.domNodes} xterm=${before.xtermNodes} tabs=${before.appTabs}`);
 
@@ -152,10 +155,8 @@ const PROBE = `(() => {
       })()`);
       await sleep(350);
     }
-    // 强制回收一次，确认释放路径可用
-    await cdp.eval('if (window.gc) window.gc()');
     await sleep(2500);
-
+    await cdp.send('HeapProfiler.collectGarbage');
     const after = JSON.parse(await cdp.eval(PROBE));
     console.log(`结束：heap=${(after.heap / 1048576).toFixed(2)}MB dom=${after.domNodes} xterm=${after.xtermNodes} tabs=${after.appTabs}`);
 

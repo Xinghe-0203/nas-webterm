@@ -548,6 +548,7 @@ pub struct Session {
     size: Mutex<PtySize>,
     /// 每个客户端一条队列，队列里放的是**已经打包好的完整帧**（含类型字节），
     /// 直接投递给 WebSocket 即可，避免二次包帧。
+    /// 同时是回放与实时输出的交接锁：需要两把锁时先取 clients，再取 replay。
     clients: Mutex<Vec<(u64, mpsc::Sender<Bytes>)>>,
     replay: Mutex<Vec<u8>>,
     exit: Mutex<Option<ExitInfo>>,
@@ -840,7 +841,11 @@ impl Session {
 
     /// 输出分发给所有客户端，并写入回放缓冲区。
     fn push_output(self: &Arc<Self>, data: Arc<Vec<u8>>) {
-        let base = {
+        self.track_terminal_queries(&data);
+        // 注册客户端和发布输出使用同一交接边界。否则 attach 可能既在回放快照
+        // 中看到这一块，又在自己的实时队列中收到它，重复 CSI 或文本。
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        {
             let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
             replay.extend_from_slice(&data);
             // 只在超过「软上限 + 滞后量」时裁剪一次，并裁回软上限附近。
@@ -874,11 +879,7 @@ impl Session {
                     .min(max_cut);
                     replay.drain(..cut);
                     let idx = self.alt_enter_idx.load(Ordering::Relaxed);
-                    let new_idx = if idx == usize::MAX {
-                        usize::MAX
-                    } else {
-                        idx.saturating_sub(cut)
-                    };
+                    let new_idx = rebase_alt_entry(idx, cut);
                     self.alt_enter_idx.store(new_idx, Ordering::Relaxed);
                 }
             }
@@ -892,12 +893,10 @@ impl Session {
                     .saturating_sub(replay.len() as u64),
                 Ordering::Relaxed,
             );
-            start
-        };
-        self.track_terminal_queries(&data);
-        self.detect_alt_screen(&data, base);
+            // 备用屏元数据与对应字节一起进入快照，裁剪不能插在二者之间。
+            self.detect_alt_screen(&data, start);
+        }
         let frame = Bytes::from(proto::frame(proto::S_OUTPUT, &data));
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         // 队列满说明客户端消费不过来，直接断开让它重连并回放，避免拖慢其它标签页。
         let before = clients.len();
         clients.retain(|(_, tx)| tx.try_send(frame.clone()).is_ok());
@@ -955,7 +954,7 @@ impl Session {
                 let abs = if at >= tail_len {
                     base + (at - tail_len)
                 } else {
-                    base.saturating_sub(tail_len - at)
+                    base.checked_sub(tail_len - at).unwrap_or(usize::MAX)
                 };
                 self.alt_enter_idx.store(abs, Ordering::Relaxed);
             } else {
@@ -995,30 +994,29 @@ impl Session {
 
     /// 挂载一个客户端。
     ///
-    /// 回放策略分两种：
-    /// - 普通 shell：回放缓冲区全部内容（按行边界截断，避免半条转义序列）；
-    /// - 全屏 TUI（处于备用屏幕）：**只回放进入备用屏幕之前的内容**，
-    ///   由调用方重置终端并让 TUI 自己重绘——原始重绘流回放出来只会是乱码。
+    /// 注册实时队列与取得回放快照不可拆开。每块输出恰好由其中一路交给新客户端。
+    /// 全屏 TUI 的备用屏入口被裁掉时，由客户端补入入口，再请求前台程序重绘。
     pub fn attach(self: &Arc<Self>) -> AttachInfo {
         let (tx, rx) = mpsc::channel::<Bytes>(CLIENT_QUEUE);
         let cid = self.client_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((cid, tx));
+        let (replay, alt_screen, need_alt_enter) = {
+            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            let buf = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            let alt_screen = self.alt_screen.load(Ordering::Relaxed);
+            let has_entry = self.alt_enter_idx.load(Ordering::Relaxed) != usize::MAX;
+            // 活会话的末尾可能是一个拆开的 UTF-8 字符或 ANSI 序列。
+            // 下一片通过实时队列送给同一个解析器，必须保留它的前半片。
+            let start = buf.iter().take_while(|b| (**b & 0xc0) == 0x80).count();
+            let replay = if self.is_alive() {
+                buf[start..].to_vec()
+            } else {
+                trim_to_safe(&buf[start..])
+            };
+            clients.push((cid, tx));
+            (replay, alt_screen, alt_screen && !has_entry)
+        };
         self.ever_attached.store(true, Ordering::Relaxed);
         self.touch();
-
-        let alt_screen = self.alt_screen.load(Ordering::Relaxed);
-        let (replay, need_alt_enter) = {
-            let buf = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-            // alt_enter_idx 还有效，说明回放里带着「进入备用屏幕」那个起点，
-            // 客户端直接回放即可；起点被裁掉了才需要客户端自己补一条。
-            let has_entry = self.alt_enter_idx.load(Ordering::Relaxed) != usize::MAX;
-            // 整段回放 = 断线重连后恢复屏幕所需的全部历史。
-            // （不能只回放「挂载之后」的新增部分，否则重连的页面会一片空白。）
-            (trim_to_safe(&buf), alt_screen && !has_entry)
-        };
 
         AttachInfo {
             cid,
@@ -1308,11 +1306,7 @@ impl Session {
         }
         replay.drain(..cut);
         let idx = self.alt_enter_idx.load(Ordering::Relaxed);
-        let new_idx = if idx == usize::MAX {
-            usize::MAX
-        } else {
-            idx.saturating_sub(cut)
-        };
+        let new_idx = rebase_alt_entry(idx, cut);
         self.alt_enter_idx.store(new_idx, Ordering::Relaxed);
         let total = self.total_out.load(Ordering::Relaxed);
         self.replay_dropped
@@ -1404,8 +1398,8 @@ impl Session {
     /// 回放缓冲区有上限，太旧的位置会被丢弃，此时返回缓冲区里能拿到的全部。
     #[cfg(feature = "ai")]
     pub fn output_since(&self, from: u64) -> String {
-        let dropped = self.replay_dropped.load(Ordering::Relaxed);
         let replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = self.replay_dropped.load(Ordering::Relaxed);
         let skip = from.saturating_sub(dropped) as usize;
         if skip >= replay.len() {
             return String::new();
@@ -1463,76 +1457,33 @@ impl Session {
     ) -> (String, Option<i32>, bool) {
         let needle = self.prompt_marker_prefix();
         let start = Instant::now();
-        // 已经扫到哪个绝对输出位置。只扫描新增部分，避免每秒把 1MB 回放
-        // 缓冲重新复制一遍；needle 可能跨读块，所以回退 needle.len()-1 字节。
-        let mut scanned = from;
-        let mut first_poll = true;
+        // 扫描游标和回放快照必须来自同一次加锁；取第二次快照的长度
+        // 会直接跳过两次加锁之间新到的字节。只保留可能未闭合的标记尾部。
+        let mut scan_from = from;
         loop {
             tokio::time::sleep(Duration::from_millis(60)).await;
-
             let found = {
-                let dropped = self.replay_dropped.load(Ordering::Relaxed);
                 let replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-                // 第一次只看 from 之后；之后的轮次才回退 needle.len()-1 字节，
-                // 否则会把 from 之前刚结束的旧提示符标记误当成本次命令结束。
-                let begin = if first_poll {
-                    scanned.saturating_sub(dropped) as usize
-                } else {
-                    scanned
-                        .saturating_sub(dropped)
-                        .saturating_sub(needle.len().saturating_sub(1) as u64)
-                        as usize
-                };
-                let begin = begin.min(replay.len());
-                let mut search = begin;
-                let mut hit = None;
-                while let Some(rel) = find_bytes(&replay[search..], needle.as_bytes()) {
-                    let pos = search + rel;
-                    // 回放缓冲被裁过时 from 可能落在已丢弃的头部；这时不能把
-                    // 旧提示符标记当成本次命令结束，只接受 from 之后的位置。
-                    if dropped + (pos as u64) < from {
-                        search = pos + needle.len();
-                        continue;
-                    }
-                    let value_start = pos + needle.len();
-                    let Some(end) = replay[value_start..].iter().position(|&b| b == 0x07) else {
-                        break;
-                    };
-                    let raw = &replay[value_start..value_start + end];
-                    if let Ok(raw) = std::str::from_utf8(raw) {
-                        let mut parts = raw.trim().splitn(2, ';');
-                        if let (Some(pid), Some(code)) = (parts.next(), parts.next()) {
-                            if let (Ok(pid), Ok(code)) =
-                                (pid.trim().parse::<u32>(), code.trim().parse::<i32>())
-                            {
-                                // 只接受顶层 shell 产生的标记：嵌套 shell 也会继承
-                                // PROMPT_COMMAND，但它不是这条命令的执行者。
-                                if self.marker_owner_matches(Some(pid)) {
-                                    let text_start = from.saturating_sub(dropped) as usize;
-                                    let text = strip_ansi(&String::from_utf8_lossy(
-                                        &replay[text_start.min(pos)..pos],
-                                    ));
-                                    hit = Some((text, Some(code), dropped + replay.len() as u64));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    search = pos + needle.len();
-                }
-                hit
-            };
-
-            if let Some((text, code, _next_scanned)) = found {
-                return (text, code, false);
-            }
-            scanned = {
                 let dropped = self.replay_dropped.load(Ordering::Relaxed);
-                (dropped + self.replay.lock().unwrap_or_else(|e| e.into_inner()).len() as u64)
-                    .max(scanned)
+                let begin = (scan_from.saturating_sub(dropped) as usize).min(replay.len());
+                match scan_prompt(&replay[begin..], needle.as_bytes(), |pid| {
+                    self.marker_owner_matches(Some(pid))
+                }) {
+                    Ok((offset, code)) => {
+                        let pos = begin + offset;
+                        let start = (from.saturating_sub(dropped) as usize).min(pos);
+                        Some((replay[start..pos].to_vec(), code))
+                    }
+                    Err(offset) => {
+                        scan_from = (dropped + (begin + offset) as u64).max(from);
+                        None
+                    }
+                }
             };
-            first_poll = false;
 
+            if let Some((bytes, code)) = found {
+                return (strip_ansi(&String::from_utf8_lossy(&bytes)), Some(code), false);
+            }
             if start.elapsed() >= Duration::from_millis(timeout_ms) {
                 return (self.output_since(from), None, true);
             }
@@ -2136,6 +2087,14 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// 入口已被裁掉时，用哨兵值提示客户端补入备用屏，而不是误认它位于 0。
+fn rebase_alt_entry(index: usize, cut: usize) -> usize {
+    if index == usize::MAX {
+        return index;
+    }
+    index.checked_sub(cut).unwrap_or(usize::MAX)
+}
+
 /// 把回放内容裁到「安全边界」再交给客户端。
 ///
 /// 终端转义序列不能被拦腰截断，否则客户端会解析出错误的状态。
@@ -2411,6 +2370,38 @@ fn prompt_marker_prefix(session_id: &str) -> String {
     format!("\x1b]1337;nas-webterm-prompt:{};", session_id)
 }
 
+/// 找到完整标记时返回位置和退出码；否则返回下次要重新扫描的起点。
+/// 即使前缀已经完整，PID、退出码和 BEL 仍可能分散在后续数据块中。
+#[cfg(feature = "ai")]
+fn scan_prompt(
+    bytes: &[u8],
+    prefix: &[u8],
+    owner_matches: impl Fn(u32) -> bool,
+) -> Result<(usize, i32), usize> {
+    // 十进制 PID 和退出码即使取整数极值也不会超过 32 字节。
+    const MAX_FIELDS: usize = 32;
+    let mut search = 0;
+    while let Some(rel) = find_bytes(&bytes[search..], prefix) {
+        let pos = search + rel;
+        search = pos + prefix.len();
+        let rest = &bytes[search..];
+        let Some(end) = rest.iter().take(MAX_FIELDS + 1).position(|&b| b == 0x07) else {
+            if rest.len() <= MAX_FIELDS {
+                return Err(pos);
+            }
+            continue;
+        };
+        let Ok(fields) = std::str::from_utf8(&rest[..end]) else { continue };
+        let Some((pid, code)) = fields.split_once(';') else { continue };
+        if let (Ok(pid), Ok(code)) = (pid.parse(), code.parse()) {
+            if owner_matches(pid) {
+                return Ok((pos, code));
+            }
+        }
+    }
+    Err(bytes.len().saturating_sub(prefix.len().saturating_sub(1)))
+}
+
 // AI-ONLY-END prompt-marker-prefix
 
 // AI-ONLY-BEGIN prompt-rcfile
@@ -2553,6 +2544,103 @@ fn detect_locale() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reconnect_snapshot_and_live_stream_do_not_overlap() {
+        // No shell commands or application state: a quiet PTY plus numbered fixture lines.
+        struct Cleanup(Arc<Session>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.kill();
+            }
+        }
+        let cfg = Config {
+            shell: "/bin/cat".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let session = Session::spawn(
+            &cfg,
+            format!("s-test-replay-{}", std::process::id()),
+            80,
+            24,
+            None,
+        )
+        .unwrap();
+        let _cleanup = Cleanup(session.clone());
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let producer = {
+            let session = session.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                for i in 0..96 {
+                    session.push_output(Arc::new(format!("replay-fixture-{i:03}\n").into_bytes()));
+                    std::thread::yield_now();
+                }
+            })
+        };
+        start.wait();
+        let mut snapshots = Vec::new();
+        for _ in 0..32 {
+            snapshots.push(session.attach());
+            std::thread::yield_now();
+        }
+        producer.join().unwrap();
+        let expected: Vec<u8> = (0..96)
+            .flat_map(|i| format!("replay-fixture-{i:03}\n").into_bytes())
+            .collect();
+        for mut snapshot in snapshots {
+            while let Ok(frame) = snapshot.rx.try_recv() {
+                let (kind, payload) = proto::split(&frame).unwrap();
+                assert_eq!(kind, proto::S_OUTPUT);
+                snapshot.replay.extend_from_slice(payload);
+            }
+            assert_eq!(snapshot.replay, expected, "snapshot/client {}", snapshot.cid);
+            session.detach(snapshot.cid);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_partial_vt_and_utf8_for_the_next_live_frame() {
+        let cfg = Config {
+            shell: "/bin/cat".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let session = Session::spawn(
+            &cfg,
+            format!("s-test-split-{}", std::process::id()),
+            80,
+            24,
+            None,
+        )
+        .unwrap();
+        for (head, tail) in [
+            (&b"\x1b[31"[..], &b"m"[..]),
+            (&b"\xe4\xb8"[..], &b"\xad"[..]),
+        ] {
+            session.push_output(Arc::new(head.to_vec()));
+            let mut snapshot = session.attach();
+            let has_head = snapshot.replay.ends_with(head);
+            session.push_output(Arc::new(tail.to_vec()));
+            let frame = snapshot.rx.try_recv().unwrap();
+            session.detach(snapshot.cid);
+            if !has_head || proto::split(&frame) != Some((proto::S_OUTPUT, tail)) {
+                session.kill();
+                panic!("replay discarded or duplicated a partial sequence");
+            }
+        }
+        session.kill();
+    }
+
+    #[test]
+    fn alternate_screen_entry_is_absent_after_pruning() {
+        assert_eq!(rebase_alt_entry(10, 5), 5);
+        assert_eq!(rebase_alt_entry(10, 10), 0);
+        assert_eq!(rebase_alt_entry(10, 11), usize::MAX);
+        assert_eq!(rebase_alt_entry(usize::MAX, 11), usize::MAX);
+    }
 
     #[test]
     fn query_scanner_handles_fragmented_osc10() {
@@ -2905,6 +2993,24 @@ mod ansi_tests {
 #[cfg(all(test, feature = "ai"))]
 mod prompt_rcfile_tests {
     use super::{remove_prompt_rcfile, write_prompt_rcfile};
+
+    #[test]
+    fn prompt_scan_resumes_across_every_split_and_ignores_other_owner() {
+        let prefix = super::prompt_marker_prefix("session");
+        let old = format!("{prefix}21;0\x07");
+        let output = format!("{old}output{prefix}99;1\x07");
+        let bytes = format!("{output}{prefix}21;2\x07");
+        // 模拟轮询时数据只到达一部分；绝不读取 from 之前的旧标记。
+        for split in old.len()..bytes.len() {
+            let resume = super::scan_prompt(
+                &bytes.as_bytes()[old.len()..split], prefix.as_bytes(), |pid| pid == 21,
+            ).unwrap_err() + old.len();
+            let (offset, code) = super::scan_prompt(
+                &bytes.as_bytes()[resume..], prefix.as_bytes(), |pid| pid == 21,
+            ).unwrap();
+            assert_eq!((resume + offset, code), (output.len(), 2), "split={split}");
+        }
+    }
 
     #[test]
     fn rcfile_loads_user_bashrc_and_prepends_marker() {

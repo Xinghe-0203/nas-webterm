@@ -1,5 +1,5 @@
 /*
- * 内置的 Nerd Font 子集（只有图标区 + ASCII + 常用汉字，约 140KB）。
+ * 内置的 Nerd Font 图标子集，不替代系统的等宽文字字体。
  *
  * 普通等宽字体没有 Nerd Font 私有区的码点，oh-my-posh / starship 这类
  * 带图标的提示符会显示成一串彩色方块。带上这份子集就正常了。
@@ -10,14 +10,8 @@
   font-weight: normal;
   font-style: normal;
   font-display: swap;
-  /*
-   * 明确声明覆盖范围：ASCII + 常用符号 + 私有区图标。
-   * 不写的话浏览器会按字体内部的 OS/2 位图判断覆盖范围，
-   * 而子集工具把那个位图清零了 —— 结果就是图标回退到普通字体、显示成方块。
-   */
-  unicode-range: U+0020-007E, U+00A0-00FF, U+0100-024F, U+2000-206F,
-    U+2190-21BB, U+2212, U+25A0-25FF, U+2600-27BF, U+E000-F8FF,
-    U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+  /* 实际文件仅含私有区，虚报 ASCII 会让 xterm 用符号字体测量行高。 */
+  unicode-range: U+E000-F8FF;
 }
 
 
@@ -388,6 +382,10 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   position: absolute;
   inset: 0;
   display: none;
+  /* FitAddon 读取父元素的 computed width/height。不要把这里的内边距
+     作为可排字区域，否则最后一列/行会超出 viewport 和底部状态栏。 */
+  box-sizing: content-box;
+  overflow: hidden;
   padding: 16px 12px 8px 20px;
 }
 
@@ -491,34 +489,14 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   line-height: 1.7;
 }
 
-.pane .xterm-viewport {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+.pane .xterm .xterm-viewport {
+  /* xterm 6 由 scrollable-element 接管滚动，不再在空占位层上画第二条滚动条。 */
+  overflow: hidden;
+  background-color: var(--term-bg);
 }
 
-.xterm .xterm-viewport::-webkit-scrollbar {
-  width: 10px;
-}
-
-.xterm .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.xterm .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
-  border-radius: 6px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-
-.xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
-  background-clip: padding-box;
-}
-
-html[data-theme="light"] .xterm .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.18);
-  background-clip: padding-box;
+.pane .xterm-scrollable-element > .scrollbar > .slider {
+  border-radius: 8px;
 }
 
 @keyframes bubble-in {

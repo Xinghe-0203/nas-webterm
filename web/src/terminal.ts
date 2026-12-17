@@ -2,7 +2,6 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { WebglAddon } from '@xterm/addon-webgl';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
 
@@ -66,8 +65,10 @@ export interface TerminalSessionOpts {
   onCopyRequest?: () => boolean;
 }
 
-/** 终端未挂载时的输出缓冲上限（字节） */
-const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+/** 容纳一次服务端完整回放（最大 4 MiB）及同时到达的实时输出。 */
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+/** 大回放必须分块喂给解析器，否则一次 write 就能阻塞鼠标/键盘好几帧。 */
+const WRITE_CHUNK_BYTES = 32 * 1024;
 
 /** 深色终端与工作区共用石墨底色，目录、警告和错误保持足够的亮度差。 */
 const DARK_THEME = {
@@ -76,6 +77,9 @@ const DARK_THEME = {
   cursor: '#F2F2F3',
   cursorAccent: '#111113',
   selectionBackground: 'rgba(139,180,245,0.32)',
+  scrollbarSliderBackground: 'rgba(255,255,255,0.18)',
+  scrollbarSliderHoverBackground: 'rgba(255,255,255,0.30)',
+  scrollbarSliderActiveBackground: 'rgba(255,255,255,0.45)',
   black: '#111113',
   red: '#F47F87',
   green: '#83C99B',
@@ -101,6 +105,9 @@ const LIGHT_THEME = {
   cursor: '#1267CC',
   cursorAccent: '#FFFFFF',
   selectionBackground: 'rgba(27,120,240,0.22)',
+  scrollbarSliderBackground: 'rgba(0,0,0,0.18)',
+  scrollbarSliderHoverBackground: 'rgba(0,0,0,0.30)',
+  scrollbarSliderActiveBackground: 'rgba(0,0,0,0.45)',
   black: '#1A1A1A',
   red: '#B01818',
   green: '#107C10',
@@ -128,10 +135,11 @@ const LIGHT_THEME = {
  *
  * Nerd Font 只覆盖图标区，ASCII 与中文仍由后面的等宽字体渲染。
  */
-const FONT_STACK =
-  '"NasWebTermNerd","Sarasa Mono SC","Noto Sans Mono CJK SC","Source Han Mono SC",' +
+const FONT_FALLBACK =
+  '"Sarasa Mono SC","Noto Sans Mono CJK SC","Source Han Mono SC",' +
   '"WenQuanYi Micro Hei",Menlo,Monaco,"DejaVu Sans Mono","Microsoft YaHei Mono",' +
   'Consolas,monospace';
+const FONT_STACK = '"NasWebTermNerd",' + FONT_FALLBACK;
 
 /**
  * 一个标签页 = 一个服务端 PTY 会话。
@@ -152,11 +160,12 @@ export class TerminalSession {
   private ro: ResizeObserver | null = null;
   private outQueue: Uint8Array[] = [];
   private outQueueBytes = 0;
+  private writing = false;
+  private hasSnapshot = false;
+  private needsReplay = false;
+  private lastOverload = 0;
   /** 服务端说这是全屏 TUI，客户端要先进入备用屏幕再回放 */
   private pendingAltEnter = false;
-  private flushPending = false;
-  private flushTimer: number | null = null;
-  private flushUsesTimeout = false;
   private retry = 0;
   private retryTimer: number | null = null;
   private disposed = false;
@@ -195,19 +204,30 @@ export class TerminalSession {
 
   /** 把终端挂到容器里（第一次激活时调用）。 */
   mount(container: HTMLElement): void {
+    if (this.disposed) return;
     if (this.term) {
-      this.refreshSize();
+      this.onVisible();
       return;
     }
     // 重新挂载前先断开旧的观察器，否则会越叠越多
     this.ro?.disconnect();
     this.ro = null;
+    // 重连可能恰好遇到后台标签或外层窗口被折叠。open() 需要可测量的
+    // 容器；等它真正出现再创建渲染器，不在零尺寸下初始化 WebGL/字宽。
+    if (!container.clientWidth || !container.clientHeight) {
+      this.ro = new ResizeObserver(() => {
+        if (!this.term && container.clientWidth && container.clientHeight) this.mount(container);
+      });
+      this.ro.observe(container);
+      return;
+    }
+    const fontReady = !document.fonts || document.fonts.check('14px NasWebTermNerd', '\ue0b0');
     const term = new Terminal({
       allowProposedApi: true,
       cursorBlink: true,
       cursorStyle: 'block',
       cursorInactiveStyle: 'outline',
-      fontFamily: FONT_STACK,
+      fontFamily: fontReady ? FONT_STACK : FONT_FALLBACK,
       fontSize: this.fontSizeValue,
       lineHeight: 1.27,
       letterSpacing: 0,
@@ -245,14 +265,26 @@ export class TerminalSession {
     this.term = term;
     this.fitAddon = fitAddon;
 
-    // WebGL 渲染：全屏 TUI 重绘频繁，DOM 渲染容易掉帧
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch {
-      /* 浏览器不支持 WebGL 时回落到 DOM/Canvas 渲染 */
+    // 不等字体或显卡初始化即可显示提示符。字体加载后切换 fontFamily，
+    // 让 xterm 重新测量字宽/行高，避免「屏幕用新字体，滚动用旧行高」。
+    if (!fontReady) {
+      void document.fonts.load('14px NasWebTermNerd', '\ue0b0').then(() => {
+        if (this.term !== term) return;
+        term.options.fontFamily = FONT_STACK;
+        this.refreshSize();
+      }).catch(() => { /* 保留本机等宽字体 */ });
     }
+    void import('@xterm/addon-webgl').then(({ WebglAddon }) => {
+      if (this.term !== term) return;
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        if (this.term !== term) return;
+        webgl.dispose();
+        this.onVisible();
+      });
+      term.loadAddon(webgl);
+      this.onVisible();
+    }).catch(() => { /* 浏览器不支持 WebGL 时保留 DOM 渲染 */ });
 
     // Ctrl+Shift+C / V：Windows Terminal 的复制粘贴快捷键，
     // 但没有选中内容时要让浏览器自己处理（否则用户复制不了页面上的字）。
@@ -327,13 +359,15 @@ export class TerminalSession {
         this.opts.onTitle?.(title);
       }
     });
-    term.onResize(({ cols, rows }) => this.sendResize(cols, rows));
-
     this.ro = new ResizeObserver(() => this.refreshSize());
     this.ro.observe(container);
 
-    // 首次布局：容器刚可见，立刻 fit 一次
-    requestAnimationFrame(() => this.refreshSize());
+    // 先按当前可用区域定好 PTY 尺寸，再交给解析器回放。
+    this.refreshSize();
+    if (this.needsReplay) {
+      this.recoverOutput();
+      return;
+    }
     this.enterAltScreen();
     this.flush();
   }
@@ -344,13 +378,22 @@ export class TerminalSession {
 
   /** 标签页重新可见时重新计算尺寸并同步给服务端。 */
   refreshSize(): void {
-    if (!this.term || !this.fitAddon) return;
+    const term = this.term;
+    if (!term?.element || !this.fitAddon) return;
+    // 标签隐藏、窗口最小化、拖拽分隔栏时会短暂出现零尺寸。
+    // FitAddon 对零尺寸会返回 2×1；一旦 reflow，8,000 行历史可被挤掉大半。
+    if (!term.element.clientWidth || !term.element.clientHeight) return;
+    if (term.options.fontSize !== this.fontSizeValue) term.options.fontSize = this.fontSizeValue;
     try {
-      this.fitAddon.fit();
+      const size = this.fitAddon.proposeDimensions();
+      if (!size || !(size.cols > 2 && size.rows > 1)) return;
+      if (size.cols !== term.cols || size.rows !== term.rows) {
+        term.resize(Math.min(size.cols, 1000), Math.min(size.rows, 1000));
+      }
     } catch {
       return;
     }
-    const { cols, rows } = this.term;
+    const { cols, rows } = term;
     if (cols !== this.lastCols || rows !== this.lastRows) {
       this.lastCols = cols;
       this.lastRows = rows;
@@ -363,13 +406,11 @@ export class TerminalSession {
     // 记住字号，即使终端还没挂载。
     // 否则「先调字号、后打开标签页」的那个标签页会退回创建时的旧字号。
     this.fontSizeValue = size;
-    if (!this.term) return;
-    this.term.options.fontSize = size;
     this.refreshSize();
   }
 
   get fontSize(): number {
-    return this.term?.options.fontSize ?? this.opts.fontSize ?? 14;
+    return this.fontSizeValue;
   }
 
   setTheme(theme: 'dark' | 'light'): void {
@@ -379,7 +420,7 @@ export class TerminalSession {
 
   /** 建立（或重建）WebSocket 连接。 */
   connect(): void {
-    if (this.disposed || this.restarting || this.fatal || this.ws) return;
+    if (this.disposed || this.restarting || this.fatal || this.ws || this.retryTimer !== null) return;
     this.setState('connecting');
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -389,10 +430,11 @@ export class TerminalSession {
     if (this.lastCols) params.set('cols', String(this.lastCols));
     if (this.lastRows) params.set('rows', String(this.lastRows));
 
-    const url = `${proto}//${location.host}${this.opts.base}api/ws?${params.toString()}`;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(url);
+      // 网关注入绝对路径，本地开发回退到 ./；两者都按同源目录解析。
+      const path = new URL(`${this.opts.base}api/ws`, location.href).pathname;
+      ws = new WebSocket(`${proto}//${location.host}${path}?${params.toString()}`);
     } catch {
       this.scheduleRetry();
       return;
@@ -404,6 +446,7 @@ export class TerminalSession {
     // 否则旧连接的 onclose 迟到触发时会把**新**连接的引用置空：
     // sendFrame 直接 return，键盘输入被静默丢弃，终端看起来就卡死了。
     const isCurrent = (): boolean => this.ws === ws;
+    let ready = false;
 
     ws.onopen = () => {
       if (!isCurrent()) return;
@@ -425,19 +468,23 @@ export class TerminalSession {
       } else if (kind === S_READY) {
         try {
           const info = JSON.parse(new TextDecoder().decode(payload)) as ReadyInfo;
-          if (this.sid === info.sid) {
-            // READY precedes a fresh server snapshot. Rebuild the parser and output queue together.
+          if (ready || !info?.sid) return;
+          ready = true;
+          if (this.hasSnapshot) {
+            // 同一个 sid 首次恢复时还没有历史，不用销毁刚打开的终端；
+            // 真正重连则必须连同待解析数据一起替换，避免重复回放。
             const container = this.term?.element?.parentElement;
             const focused = this.term?.textarea === document.activeElement;
             this.release();
             if (container) this.mount(container);
             if (focused) this.focus();
           }
+          this.hasSnapshot = true;
           this.sid = info.sid;
           this.setState('online');
           this.exited = false;
-          // 真的连上了（服务端认了这个会话）：退避归零
-          this.retry = 0;
+          // 持续过载时即使每次握手成功也不能清除退避，否则会形成重连风暴。
+          if (Date.now() - this.lastOverload > 30_000) this.retry = 0;
           // 重连到全屏 TUI：回放里如果没带「进入备用屏幕」那个起点，
           // 客户端要先切进去，否则 TUI 的重绘会画到主屏上，画面全乱。
           if (info.needAltEnter) {
@@ -523,26 +570,13 @@ export class TerminalSession {
    * （例如服务重启后同步清理）才传 false，避免一次无意义的 404 请求。
    */
   async close(deleteSession = true): Promise<void> {
-    this.disposed = true;
-    if (this.retryTimer !== null) {
-      window.clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        /* ignore */
-      }
-      this.ws = null;
-    }
     const sid = this.sid;
     this.sid = null;
+    // 删除请求可能经历多轮重试，不要让不可见的终端继续解析或占用显存。
+    this.dispose();
     if (sid && deleteSession) {
       await this.deleteSession(sid);
     }
-    // 完整释放：观察器、终端实例、未写出的输出缓冲
-    this.release();
   }
 
   /**
@@ -598,16 +632,10 @@ export class TerminalSession {
     this.searchAddon = null;
     this.outQueue = [];
     this.outQueueBytes = 0;
+    this.writing = false;
+    this.needsReplay = false;
+    this.hasSnapshot = false;
     this.pendingAltEnter = false;
-    if (this.flushTimer !== null) {
-      if (this.flushUsesTimeout) {
-        window.clearTimeout(this.flushTimer);
-      } else {
-        cancelAnimationFrame(this.flushTimer);
-      }
-      this.flushTimer = null;
-      this.flushPending = false;
-    }
   }
 
   /** 重启会话：丢弃旧 PTY，向服务端申请一个新的。 */
@@ -647,6 +675,7 @@ export class TerminalSession {
     this.fatal = false;
     this.exited = false;
     this.retry = 0;
+    this.lastOverload = 0;
     const container = this.term?.element?.parentElement;
     this.release();
     if (container) this.mount(container);
@@ -768,46 +797,70 @@ export class TerminalSession {
   }
 
   private pushOutput(data: Uint8Array): void {
-    this.outQueue.push(data);
-    this.outQueueBytes += data.length;
-    // 终端尚未挂载（例如标签页还没被激活）时，缓冲必须有上限，
-    // 否则长时间不打开的标签页会把内存吃满。
-    while (this.outQueueBytes > MAX_PENDING_BYTES && this.outQueue.length > 0) {
-      this.outQueueBytes -= this.outQueue.shift()!.length;
+    if (this.disposed || this.needsReplay || !data.length) return;
+    if (this.outQueueBytes + data.length > MAX_PENDING_BYTES) {
+      // 从队首直接切字节可能切断 UTF-8、颜色或备用屏幕指令。丢弃这次
+      // 不再可靠的待解析数据，向原 sid 请求新的有界快照；绝不重建 PTY。
+      this.outQueue = [];
+      this.outQueueBytes = 0;
+      this.needsReplay = true;
+      if (this.term?.element?.clientWidth && !document.hidden) this.recoverOutput();
+      return;
+    }
+    if (this.term && !this.writing && !this.outQueueBytes && data.length <= WRITE_CHUNK_BYTES) {
+      this.writeChunk(this.term, data);
+      return;
+    }
+    // 小帧压实到定长块；队列长度和内存同时有界，不保留大量小 ArrayBuffer。
+    let offset = 0;
+    while (offset < data.length) {
+      const used = this.outQueueBytes % WRITE_CHUNK_BYTES;
+      if (!used) this.outQueue.push(new Uint8Array(WRITE_CHUNK_BYTES));
+      const length = Math.min(WRITE_CHUNK_BYTES - used, data.length - offset);
+      this.outQueue[this.outQueue.length - 1].set(data.subarray(offset, offset + length), used);
+      this.outQueueBytes += length;
+      offset += length;
     }
     this.flush();
   }
 
-  /** 合并输出批次：一帧一次写入，减少 xterm 的解析开销。 */
+  /** xterm.write 是异步的。最多一个解析块在途，不依赖后台会暂停的 rAF。 */
   private flush(): void {
-    if (this.flushPending) return;
-    this.flushPending = true;
-    const run = () => {
-      this.flushPending = false;
-      this.flushTimer = null;
-      this.flushUsesTimeout = false;
-      if (!this.term || this.outQueue.length === 0) return;
-      const batch = this.outQueue;
-      this.outQueue = [];
-      this.outQueueBytes = 0;
-      for (const chunk of batch) this.term.write(chunk);
-    };
-    // 标签页隐藏时 requestAnimationFrame 不会触发，输出会一直堆在队列里，
-    // 堆到 MAX_PENDING_BYTES 后只能丢掉最旧的部分——TUI 的画面就花掉了。
-    // 所以隐藏时改用 setTimeout 兜底，保证输出照常被消费。
-    if (typeof document !== 'undefined' && document.hidden) {
-      this.flushUsesTimeout = true;
-      this.flushTimer = window.setTimeout(run, 16);
-    } else {
-      this.flushUsesTimeout = false;
-      this.flushTimer = requestAnimationFrame(run);
-    }
+    if (!this.term || this.writing || !this.outQueueBytes) return;
+    const chunk = this.outQueue.shift()!.subarray(0, this.outQueueBytes);
+    this.outQueueBytes -= chunk.length;
+    this.writeChunk(this.term, chunk);
+  }
+
+  private writeChunk(term: Terminal, chunk: Uint8Array): void {
+    this.writing = true;
+    term.write(chunk, () => {
+      if (term !== this.term || this.disposed) return; // 旧连接的尾回调
+      this.writing = false;
+      this.flush();
+    });
+  }
+
+  private recoverOutput(): void {
+    if (!this.needsReplay || !this.sid || this.exited || this.fatal || this.disposed) return;
+    this.needsReplay = false;
+    const ws = this.ws;
+    this.ws = null;
+    try { ws?.close(); } catch { /* 连接已断开 */ }
+    const now = Date.now();
+    if (now - this.lastOverload > 30_000) this.retry = 0;
+    this.lastOverload = now;
+    this.setState('offline');
+    this.scheduleRetry();
   }
 
   /** 标签页重新可见：把积压的输出尽快刷出去，并同步一次尺寸。 */
   onVisible(): void {
-    this.flush();
     this.refreshSize();
+    if (!this.term?.element?.clientWidth || document.hidden) return;
+    if (this.needsReplay) this.recoverOutput();
+    this.flush();
+    this.term.refresh(0, this.term.rows - 1);
   }
 
   private sendInput(data: string): void {

@@ -100,9 +100,9 @@
 
 ### 试一次磁盘检查
 
-在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」，或点击「查看磁盘空间」填入草稿。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
+在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
 
-点击「已执行」可核对完整命令和原始输出。模型提供思考过程时，也可以展开查看。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
+点击「已执行」可核对完整命令和原始输出。模型提供思考过程时，也可以展开查看。查看之前的内容时，面板不会强行跳回最新输出。DeepSeek Flash 可关闭思考，或使用低、高、最大挡；具体接口行为见 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
 
 ## 设置与数据
 
@@ -183,7 +183,18 @@ bash tools/verify-fpk.sh dist/nas-webterm-1.3.1.fpk
 bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.1.fpk
 ```
 
-完整构建后运行 `bash tools/dev.sh`，打开 `http://127.0.0.1:18086/app/nas-webterm/`。开发服务关闭了飞牛管理员校验，请仅在本机使用。
+不打安装包也能本地联调：
+
+```bash
+cargo build --locked --manifest-path rust/Cargo.toml
+npm --prefix web ci
+npm --prefix web run build -- --mode ai
+bash tools/dev.sh
+```
+
+打开 `http://127.0.0.1:18086/app/nas-webterm/`。普通版分别使用 Rust 的 `--no-default-features` 和前端的 `--mode plain`。开发服务口仅绑定回环，因为它不经过飞牛管理员校验。AI 联调建议使用 `tools/mock-ai.mjs` 在本机模拟模型，不需要真实密钥。Chromium 可用时，运行 `bash tools/verify-local-reliability.sh` 可用临时目录、本地模拟模型和独立回环端口测试全屏终端重连、慢命令等待及 AI 流重试，不需要 OpenCode 或真实 API Key。
+
+应用源文件及页面构建逻辑使用 TypeScript；浏览器运行的 JS 是构建产物，不需要修改。保留的 `.mjs` 主要是独立测试和维护命令。
 
 | 路径 | 内容 |
 | --- | --- |

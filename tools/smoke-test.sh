@@ -111,8 +111,8 @@ printf 'STRICT_ADMIN=%s\n' "true" >> "${TMP_DIR}/var/settings.env"
 SOCKET="${TRIM_APPDEST}/app.sock"
 
 # --- 1. 启动 ----------------------------------------------------------------
-"${MAIN}" start >/dev/null 2>&1
-check "cmd/main start 成功" "$([ $? -eq 0 ] && echo 1 || echo 0)" ""
+"${MAIN}" start >/dev/null 2>&1 || fail_exit "cmd/main start 失败，请检查当前环境是否支持 Unix socket 和后台进程"
+check "cmd/main start 成功" "1" ""
 
 # --- 2. status 运行中返回 0 -------------------------------------------------
 "${MAIN}" status >/dev/null 2>&1
@@ -131,10 +131,20 @@ SOCKET_MODE="$(stat -c '%a' "${SOCKET}" 2>/dev/null || echo '?')"
 check "socket 权限为 600" "$([ "${SOCKET_MODE}" = "600" ] && echo 1 || echo 0)" "mode=${SOCKET_MODE}"
 
 # --- 5. 首页渲染（网关前缀已注入） ------------------------------------------
-HTML="$(curl -s --max-time 10 --unix-socket "${SOCKET}" "http://localhost${PREFIX}/" 2>/dev/null)"
-check "首页可访问" "$([ -n "${HTML}" ] && echo 1 || echo 0)" ""
-check "首页注入了网关前缀" "$(printf '%s' "${HTML}" | grep -q "${PREFIX}/assets/" && echo 1 || echo 0)" ""
-check "首页没有未替换的占位符" "$(printf '%s' "${HTML}" | grep -q '__FN_BASE_RAW__' && echo 0 || echo 1)" ""
+HTML="$(curl -fsS --max-time 10 -D "${TMP_DIR}/headers" --unix-socket "${SOCKET}" "http://localhost${PREFIX}/")" ||
+    fail_exit "首页请求失败"
+[[ -n "${HTML}" ]] || fail_exit "首页内容为空"
+check "首页可访问" "1" ""
+check "首页注入了网关前缀" "$([[ "${HTML}" == *"${PREFIX}/assets/"* ]] && echo 1 || echo 0)" ""
+check "首页没有未替换的占位符" "$([[ "${HTML}" != *'__FN_'* ]] && echo 1 || echo 0)" ""
+check "页面配置由 HTML 属性传入" "$([[ "${HTML}" == *"data-fn-base=\"${PREFIX}/\""* &&
+    "${HTML}" == *"data-fn-app-name=\"${APP_NAME}\""* && "${HTML}" != *'window.__FN__'* ]] && echo 1 || echo 0)" ""
+check "CSP 只允许同源脚本" "$(grep -iq "^content-security-policy:.*script-src 'self';" "${TMP_DIR}/headers" && echo 1 || echo 0)" ""
+if [ "${VARIANT}" = plain ]; then
+    check "普通版移除 AI 控件" "$([[ "${HTML}" != *'data-ai-only'* && "${HTML}" != *'id="ai-'* ]] && echo 1 || echo 0)" ""
+else
+    check "AI 版保留面板与设置" "$([[ "${HTML}" == *'id="ai-dock"'* && "${HTML}" == *'id="ai-settings-dialog"'* ]] && echo 1 || echo 0)" ""
+fi
 
 # --- 6. 静态资源 ------------------------------------------------------------
 ASSET="$(printf '%s' "${HTML}" | grep -o "${PREFIX}/assets/[^\"]*\.js" | head -n1)"

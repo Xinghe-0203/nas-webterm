@@ -7,7 +7,7 @@
 
 import { AiPanel } from './panel';
 import { AgentRunner } from './agent';
-import type { AiPublicConfig } from './config';
+import { reasoningOptions, type AiPublicConfig } from './config';
 import type { AiBridge } from './bridge';
 import {
   clearConversations,
@@ -385,6 +385,10 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    for (const id of ['ai-cfg-model', 'ai-cfg-base']) {
+      document.getElementById(id)?.addEventListener('input', () => this.refreshReasoning());
+    }
+    document.getElementById('ai-cfg-effort')?.addEventListener('change', () => this.refreshReasoning());
     const form = document.getElementById('ai-settings-form') as HTMLFormElement | null;
     form?.addEventListener('invalid', (event) => {
       const group = (event.target as HTMLElement).closest('details');
@@ -545,6 +549,25 @@ export class AiBridgeImpl implements AiBridge {
     }
   }
 
+  private refreshReasoning(saved?: string): void {
+    const model = (document.getElementById('ai-cfg-model') as HTMLInputElement).value.trim();
+    const base = (document.getElementById('ai-cfg-base') as HTMLInputElement).value.trim();
+    const select = document.getElementById('ai-cfg-effort') as HTMLSelectElement;
+    const temperature = document.getElementById('ai-cfg-temp') as HTMLInputElement;
+    const { choices, value, ignoreTemperature } = reasoningOptions(model, saved ?? select.value);
+    const profile = choices.map(([id]) => id).join(',');
+    if (select.dataset.profile !== profile) {
+      select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+      select.dataset.profile = profile;
+    }
+    select.value = value;
+    temperature.disabled = ignoreTemperature;
+    document.getElementById('ai-cfg-temp-hint')!.hidden = !ignoreTemperature;
+    document.getElementById('ai-cfg-model-hint')!.hidden = !(
+      /^https?:\/\/api\.deepseek\.com(?:\/|$)/i.test(base) && /^deepseek-(chat|reasoner)$/i.test(model)
+    );
+  }
+
   /** 填表（打开设置窗时调用）。 */
   private async fillAiSettings(): Promise<void> {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -562,7 +585,7 @@ export class AiBridgeImpl implements AiBridge {
       : 'sk-…';
     ($('ai-cfg-model') as HTMLInputElement).value = cfg.model;
     ($('ai-cfg-temp') as HTMLInputElement).value = String(cfg.temperature);
-    ($('ai-cfg-effort') as HTMLSelectElement).value = cfg.reasoningEffort ?? '';
+    this.refreshReasoning(cfg.reasoningEffort ?? '');
     ($('ai-cfg-tokens') as HTMLInputElement).value = String(cfg.maxTokens);
     ($('ai-cfg-context') as HTMLInputElement).checked = cfg.includeContext;
     ($('ai-cfg-stream') as HTMLInputElement).checked = cfg.stream;
@@ -573,7 +596,7 @@ export class AiBridgeImpl implements AiBridge {
     const hint = $('ai-cfg-key-hint');
     $('ai-cfg-clear-key').hidden = !cfg.hasKey;
     hint.textContent = cfg.hasKey
-      ? `当前 Key：${cfg.keyMask}（保存在服务端）`
+      ? `当前 Key：${cfg.keyMask}。更换接口地址时需重新填写。`
       : '保存在服务端，不会回传到浏览器';
     const status = $('ai-cfg-status');
     status.textContent = '';

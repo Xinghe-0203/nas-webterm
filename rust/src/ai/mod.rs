@@ -19,6 +19,11 @@ pub mod agent;
 pub mod history;
 pub mod protocol;
 pub mod events;
+mod provider;
+
+pub use provider::request_body;
+#[cfg(test)]
+use provider::completions_url;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -88,8 +93,7 @@ pub struct AiConfig {
     #[serde(default = "default_true")]
     #[serde(alias = "memoryEnabled")]
     pub memory_enabled: bool,
-    /// 模型思考强度：留空表示不传（用服务端默认），可选 minimal/low/medium/high。
-    /// 走 OpenAI 兼容的 `reasoning_effort` 字段。
+    /// 留空使用供应商默认值。DeepSeek 的关闭开关和强度是两种不同的请求参数。
     #[serde(default)]
     #[serde(alias = "reasoningEffort")]
     pub reasoning_effort: String,
@@ -109,11 +113,12 @@ const LEGACY_PROMPT_PREFIXES: &[&str] = &[
 ];
 
 fn default_base_url() -> String {
-    "https://api.deepseek.com/v1".to_string()
+    "https://api.deepseek.com".to_string()
 }
 fn default_model() -> String {
-    "deepseek-chat".to_string()
+    "deepseek-flash".to_string()
 }
+
 fn default_temperature() -> f32 {
     0.2
 }
@@ -204,7 +209,7 @@ impl AiConfig {
             "keyMask": mask_key(&self.api_key),
             "contextWindow": self.context_window,
             "memoryEnabled": self.memory_enabled,
-            "reasoningEffort": self.reasoning_effort,
+            "reasoningEffort": self.effective_effort(),
             // 只读的派生结果：前端直接显示，避免两边各算一套、显示与实际不一致
             "derived": {
                 "contextChars": self.context_chars(),
@@ -387,25 +392,10 @@ impl AiStore {
         if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
             cfg.enabled = v;
         }
-        if let Some(v) = patch.get("baseUrl").and_then(|v| v.as_str()) {
-            let v = v.trim().trim_end_matches('/').to_string();
-            if v.is_empty() {
-                return Err("接口地址不能为空".to_string());
-            }
-            if !(v.starts_with("http://") || v.starts_with("https://")) {
-                return Err("接口地址必须以 http:// 或 https:// 开头".to_string());
-            }
-            cfg.base_url = v;
-        }
-        if let Some(v) = patch.get("apiKey").and_then(|v| v.as_str()) {
-            let v = v.trim();
-            // 空串 = 不改；特殊值 `-` = 清除
-            if v == "-" {
-                cfg.api_key.clear();
-            } else if !v.is_empty() {
-                cfg.api_key = v.to_string();
-            }
-        }
+        cfg.apply_provider(
+            patch.get("baseUrl").and_then(|v| v.as_str()),
+            patch.get("apiKey").and_then(|v| v.as_str()),
+        )?;
         if let Some(v) = patch.get("model").and_then(|v| v.as_str()) {
             let v = v.trim().to_string();
             if v.is_empty() {
@@ -442,15 +432,12 @@ impl AiStore {
         if let Some(v) = patch
             .get("reasoningEffort")
             .or_else(|| patch.get("reasoning_effort"))
-            .and_then(|v| v.as_str())
         {
-            let v = v.trim().to_ascii_lowercase();
-            // 留空 = 不传；其余只接受这几个标准取值，避免把奇怪的值透给上游
-            cfg.reasoning_effort = match v.as_str() {
-                "" | "default" | "none" => String::new(),
-                "minimal" | "low" | "medium" | "high" => v,
-                _ => return Err("思考强度只支持 minimal/low/medium/high 或留空".to_string()),
-            };
+            let raw = v.as_str().ok_or("思考强度必须是字符串")?;
+            cfg.reasoning_effort = provider::normalize_effort(&cfg.model, raw)?.into();
+        } else {
+            // 客户端只改模型时也要重新校验，避免将旧模型的 max/disabled 发给其它服务。
+            cfg.reasoning_effort = cfg.effective_effort().into();
         }
         if let Some(v) = patch.get("stream").and_then(|v| v.as_bool()) {
             cfg.stream = v;
@@ -521,7 +508,11 @@ pub fn build_agent_messages(
 ///
 /// 最常见的是上下文超限：模型窗口填大了（比如默认 1M 却用了只支持 64k 的模型），
 /// 上游会回一大段英文 JSON，用户根本不知道要改哪里。
-pub fn friendly_model_error(raw: &str) -> String {
+pub fn friendly_model_error(raw: &str, api_key: &str) -> String {
+    // 有些兼容接口会在鉴权失败的 message 中回显明文密钥。
+    let key = api_key.trim();
+    let raw = if key.is_empty() { raw.to_owned() } else { raw.replace(key, "[已隐藏]") };
+    let raw: String = raw.chars().take(512).collect();
     let low = raw.to_ascii_lowercase();
     let hint = if low.contains("context")
         && (low.contains("length")
@@ -585,40 +576,6 @@ pub fn trim_messages_to_budget(cfg: &AiConfig, messages: &mut Vec<serde_json::Va
                 crate::log_debug!("上下文超预算，已截断首条消息到 {} 字符", keep);
             }
         }
-    }
-}
-
-pub fn request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "model": cfg.model,
-        "messages": messages,
-        "temperature": cfg.temperature,
-        "max_tokens": cfg.max_tokens,
-        "stream": cfg.stream,
-    });
-    // 思考强度：留空就不传，交给服务端默认值（不同供应商支持的取值不一样）
-    let effort = cfg.reasoning_effort.trim();
-    if !effort.is_empty() {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "reasoning_effort".to_string(),
-                serde_json::Value::String(effort.to_string()),
-            );
-        }
-    }
-    body
-}
-
-/// 把 base_url 拼成 chat/completions 的完整地址。
-///
-/// 用户可能填 `https://api.deepseek.com`、`.../v1`、甚至直接填完整端点，
-/// 三种都接受。
-pub fn completions_url(base: &str) -> String {
-    let b = base.trim_end_matches('/');
-    if b.ends_with("/chat/completions") {
-        b.to_string()
-    } else {
-        format!("{}/chat/completions", b)
     }
 }
 
@@ -766,22 +723,27 @@ pub fn call_model_stream_with_timeout(
     body: &serde_json::Value,
     timeout_secs: u64,
 ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     if cfg.api_key.trim().is_empty() {
         return Err("尚未配置 API Key".to_string());
     }
-    let url = completions_url(&cfg.base_url);
-    let cfg_path = write_curl_conf(cfg, &url, timeout_secs.max(1))?;
+    if cfg.api_key.chars().any(char::is_control) {
+        return Err("API Key 不能包含控制字符".to_string());
+    }
+    let url = provider::checked_endpoint(&cfg.base_url)?;
     let payload = serde_json::to_vec(body).map_err(|e| format!("序列化请求失败: {}", e))?;
+    let conf = write_curl_conf(cfg, &url.to_string(), timeout_secs.max(1))?;
+    let stream = cfg.stream;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     tokio::spawn(async move {
+        // --disable 必须是第一个参数：不加载宿主的 .curlrc，也不展开 URL 通配符。
         let spawned = tokio::process::Command::new("curl")
-            .arg("-K")
-            .arg(&cfg_path)
-            .arg("--data-binary")
-            .arg("@-")
+            .args(["--disable", "--globoff", "--proto", "=http,https", "--fail-with-body", "-K"])
+            .arg(&conf.0)
+            .args(["--data-binary", "@-"])
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -789,44 +751,94 @@ pub fn call_model_stream_with_timeout(
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                let _ = std::fs::remove_file(&cfg_path);
-                let _ = tx
-                    .send(StreamEvent::Finished {
-                        success: false,
-                        stderr: format!("无法启动 curl: {}", e),
-                    })
-                    .await;
+                let _ = tx.send(StreamEvent::Finished {
+                    success: false,
+                    stderr: format!("无法启动 curl: {}", e),
+                }).await;
                 return;
             }
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload).await;
-            drop(stdin);
-        }
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout).lines();
-            // 接收端断开（用户关面板）时立刻停，不要继续白跑
-            while let Ok(Some(line)) = reader.next_line().await {
-                if tx.send(StreamEvent::Line(line)).await.is_err() {
-                    let _ = child.kill().await;
-                    let _ = std::fs::remove_file(&cfg_path);
-                    return;
-                }
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let write = async move {
+            stdin.write_all(&payload).await?;
+            stdin.shutdown().await
+        };
+        let errors = async move {
+            let mut bytes = Vec::new();
+            stderr.take(16 * 1024).read_to_end(&mut bytes).await?;
+            std::io::Result::Ok(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        // 不能只在收到下一行时才检查停止：首字节前和长时间静默时也要立刻取消。
+        // 并发读写三个管道，避免任一侧填满管道时互相等待。
+        let result = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                let _ = child.kill().await;
+                return;
             }
-        }
-        let mut err_text = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let mut ereader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = ereader.next_line().await {
-                err_text.push_str(&line);
-                err_text.push('\n');
+            result = async {
+                tokio::try_join!(write, relay_model_output(stdout, stream, &tx), errors, child.wait())
+            } => result,
+        };
+        drop(conf);
+        let (success, stderr) = match result {
+            Ok((_, _, stderr, status)) => (status.success(), stderr),
+            Err(e) => {
+                let _ = child.kill().await;
+                (false, format!("模型传输失败：{e}"))
             }
-        }
-        let success = child.wait().await.map(|s| s.success()).unwrap_or(false);
-        let _ = std::fs::remove_file(&cfg_path);
-        let _ = tx.send(StreamEvent::Finished { success, stderr: err_text }).await;
+        };
+        let _ = tx.send(StreamEvent::Finished { success, stderr }).await;
     });
     Ok(rx)
+}
+
+/// 即使上游缺少换行符也限制读入量。流式的每个 token 可能带完整 JSON 信封，
+/// 非流式则只需要一个完整的 Chat Completion（允许带缩进和换行）。
+async fn relay_model_output(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    stream: bool,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let limit = if stream { 32 * 1024 * 1024 } else { 4 * 1024 * 1024 };
+    let mut input = BufReader::new(stdout).take(limit + 1);
+    loop {
+        let mut text = String::new();
+        let count = if stream {
+            input.read_line(&mut text).await?
+        } else {
+            input.read_to_string(&mut text).await?
+        };
+        if input.limit() == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "模型响应过大"));
+        }
+        if count == 0 {
+            break;
+        }
+        if stream {
+            text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        } else {
+            // 使用同一条解析路径处理 message、reasoning_content、finish_reason 与错误。
+            text.insert_str(0, "data: ");
+        }
+        if tx.send(StreamEvent::Line(text)).await.is_err() || !stream {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct CurlConfig(PathBuf);
+
+impl Drop for CurlConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// 清掉上次运行遗留的 curl 临时配置（超过 1 小时的）。
@@ -859,7 +871,7 @@ fn cleanup_stale_curl_conf() {
 }
 
 /// 把 curl 配置写到 0600 的临时文件（密钥不进命令行，避免被 `ps` 看到）。
-fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<PathBuf, String> {
+fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlConfig, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -896,6 +908,7 @@ fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<PathB
         .mode(0o600)
         .open(&cfg_path)
         .map_err(|e| format!("创建临时配置失败: {}", e))?;
+    let cfg_path = CurlConfig(cfg_path);
     f.write_all(conf.as_bytes())
         .map_err(|e| format!("写入临时配置失败: {}", e))?;
     Ok(cfg_path)
@@ -916,50 +929,60 @@ pub struct StreamDelta {
     pub error: Option<String>,
 }
 
-/// 解析一行 SSE。不是 data 行就返回 `None`。
+/// 解析一行 SSE，或 relay_model_output 封装的非流式完整 JSON。
+/// 只跳过空行和合法的元数据。不能跳过损坏的增量后再拼接两侧的命令片段。
 pub fn parse_sse_line(line: &str) -> Option<StreamDelta> {
-    let payload = line.strip_prefix("data:")?.trim();
-    if payload == "[DONE]" {
+    let line = line.trim();
+    let error = |message: &str| Some(StreamDelta {
+        error: Some(message.to_string()),
+        ..Default::default()
+    });
+    if line.is_empty() || [":", "event:", "id:", "retry:"].iter().any(|s| line.starts_with(s)) {
+        return None;
+    }
+    // 兼容部分接口在收到流式请求时仍直接返回一行 JSON 错误。
+    let payload = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+    if payload.is_empty() {
+        return None;
+    }
+    if payload == "[DONE]" && line.starts_with("data:") {
         return Some(StreamDelta {
             done: true,
             ..Default::default()
         });
     }
-    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    // 有些兼容实现把错误塞在流里
-    if let Some(err) = value.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("模型返回错误");
-        return Some(StreamDelta {
-            error: Some(msg.to_string()),
-            ..Default::default()
-        });
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return error("模型响应格式不正确或数据不完整");
+    };
+    if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+        return error(err.get("message").and_then(|m| m.as_str())
+            .or_else(|| err.as_str()).unwrap_or("模型返回错误"));
     }
-    let text = value
-        .pointer("/choices/0/delta/content")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
-    // 不同兼容接口的字段名不一样：DeepSeek/Kimi 用 reasoning_content，
-    // 也见过 reasoning / thinking。都按字符串处理，拿不到就当没有。
+    let Some(choice) = value.pointer("/choices/0") else {
+        // 最后一帧可能只有 token 用量。
+        if value.get("usage").is_some() && value["choices"].as_array().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        return error("模型未返回有效的 Chat Completions 数据");
+    };
+    let done = match choice.get("finish_reason").filter(|r| !r.is_null()) {
+        None => false,
+        Some(r) => match r.as_str() {
+            Some("stop") => true,
+            Some("length") => return error("输出达到模型限制，未执行本轮命令。请调高最大回复长度或降低思考强度。"),
+            Some("content_filter") => return error("模型输出被过滤，未执行本轮命令。"),
+            _ => return error("模型输出未正常结束，未执行本轮命令。"),
+        },
+    };
+    let content = choice.get("delta").or_else(|| choice.get("message"));
+    let field = |key: &str| content.and_then(|part| part.get(key)).and_then(|v| v.as_str());
+    let text = field("content").unwrap_or_default().to_string();
     let reasoning = ["reasoning_content", "reasoning", "thinking"]
         .iter()
-        .find_map(|key| {
-            value
-                .pointer(&format!("/choices/0/delta/{key}"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("")
+        .find_map(|key| field(key).filter(|s| !s.is_empty()))
+        .unwrap_or_default()
         .to_string();
-    Some(StreamDelta {
-        text,
-        reasoning,
-        done: false,
-        error: None,
-    })
+    Some(StreamDelta { text, reasoning, done, error: None })
 }
 
 // ------------------------------------------------------------ 命令提取
@@ -2051,6 +2074,50 @@ mod tests {
     fn parses_stream_error() {
         let d = parse_sse_line(r#"data: {"error":{"message":"余额不足"}}"#).unwrap();
         assert_eq!(d.error.as_deref(), Some("余额不足"));
+    }
+
+    #[test]
+    fn completion_requires_unambiguous_data_and_finish_reason() {
+        for ignored in [": keep-alive", "event: ping", "data:", "data: {\"choices\":[],\"usage\":{}}"] {
+            assert!(parse_sse_line(ignored).is_none());
+        }
+        let stop = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+        ).unwrap();
+        assert!(stop.done);
+        assert_eq!(stop.text, "ok");
+        for invalid in [
+            "data: {",
+            "data: {}",
+            r#"data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}"#,
+            r#"data: {"choices":[{"finish_reason":"content_filter"}]}"#,
+            r#"data: {"choices":[{"finish_reason":"insufficient_system_resource"}]}"#,
+        ] {
+            let delta = parse_sse_line(invalid).unwrap();
+            assert!(!delta.done && delta.text.is_empty() && delta.error.is_some());
+        }
+        let error = friendly_model_error("401 Invalid API key: fixture-key", "fixture-key");
+        assert!(!error.contains("fixture-key"));
+        assert!(error.contains("401"));
+    }
+
+    #[tokio::test]
+    async fn non_streaming_completion_is_relayed_as_a_single_reply() {
+        let reply = r#"{
+          "choices": [{
+            "message": {"reasoning_content":"分析","content":"结论"},
+            "finish_reason":"stop"
+          }]
+        }"#;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        relay_model_output(reply.as_bytes(), false, &tx).await.unwrap();
+        drop(tx);
+        let Some(StreamEvent::Line(line)) = rx.recv().await else { panic!("missing reply") };
+        let delta = parse_sse_line(&line).unwrap();
+        assert_eq!(delta.text, "结论");
+        assert_eq!(delta.reasoning, "分析");
+        assert!(delta.done);
+        assert!(rx.recv().await.is_none());
     }
 
     #[test]

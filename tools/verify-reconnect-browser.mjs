@@ -10,7 +10,7 @@
  *
  * 用法：
  *   node tools/verify-reconnect-browser.mjs --url http://127.0.0.1:18086/app/nas-webterm/ \
- *     --cmd "opencode" [--settle 12000]
+ *     [--cmd "自选 TUI 命令"] [--settle 1200] [--screenshot /tmp/reconnect-tui.png]
  */
 
 import { spawn } from 'node:child_process';
@@ -18,7 +18,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const args = { settle: 12000, cmd: 'opencode' };
+// Deterministic fallback that redraws the alternate screen without any installed TUI/LLM.
+const fixture = String.raw`printf '\033[?1049h'; for n in $(seq 1 90); do printf '\033[H\033[2J'; for row in $(seq 1 18); do printf 'WEBTERM-FIXTURE row %02d frame %03d - stable text after page reconnect\n' "$row" "$n"; done; sleep 1; done; printf '\033[?1049l'`;
+const args = { settle: 1200, cmd: fixture };
 for (let i = 2; i < process.argv.length; i += 1) {
   if (!process.argv[i].startsWith('--')) continue;
   const key = process.argv[i].slice(2);
@@ -153,7 +155,7 @@ async function newPage(port) {
 
     check('重新打开后接回原会话', sid2 === sid, `${sid} vs ${sid2}`);
     check('重新打开后界面内容有效', after.length > 200, `${after.length} 字符`);
-    check('重新打开后能识别出 TUI 界面', /opencode|build|agents|commands|%|CPU|MEM/i.test(after),
+    check('重新打开后能识别出 TUI 界面', (args.cmd === fixture ? /WEBTERM-FIXTURE row \d{2} frame \d{3}/ : /opencode|build|agents|commands|%|CPU|MEM/i).test(after),
       JSON.stringify(after.slice(-100)));
 
     const csi = (after.match(/\x1b\[/g) || []).length;
@@ -165,12 +167,14 @@ async function newPage(port) {
       .map((e) => e.params?.exceptionDetails?.exception?.description);
     check('重新打开后无 JS 异常', exceptions.length === 0, String(exceptions[0] || '').slice(0, 120));
 
-    const shot = await p2.cdp.send('Page.captureScreenshot', { format: 'png' });
-    if (shot.result?.data) {
-      const dir = path.join(process.cwd(), 'docs', 'screenshots');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'reconnect-tui.png'), Buffer.from(shot.result.data, 'base64'));
-      console.log('  截图：docs/screenshots/reconnect-tui.png');
+    if (args.screenshot) {
+      const screenshot = path.resolve(args.screenshot);
+      const shot = await p2.cdp.send('Page.captureScreenshot', { format: 'png' });
+      if (shot.result?.data) {
+        fs.mkdirSync(path.dirname(screenshot), { recursive: true });
+        fs.writeFileSync(screenshot, Buffer.from(shot.result.data, 'base64'));
+        console.log(`  截图：${screenshot}`);
+      }
     }
 
     p2.ws.close();

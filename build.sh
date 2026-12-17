@@ -13,7 +13,7 @@
 # 变体差异只有两处，都在这一份源码里用「构建期开关」表达：
 #   * Rust：Cargo feature `ai`。普通版用 --no-default-features 编译，
 #           ai/ 与 agent 模块**根本不进二进制**。
-#   * 前端：web/src/ai/bridge-entry.ts 由脚本生成，指向空实现或真实现；
+#   * 前端：Vite --mode plain / ai 决定使用空实现或真实现；
 #           同时普通版的 index.html 会删掉全部 AI 相关 DOM。
 #
 # 用法：
@@ -293,16 +293,8 @@ step "4/10 构建前端（两个变体）"
 build_web() {
     local variant="$1" dest="$2"
     echo "--- 前端：${variant} ---"
-    (cd "${ROOT}/web" && node scripts/variant-bridge.mjs "${variant}") ||
-        fail "生成 ${variant} 变体入口失败"
-    rm -rf "${ROOT}/app/ui/assets"
-    (cd "${ROOT}/web" && "${NODE_BIN}" node_modules/vite/bin/vite.js build >/dev/null) ||
-        fail "前端构建失败"
-    if [ "${variant}" = "plain" ]; then
-        (cd "${ROOT}/web" && node scripts/postbuild.mjs --plain) || fail "普通版后处理失败"
-    else
-        (cd "${ROOT}/web" && node scripts/postbuild.mjs) || fail "后处理失败"
-    fi
+    (cd "${ROOT}/web" && npm run build -- --mode "${variant}") ||
+        fail "${variant} 前端类型检查或构建失败"
     [ -f "${ROOT}/app/ui/index.html" ] || fail "前端产物缺失"
     [ -d "${ROOT}/app/ui/assets" ] || fail "前端产物缺失 assets/"
     rm -rf "${dest}"
@@ -377,7 +369,6 @@ stage_variant() {
     cp -a "${ROOT}/build.sh" "${dest}/src/build.sh"
     cp -a "${ROOT}/manifest" "${dest}/src/manifest"
     rm -rf "${dest}/src/rust/target" "${dest}/src/web/node_modules"
-    (cd "${dest}/src/web" && node scripts/variant-bridge.mjs "${variant}")
     if [ "${variant}" = "plain" ]; then
         rm -rf "${dest}/src/rust/src/ai"
         python3 "${ROOT}/tools/strip-ai-source.py" "${dest}/src" ||
@@ -431,7 +422,7 @@ verify_variant_source_build() {
     fi
     build_arch "${arch}-unknown-linux-gnu" "${src}/rust"
     (cd "${src}/web" && npm ci --include=dev --no-audit --no-fund --loglevel=error &&
-        npm run build && if [ "${variant}" = plain ]; then node scripts/postbuild.mjs --plain; else node scripts/postbuild.mjs; fi) ||
+        npm run build -- --mode "${variant}") ||
         fail "${variant} 前端源码独立构建失败"
     rm -rf "${src}/web/node_modules" "${src}/app"
     echo "  ${variant} 源码独立编译通过 ✔"

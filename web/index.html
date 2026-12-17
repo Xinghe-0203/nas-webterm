@@ -1,5 +1,7 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark"
+      data-fn-base="__FN_BASE_RAW__" data-fn-version="__FN_VERSION__"
+      data-fn-app-name="__FN_APPNAME__" data-fn-display-name="__FN_DISPLAY_NAME__">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -7,19 +9,6 @@
     <meta name="color-scheme" content="dark light" />
     <link rel="icon" type="image/png" href="__FN_BASE_RAW__images/icon_64.png" />
     <title>Web 终端</title>
-    <!--
-      内联脚本：网关前缀由 Rust 服务在响应时注入（nonce 由服务端按请求生成，
-      CSP 里不再需要 script-src 'unsafe-inline'）。
-    -->
-    <script nonce="__FN_NONCE__">
-      window.__FN__ = {
-        base: "__FN_BASE_RAW__",
-        baseRaw: "__FN_BASE_RAW__",
-        version: "__FN_VERSION__",
-        appName: "__FN_APPNAME__",
-        displayName: "__FN_DISPLAY_NAME__",
-      };
-    </script>
   </head>
   <body>
     <div id="app">
@@ -96,6 +85,7 @@
             <button id="empty-new" class="wt-btn primary">新建会话</button>
           </div>
         </div>
+        <!-- AI-ONLY-BEGIN -->
         <!-- 右下角圆点入口：悬浮聊天窗默认关闭，点它才打开 -->
         <button id="ai-launcher" class="ai-launcher" type="button"
           title="打开 AI 助手（Ctrl+Alt+K）" aria-label="打开 AI 助手"
@@ -104,6 +94,7 @@
         </button>
         <!-- 悬浮聊天窗内容由 web/src/ai/panel.ts 动态构建 -->
         <aside id="ai-dock" class="ai-bubble" hidden aria-label="AI 助手" data-ai-only></aside>
+        <!-- AI-ONLY-END -->
       </main>
 
       <footer class="statusbar">
@@ -158,8 +149,10 @@
             <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></span><span>在终端里搜索（Enter 下一个 / Shift+Enter 上一个）</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>V</kbd></span><span>粘贴（浏览器原生，任何访问方式都可用）</span>
             <span class="keys"><kbd>右键</kbd></span><span>粘贴剪贴板</span>
+            <!-- AI-ONLY-BEGIN -->
             <span class="keys" data-ai-only><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></span><span data-ai-only>显示 / 收起 AI 面板</span>
             <span class="keys" data-ai-only><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>A</kbd></span><span data-ai-only>打开 AI 设置</span>
+            <!-- AI-ONLY-END -->
             <span class="keys"><kbd>Ctrl</kbd><kbd>+</kbd><kbd>-</kbd><kbd>0</kbd></span><span>放大 / 缩小 / 复位字号</span>
             <span class="keys"><kbd>Alt</kbd><kbd>Shift</kbd><kbd>1</kbd>…<kbd>9</kbd></span><span>跳到第 N 个标签页</span>
             <span class="keys"><kbd>中键</kbd></span><span>关闭点击的标签页</span>
@@ -172,12 +165,15 @@
             当前通过 HTTP 访问，浏览器不提供剪贴板读取接口，<b>Ctrl+Shift+V</b> 读不到剪贴板；
             请用 <b>Ctrl+V</b> 或右键菜单粘贴。给 fnOS 开启 HTTPS 后即可直接用 Ctrl+Shift+V。
           </p>
+          <!-- AI-ONLY-BEGIN -->
           <div class="modal-foot" data-ai-only>
             AI 面板里的每条命令默认折叠，点标题展开。只有「删除文件 / 改写或覆盖文件」以及关机、格式化这类不可逆命令需要你确认，其它命令会自动执行。
           </div>
+          <!-- AI-ONLY-END -->
         </div>
       </dialog>
 
+      <!-- AI-ONLY-BEGIN -->
       <dialog id="ai-settings-dialog" class="modal" aria-label="AI 设置" data-ai-only>
         <form method="dialog" class="modal-card ai-settings-card" id="ai-settings-form">
           <div class="modal-head">
@@ -200,7 +196,7 @@
 
             <label class="ai-field">
               <span class="ai-label">接口地址</span>
-              <input type="text" id="ai-cfg-base" placeholder="https://api.deepseek.com/v1" spellcheck="false" />
+              <input type="text" id="ai-cfg-base" placeholder="https://api.deepseek.com" spellcheck="false" />
               <small>末尾的 <code>/chat/completions</code> 会自动补上</small>
             </label>
 
@@ -212,7 +208,12 @@
 
             <label class="ai-field">
               <span class="ai-label">模型</span>
-              <input type="text" id="ai-cfg-model" placeholder="deepseek-chat" spellcheck="false" />
+              <input type="text" id="ai-cfg-model" list="ai-cfg-models" placeholder="deepseek-flash" spellcheck="false" aria-describedby="ai-cfg-model-hint" />
+              <datalist id="ai-cfg-models">
+                <option value="deepseek-flash"></option>
+                <option value="deepseek-v4-pro"></option>
+              </datalist>
+              <small id="ai-cfg-model-hint" hidden>这是 DeepSeek 的旧模型名，建议改为 deepseek-flash 并测试连接。</small>
             </label>
 
             <details class="ai-advanced">
@@ -221,16 +222,12 @@
                 <div class="ai-field-row">
                   <label class="ai-field">
                     <span class="ai-label">温度</span>
-                    <input type="number" id="ai-cfg-temp" min="0" max="2" step="0.01" />
+                    <input type="number" id="ai-cfg-temp" min="0" max="2" step="0.01" aria-describedby="ai-cfg-temp-hint" />
+                    <small id="ai-cfg-temp-hint" hidden>关闭思考后，温度才生效。</small>
                   </label>
                   <label class="ai-field">
                     <span class="ai-label">思考强度</span>
-                    <select id="ai-cfg-effort">
-                      <option value="">默认（不指定）</option>
-                      <option value="low">低（更快）</option>
-                      <option value="medium">中</option>
-                      <option value="high">高（更慢更稳）</option>
-                    </select>
+                    <select id="ai-cfg-effort"></select>
                   </label>
                 </div>
 
@@ -312,6 +309,7 @@
           </div>
         </div>
       </dialog>
+      <!-- AI-ONLY-END -->
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

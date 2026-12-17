@@ -27,8 +27,45 @@ export interface AiPublicConfig {
   contextWindow: number;
   /** 是否启用长期记忆 */
   memoryEnabled: boolean;
-  /** 模型思考强度：'' = 不传（服务端默认），可选 low/medium/high */
+  /** '' 使用模型默认值；DeepSeek 支持 disabled / low / high / max */
   reasoningEffort: string;
   /** 服务端推导出的预算，界面只读展示 */
   derived?: AiDerivedBudget;
+}
+
+// 与 rust/src/ai/provider.rs 同步。仅识别明确支持该协议的模型，避免向
+// 通用兼容接口或本地蒸馏模型发送 DeepSeek 专有的 thinking 字段。
+const deepSeekModels = new Set([
+  'deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp',
+]);
+
+const deepSeekChoices = [
+  ['', '默认（高 · high）'],
+  ['disabled', '关闭思考'],
+  ['low', '低 · low'],
+  ['high', '高 · high'],
+  ['max', '最高 · max'],
+] as const;
+
+const compatibleChoices = [
+  ['', '默认（不指定）'],
+  ['minimal', '最小 · minimal'],
+  ['low', '低 · low'],
+  ['medium', '中 · medium'],
+  ['high', '高 · high'],
+] as const;
+
+export function reasoningOptions(model: string, effort: string) {
+  const deepSeek = deepSeekModels.has(model.trim().toLowerCase());
+  const choices = deepSeek ? deepSeekChoices : compatibleChoices;
+  // 恢复旧设置、切换模型时保持与服务端相同的映射。切回通用接口时清掉专属选项。
+  let value = effort.trim().toLowerCase();
+  if (deepSeek) {
+    if (value === 'minimal') value = 'low';
+    if (value === 'medium' || value === 'xhigh') value = 'high';
+    if (value === 'ultra') value = 'max';
+    if (value === 'none') value = 'disabled';
+  }
+  if (!choices.some(([id]) => id === value)) value = '';
+  return { choices, value, ignoreTemperature: deepSeek && value !== 'disabled' };
 }

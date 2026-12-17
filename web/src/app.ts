@@ -197,7 +197,9 @@ export class App {
    * 会话（其他设备/其他用户开的）也会全部补成标签页。
    */
   private async bootstrap(): Promise<void> {
-    await this.loadServerConfig();
+    // 服务端在没有 cmd 时会直接使用 startup_command。配置是菜单/状态栏的
+    // 补充信息，不应该挡住会话恢复，也不应影响 /api/sessions 失败时的保护。
+    void this.loadServerConfig();
     const live = await this.loadServerSessions();
     if (!live) {
       // 网关/接口暂时不可用：保持空白并交给轮询重试，绝不先新建一个
@@ -261,6 +263,7 @@ export class App {
       const res = await fetch(`${this.base}api/config`, { credentials: 'same-origin' });
       const json = await res.json();
       if (json?.ok) {
+        this.startupCommand = String(json.data?.startupCommand ?? this.startupCommand);
         this.maxSessions = Number(json.data?.maxSessions ?? 0);
         this.shell = String(json.data?.shell ?? '');
         this.cwd = String(json.data?.cwd ?? '');
@@ -568,7 +571,9 @@ export class App {
     this.tabstrip.appendChild(el);
     this.showEmpty(false);
     this.setBlankFlag(false);
-    session.connect();
+    // 新会话先挂载并测出真实行列数再握手，避免第一次提示符按默认尺寸换行。
+    // 恢复的后台标签也要附着，防止会话满额时服务端按「无客户端」回收。
+    if (sid) session.connect();
     this.persist();
     return tab;
   }
@@ -590,7 +595,7 @@ export class App {
     if (active) {
       active.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       active.session.mount(active.panel);
-      active.session.refreshSize();
+      if (!active.session.sid && !active.session.isExited) active.session.connect();
       active.session.focus();
       this.updateHash(active);
       this.updateConnIndicator(active.session.connState);
@@ -1005,9 +1010,9 @@ export class App {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       // 回到前台：先补一次会话同步（后台期间可能别的设备新建/关闭了会话），
-      // 再把每个终端的积压输出刷出去并重新 fit 尺寸。
+      // 隐藏的标签没有可测量的尺寸，切换到它时再恢复渲染。
       void this.syncSessions();
-      for (const t of this.tabs) t.session.onVisible();
+      this.tabs[this.activeIndex]?.session.onVisible();
     });
   }
 
