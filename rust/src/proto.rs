@@ -26,6 +26,8 @@ pub const S_READY: u8 = 0x03;
 /// 会话数达上限时服务端无法在握手阶段返回 HTTP 状态码（浏览器拿不到），
 /// 于是用这一帧把原因告诉前端，前端据此停止重连并显示提示。
 pub const S_ERROR: u8 = 0x04;
+/// 服务端 → 客户端：应用层心跳，无负载；浏览器 JS 不会收到 WebSocket Ping。
+pub const S_HEARTBEAT: u8 = 0x05;
 
 /// 拼装一帧。
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {

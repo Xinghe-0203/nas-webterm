@@ -13,6 +13,7 @@ const S_OUTPUT = 0x01;
 const S_EXIT = 0x02;
 const S_READY = 0x03;
 const S_ERROR = 0x04;
+const S_HEARTBEAT = 0x05;
 
 /**
  * xterm.js 对 OSC 4/10/11/12 与 DA 查询的自动应答。
@@ -44,6 +45,8 @@ export interface ReadyInfo {
   altScreen?: boolean;
   /** 回放里没有备用屏幕入口，客户端需要自己先切进去 */
   needAltEnter?: boolean;
+  /** 应用层心跳间隔；旧版服务端不提供。 */
+  heartbeatMs?: number;
 }
 
 export interface TerminalSessionOpts {
@@ -168,6 +171,7 @@ export class TerminalSession {
   private pendingAltEnter = false;
   private retry = 0;
   private retryTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
   private disposed = false;
   /** 服务端明确拒绝（如会话数超限）：不再自动重连，等用户处理 */
   private fatal = false;
@@ -344,9 +348,20 @@ export class TerminalSession {
       this.opts.onPasteRequest?.();
     });
 
+    // xterm 会先同步触发 onKey，再触发对应的 onData。Shift+F3 等
+    // 真实按键的字节恰好长得像光标位置报告，不能仅按内容猜来源。
+    let responseLikeKey: string | undefined;
+    term.onKey(({ key }) => {
+      if (isTerminalResponse(key)) {
+        responseLikeKey = key;
+        queueMicrotask(() => { responseLikeKey = undefined; });
+      }
+    });
     term.onData((data) => {
+      const fromKey = responseLikeKey === data;
+      responseLikeKey = undefined;
       // xterm.js 的查询应答（DA / OSC 颜色）走控制帧，不能当键盘输入。
-      if (isTerminalResponse(data)) {
+      if (!fromKey && isTerminalResponse(data)) {
         this.sendTerminalResponse(data);
         return;
       }
@@ -447,6 +462,7 @@ export class TerminalSession {
     // sendFrame 直接 return，键盘输入被静默丢弃，终端看起来就卡死了。
     const isCurrent = (): boolean => this.ws === ws;
     let ready = false;
+    let noteFrame: (() => void) | undefined;
 
     ws.onopen = () => {
       if (!isCurrent()) return;
@@ -463,6 +479,8 @@ export class TerminalSession {
       if (!buf || buf.length === 0) return;
       const kind = buf[0];
       const payload = buf.subarray(1);
+      noteFrame?.();
+      if (kind === S_HEARTBEAT) return;
       if (kind === S_OUTPUT) {
         this.pushOutput(payload);
       } else if (kind === S_READY) {
@@ -481,6 +499,7 @@ export class TerminalSession {
           }
           this.hasSnapshot = true;
           this.sid = info.sid;
+          noteFrame = this.watchHeartbeat(ws, info.heartbeatMs);
           this.setState('online');
           this.exited = false;
           // 持续过载时即使每次握手成功也不能清除退避，否则会形成重连风暴。
@@ -506,6 +525,7 @@ export class TerminalSession {
           /* 忽略 */
         }
         this.exited = true;
+        this.clearHeartbeat();
         this.opts.onExit?.({ code, signal });
         // 进程已经退出：主动断开。
         // 服务端此时也会释放这个会话的客户端连接，
@@ -533,6 +553,7 @@ export class TerminalSession {
       // 只有当前连接才有资格改动状态：旧连接迟到的 onclose 一律忽略
       if (!isCurrent()) return;
       this.ws = null;
+      this.clearHeartbeat();
       if (this.disposed || this.fatal) return;
       this.setState('offline');
       if (!this.exited) this.scheduleRetry();
@@ -557,6 +578,7 @@ export class TerminalSession {
       /* 不是 JSON 就原样显示 */
     }
     this.fatal = true;
+    this.clearHeartbeat();
     this.setState('offline');
     this.writeSystemLine(`\x1b[31m${message}\x1b[0m\n`);
     this.opts.onError?.(message, code);
@@ -606,6 +628,7 @@ export class TerminalSession {
 
   dispose(): void {
     this.disposed = true;
+    this.clearHeartbeat();
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -642,6 +665,7 @@ export class TerminalSession {
   async restart(): Promise<void> {
     if (this.restarting || this.disposed) return;
     this.restarting = true;
+    this.clearHeartbeat();
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -796,6 +820,50 @@ export class TerminalSession {
     }, delay);
   }
 
+  /**
+   * JS 拿不到协议层 Ping。新版服务端声明了应用层心跳后才启用检测；
+   * 收不到帧时保留 sid 并重新连接，不杀掉原 PTY，也不重放输入。
+   */
+  private watchHeartbeat(ws: WebSocket, interval: number | undefined): (() => void) | undefined {
+    this.clearHeartbeat();
+    if (typeof interval !== 'number' || !Number.isFinite(interval) || interval < 1_000 || interval > 60_000) {
+      return;
+    }
+    const timeout = interval * 3 + 5_000;
+    let lastFrame = performance.now();
+    let confirming = false;
+    const check = (): void => {
+      this.heartbeatTimer = null;
+      if (this.ws !== ws || this.disposed || this.exited || this.fatal) return;
+      const now = performance.now();
+      // 浏览器可能挂起后台 JS。恢复后先给已排队的消息机会，避免误断健康连接。
+      if (document.hidden) {
+        lastFrame = now;
+        confirming = false;
+      }
+      const remaining = timeout - (now - lastFrame);
+      if (remaining > 0) {
+        this.heartbeatTimer = window.setTimeout(check, remaining);
+      } else if (!confirming) {
+        confirming = true;
+        this.heartbeatTimer = window.setTimeout(check, 1_000);
+      } else {
+        this.disconnectAndRetry();
+      }
+    };
+    this.heartbeatTimer = window.setTimeout(check, timeout);
+    return () => {
+      lastFrame = performance.now();
+      confirming = false;
+    };
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer === null) return;
+    window.clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
   private pushOutput(data: Uint8Array): void {
     if (this.disposed || this.needsReplay || !data.length) return;
     if (this.outQueueBytes + data.length > MAX_PENDING_BYTES) {
@@ -844,12 +912,17 @@ export class TerminalSession {
   private recoverOutput(): void {
     if (!this.needsReplay || !this.sid || this.exited || this.fatal || this.disposed) return;
     this.needsReplay = false;
-    const ws = this.ws;
-    this.ws = null;
-    try { ws?.close(); } catch { /* 连接已断开 */ }
     const now = Date.now();
     if (now - this.lastOverload > 30_000) this.retry = 0;
     this.lastOverload = now;
+    this.disconnectAndRetry();
+  }
+
+  private disconnectAndRetry(): void {
+    const ws = this.ws;
+    this.ws = null;
+    this.clearHeartbeat();
+    try { ws?.close(); } catch { /* 连接已断开 */ }
     this.setState('offline');
     this.scheduleRetry();
   }

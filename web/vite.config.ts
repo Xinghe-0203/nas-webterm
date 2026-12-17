@@ -52,7 +52,10 @@ export default defineConfig(({ command, mode }) => {
       outDir: '../app/ui',
       emptyOutDir: false,
       assetsDir: 'assets',
-      target: 'es2020',
+      // Keep ES2021 logical assignment intact. Downleveling xterm 6's prebuilt
+      // ESM before esbuild minification can break DECRQM and stall all PTY output.
+      // https://github.com/xtermjs/xterm.js/issues/5800
+      target: 'es2021',
       sourcemap: false,
       chunkSizeWarningLimit: 1500,
     },

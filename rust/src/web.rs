@@ -465,6 +465,7 @@ async fn terminal_loop(
         "appName": state.cfg.app_name,
         "altScreen": info.alt_screen,
         "needAltEnter": info.need_alt_enter,
+        "heartbeatMs": HEARTBEAT.as_millis() as u64,
     });
     let ready_bytes = serde_json::to_vec(&ready).unwrap_or_default();
     if !ws_send(
@@ -478,10 +479,8 @@ async fn terminal_loop(
 
     // 断线重连回放。
     //
-    // 必须**分片**发送：回放缓冲区最大能到 4MB（TUI 场景），
-    // 整块塞进一个 WebSocket 帧的话，前端会因超出待发队列上限（1MB）
-    // 把整帧丢掉 —— 重连后终端就一片空白，而且没有任何提示。
-    // 按 64KB 分片后，前端的背压逻辑只会丢最早的几片，不会整段消失。
+    // 按 64 KiB 分片，前端可以在网络仍传输回放时开始解析。
+    // 前端容量足够容纳一次完整回放；真过载时重新请求快照，不从中间截断转义序列。
     for chunk in info.replay.chunks(REPLAY_CHUNK_SIZE) {
         if !ws_send(
             &mut socket,
@@ -584,9 +583,10 @@ async fn terminal_loop(
                     Some(Err(_)) => break,
                 }
             }
-            // 心跳：穿过 nginx 的 300s 读超时
+            // 穿过网关读超时，并让浏览器检测无 Close 事件的失联。
+            // WebSocket 协议层 Ping 在浏览器 JS 中不可见。
             _ = heartbeat.tick() => {
-                if !ws_send(&mut socket, Message::Ping(axum::body::Bytes::new())).await {
+                if !ws_send(&mut socket, Message::Binary(Bytes::from_static(&[proto::S_HEARTBEAT]))).await {
                     break;
                 }
             }

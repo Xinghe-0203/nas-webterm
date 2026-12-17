@@ -10,7 +10,7 @@
  *
  * 用法：
  *   node tools/verify-reconnect-browser.mjs --url http://127.0.0.1:18086/app/nas-webterm/ \
- *     [--cmd "自选 TUI 命令"] [--settle 1200] [--screenshot /tmp/reconnect-tui.png]
+ *     [--cmd "自选 TUI 命令" | --alt 1047] [--settle 1200] [--screenshot /tmp/reconnect-tui.png]
  */
 
 import { spawn } from 'node:child_process';
@@ -20,13 +20,19 @@ import path from 'node:path';
 
 // Deterministic fallback that redraws the alternate screen without any installed TUI/LLM.
 const fixture = String.raw`printf '\033[?1049h'; for n in $(seq 1 90); do printf '\033[H\033[2J'; for row in $(seq 1 18); do printf 'WEBTERM-FIXTURE row %02d frame %03d - stable text after page reconnect\n' "$row" "$n"; done; sleep 1; done; printf '\033[?1049l'`;
-const args = { settle: 1200, cmd: fixture };
+const args = { settle: 1200, alt: '1049' };
 for (let i = 2; i < process.argv.length; i += 1) {
   if (!process.argv[i].startsWith('--')) continue;
   const key = process.argv[i].slice(2);
   args[key] = process.argv[i + 1];
   i += 1;
 }
+if (!['1047', '1049'].includes(args.alt)) {
+  console.error('--alt 只支持 1047 或 1049');
+  process.exit(2);
+}
+const fixtureCommand = fixture.replaceAll('1049', args.alt);
+const cmd = args.cmd ?? fixtureCommand;
 const BASE = (args.url || 'http://127.0.0.1:18086/app/nas-webterm/').replace(/\/+$/, '');
 const HTTP = BASE.replace(/^ws/, 'http');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -122,7 +128,7 @@ async function newPage(port) {
 
     await p1.cdp.eval('window.__webterm__.focusActive()');
     await sleep(300);
-    await p1.cdp.send('Input.insertText', { text: args.cmd });
+    await p1.cdp.send('Input.insertText', { text: cmd });
     await sleep(200);
     await p1.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
     await p1.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
@@ -155,8 +161,11 @@ async function newPage(port) {
 
     check('重新打开后接回原会话', sid2 === sid, `${sid} vs ${sid2}`);
     check('重新打开后界面内容有效', after.length > 200, `${after.length} 字符`);
-    check('重新打开后能识别出 TUI 界面', (args.cmd === fixture ? /WEBTERM-FIXTURE row \d{2} frame \d{3}/ : /opencode|build|agents|commands|%|CPU|MEM/i).test(after),
+    check('重新打开后能识别出 TUI 界面', (args.cmd === undefined ? /WEBTERM-FIXTURE row \d{2} frame \d{3}/ : /opencode|build|agents|commands|%|CPU|MEM/i).test(after),
       JSON.stringify(after.slice(-100)));
+
+    check('重连后实际画在 xterm 的备用屏幕',
+      (await p2.cdp.eval("window.__webterm__.activeSession()?.term?.buffer.active.type")) === 'alternate');
 
     const csi = (after.match(/\x1b\[/g) || []).length;
     const done = (after.match(/\x1b\[[0-9;?]*[A-Za-z]/g) || []).length;

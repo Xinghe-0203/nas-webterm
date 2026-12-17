@@ -68,7 +68,10 @@ if [[ "$ready" -ne 1 ]]; then
     exit 1
 fi
 
+# The production bundle must parse DEC/ANSI terminal mode queries before drawing.
+timeout 35s node tools/verify-vt.mjs --url "$base/" --screenshot "$LAB"
 timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/"
+timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
 timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 
 web/node_modules/.bin/esbuild web/tests/agent-transport.test.ts \

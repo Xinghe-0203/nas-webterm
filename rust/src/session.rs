@@ -30,9 +30,9 @@ const REPLAY_TRIM_SLACK: usize = 64 * 1024;
 /// 允许在软上限之上继续保留，直到硬上限。
 const REPLAY_HARD_CAP: usize = 4 * 1024 * 1024;
 /// 进入备用屏幕（全屏 TUI）的序列
-const ALT_ENTER: [&[u8]; 2] = [b"\x1b[?1049h", b"\x1b[?47h"];
+const ALT_ENTER: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
 /// 离开备用屏幕的序列
-const ALT_LEAVE: [&[u8]; 2] = [b"\x1b[?1049l", b"\x1b[?47l"];
+const ALT_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
 /// 单客户端输出队列容量（块，每块最大 16KB）。
 /// 512 块 = 每客户端 8MB 最坏情况，多个标签页 + 多个浏览器就会把内存吃满；
 /// 256 块（4MB）仍然足以吸收正常的网络抖动，消费不过来就断开重连（走回放）。
@@ -948,8 +948,17 @@ impl Session {
                 }
             }
             let Some((at, len, entering)) = hit else { break };
+            pos = at + len;
+            // 尾巴可能包含已经处理过的完整短序列（如 DEC 47），不要再扫一遍。
+            if pos <= tail_len {
+                continue;
+            }
             if entering {
-                self.alt_screen.store(true, Ordering::Relaxed);
+                if self.alt_screen.swap(true, Ordering::Relaxed) {
+                    // 同一备用屏幕里重复启用模式不会建立新屏幕。保留首次入口；
+                    // 若首次入口已经丢失，也不能用后来的重复序列冒充它。
+                    continue;
+                }
                 // at 可能落在上一块残留的尾巴里，换算回回放缓冲区的绝对下标
                 let abs = if at >= tail_len {
                     base + (at - tail_len)
@@ -961,7 +970,6 @@ impl Session {
                 self.alt_screen.store(false, Ordering::Relaxed);
                 self.alt_enter_idx.store(usize::MAX, Ordering::Relaxed);
             }
-            pos = at + len;
         }
 
         // 留住尾巴，下一块接着用
@@ -1297,6 +1305,8 @@ impl Session {
     pub fn trim_replay(&self, cap: usize) {
         let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
         if replay.len() <= cap {
+            // 前一次高输出可能已经按字节裁短了，但 Vec::drain 不会释放容量。
+            replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
             return;
         }
         let excess = replay.len() - cap;
@@ -1305,6 +1315,8 @@ impl Session {
             return;
         }
         replay.drain(..cut);
+        // 只在无人连接的回收路径缩容量，给随后的后台输出留一点空间，避免热路径反复分配。
+        replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
         let idx = self.alt_enter_idx.load(Ordering::Relaxed);
         let new_idx = rebase_alt_entry(idx, cut);
         self.alt_enter_idx.store(new_idx, Ordering::Relaxed);
@@ -2631,6 +2643,63 @@ mod tests {
                 panic!("replay discarded or duplicated a partial sequence");
             }
         }
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn reconnect_preserves_first_alternate_entry_and_knows_when_it_was_cut() {
+        let cfg = Config {
+            shell: "/bin/cat".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let session = Session::spawn(&cfg, format!("s-test-alt-{}", std::process::id()), 80, 24, None)
+            .unwrap();
+        let push = |bytes: &[u8]| session.push_output(Arc::new(bytes.to_vec()));
+        // DEC 1047 enters the same alternate buffer. Split the first mode across PTY reads.
+        push(b"\x1b[?10");
+        push(b"47h");
+        push(b"old alternate screen\r\n\x1b[?47h");
+        assert!(session.alt_screen.load(Ordering::Relaxed));
+        assert_eq!(session.alt_enter_idx.load(Ordering::Relaxed), 0);
+
+        session.trim_replay(8);
+        // The repeat sequence is still present, but its preceding screen history is not.
+        assert!(session.alt_screen.load(Ordering::Relaxed));
+        assert_eq!(session.alt_enter_idx.load(Ordering::Relaxed), usize::MAX);
+        push(b"new alternate text");
+        let attached = session.attach();
+        assert!(attached.alt_screen && attached.need_alt_enter);
+        session.detach(attached.cid);
+
+        push(b"\x1b[?1047l");
+        let attached = session.attach();
+        assert!(!attached.alt_screen && !attached.need_alt_enter);
+        session.detach(attached.cid);
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn idle_trim_releases_capacity_even_when_payload_already_fits() {
+        let cfg = Config {
+            shell: "/bin/cat".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let session =
+            Session::spawn(&cfg, format!("s-test-replay-cap-{}", std::process::id()), 80, 24, None)
+                .unwrap();
+        let mut replay = session.replay.lock().unwrap();
+        replay.reserve_exact(REPLAY_HARD_CAP);
+        replay.extend_from_slice(b"keep this");
+        assert!(replay.capacity() >= REPLAY_HARD_CAP);
+        drop(replay);
+
+        session.trim_replay(REPLAY_CAP);
+        let replay = session.replay.lock().unwrap();
+        assert_eq!(replay.as_slice(), b"keep this");
+        assert!(replay.capacity() <= REPLAY_CAP + REPLAY_TRIM_SLACK);
+        drop(replay);
         session.kill();
     }
 
