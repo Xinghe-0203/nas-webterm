@@ -7,7 +7,7 @@
  * 两者在视觉上彻底分开，不会再叠在一起。
  */
 
-import { AiPanel, type Answer, type PendingCommand, type StepView } from './panel';
+import { AiPanel, type PendingCommand, type StepView } from './panel';
 import { ToolFilter } from './tool-filter';
 import { getConversation, type Conversation } from './history';
 
@@ -98,6 +98,7 @@ export class AgentRunner {
 
   /** 忘掉当前会话但不清面板（删除记录时用）。 */
   forgetConversation(): void {
+    this.stop();
     this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
@@ -218,6 +219,7 @@ export class AgentRunner {
     // 不要预先造一个空的助手气泡：思考阶段会先插入「思考过程」卡片，
     // 空气泡会留下一个只有头像的空白消息。正文到达时 appendMarkdown 会懒创建。
     panel.setStatus('thinking');
+    let finishStatus: 'idle' | 'error' = 'idle';
 
     try {
       await this.streamWithRetry(sid, text, history, this.abort.signal);
@@ -228,7 +230,7 @@ export class AgentRunner {
         // 否则下一轮的上下文里会留下一条「没有人回答」的问题。
         const last = this.turns[this.turns.length - 1];
         if (last?.role === 'user' && last.content === text) this.turns.pop();
-        panel.finish('error');
+        finishStatus = 'error';
         panel.addNotice(`AI 请求失败：${err.message}`, 'error');
       }
     } finally {
@@ -239,7 +241,9 @@ export class AgentRunner {
       this.runId = '';
       this.acc = '';
       this.shown = '';
-      panel.finish();
+      for (const view of this.steps.values()) view.markDone();
+      this.steps.clear();
+      panel.finish(finishStatus);
       this.hooks.onState?.('idle');
     }
   }
@@ -464,8 +468,8 @@ export class AgentRunner {
       }
       const owner = this.abort;
       const runId = this.runId;
-      void answer.then(async (decided: Answer) => {
-        if (!owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
+      void answer.then(async (decided) => {
+        if (!decided || !owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
         const ok = await this.decide(runId, decided.decision, decided.command, step);
         if (this.abort !== owner || this.sawDone) return;
         if (!ok) {
@@ -522,7 +526,6 @@ export class AgentRunner {
       }
       const raw = this.shown || this.acc;
       panel.endAssistant();
-      for (const view of this.steps.values()) view.markDone();
       // 出错 / 被停止时可能一个字都没显示：不要往本地历史塞空回复
       if (raw.trim()) this.turns.push({ role: 'assistant', content: raw });
       return;

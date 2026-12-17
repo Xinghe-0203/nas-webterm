@@ -4,6 +4,7 @@ import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
+import { withRequestTimeout } from './requestTimeout';
 
 /** 帧类型：与服务端 Rust 实现一一对应 */
 const C_INPUT = 0x01;
@@ -72,6 +73,8 @@ export interface TerminalSessionOpts {
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 /** 大回放必须分块喂给解析器，否则一次 write 就能阻塞鼠标/键盘好几帧。 */
 const WRITE_CHUNK_BYTES = 32 * 1024;
+const READY_TIMEOUT_MS = 20_000;
+const DELETE_TIMEOUT_MS = 4_000;
 
 /** 深色终端与工作区共用石墨底色，目录、警告和错误保持足够的亮度差。 */
 const DARK_THEME = {
@@ -172,6 +175,8 @@ export class TerminalSession {
   private retry = 0;
   private retryTimer: number | null = null;
   private heartbeatTimer: number | null = null;
+  private readyTimer: number | null = null;
+  private deleting: { sid: string; promise: Promise<boolean> } | null = null;
   private disposed = false;
   /** 服务端明确拒绝（如会话数超限）：不再自动重连，等用户处理 */
   private fatal = false;
@@ -440,7 +445,8 @@ export class TerminalSession {
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams();
-    if (this.sid) params.set('sid', this.sid);
+    const requestedSid = this.sid;
+    if (requestedSid) params.set('sid', requestedSid);
     if (this.cmd) params.set('cmd', this.cmd);
     if (this.lastCols) params.set('cols', String(this.lastCols));
     if (this.lastRows) params.set('rows', String(this.lastRows));
@@ -451,6 +457,7 @@ export class TerminalSession {
       const path = new URL(`${this.opts.base}api/ws`, location.href).pathname;
       ws = new WebSocket(`${proto}//${location.host}${path}?${params.toString()}`);
     } catch {
+      this.setState('offline');
       this.scheduleRetry();
       return;
     }
@@ -463,6 +470,13 @@ export class TerminalSession {
     const isCurrent = (): boolean => this.ws === ws;
     let ready = false;
     let noteFrame: (() => void) | undefined;
+
+    // OPEN 只完成传输握手。网关仍可能吞掉进程就绪帧，不能无限期显示“连接中”。
+    this.readyTimer = window.setTimeout(() => {
+      if (!isCurrent() || ready) return;
+      if (requestedSid) this.disconnectAndRetry(); // 已知 sid：只续接，不新建
+      else this.unconfirmedSession();
+    }, READY_TIMEOUT_MS);
 
     ws.onopen = () => {
       if (!isCurrent()) return;
@@ -481,13 +495,12 @@ export class TerminalSession {
       const payload = buf.subarray(1);
       noteFrame?.();
       if (kind === S_HEARTBEAT) return;
-      if (kind === S_OUTPUT) {
+      if (kind === S_OUTPUT && ready) {
         this.pushOutput(payload);
       } else if (kind === S_READY) {
         try {
           const info = JSON.parse(new TextDecoder().decode(payload)) as ReadyInfo;
-          if (ready || !info?.sid) return;
-          ready = true;
+          if (ready || typeof info?.sid !== 'string' || !info.sid) return;
           if (this.hasSnapshot) {
             // 同一个 sid 首次恢复时还没有历史，不用销毁刚打开的终端；
             // 真正重连则必须连同待解析数据一起替换，避免重复回放。
@@ -497,6 +510,8 @@ export class TerminalSession {
             if (container) this.mount(container);
             if (focused) this.focus();
           }
+          ready = true;
+          this.clearReadyTimeout();
           this.hasSnapshot = true;
           this.sid = info.sid;
           noteFrame = this.watchHeartbeat(ws, info.heartbeatMs);
@@ -514,7 +529,7 @@ export class TerminalSession {
         } catch {
           /* 忽略坏帧 */
         }
-      } else if (kind === S_EXIT) {
+      } else if (kind === S_EXIT && ready) {
         let code = 0;
         let signal: number | null = null;
         try {
@@ -553,8 +568,13 @@ export class TerminalSession {
       // 只有当前连接才有资格改动状态：旧连接迟到的 onclose 一律忽略
       if (!isCurrent()) return;
       this.ws = null;
+      this.clearReadyTimeout();
       this.clearHeartbeat();
       if (this.disposed || this.fatal) return;
+      if (!ready && !requestedSid) {
+        this.unconfirmedSession();
+        return;
+      }
       this.setState('offline');
       if (!this.exited) this.scheduleRetry();
     };
@@ -577,11 +597,20 @@ export class TerminalSession {
     } catch {
       /* 不是 JSON 就原样显示 */
     }
+    this.failConnection(message, code);
+  }
+
+  private unconfirmedSession(): void {
+    // 服务端可能已经启动过 shell / 启动命令，只是确认帧没有到。自动重试会再启动一份。
+    this.failConnection('没有收到新终端的就绪确认。请先检查已出现的其他会话，再决定是否点击标签页圆点重试。', 'ready_timeout');
+  }
+
+  private failConnection(message: string, code: string): void {
     this.fatal = true;
-    this.clearHeartbeat();
+    this.disconnectSocket();
     this.setState('offline');
-    this.writeSystemLine(`\x1b[31m${message}\x1b[0m\n`);
-    this.opts.onError?.(message, code);
+    if (this.opts.onError) this.opts.onError(message, code);
+    else this.writeSystemLine(`\x1b[31m${message}\x1b[0m\n`);
   }
 
   /**
@@ -609,39 +638,42 @@ export class TerminalSession {
    * 几个标签页就能把名额占满，整个应用变成 429。
    * 所以这里失败要重试；404 说明会话本来就不存在，同样算成功。
    */
-  private async deleteSession(sid: string): Promise<boolean> {
+  private deleteSession(sid: string): Promise<boolean> {
+    // 同时点击“重启”和“关闭”时，不要让同一个 sid 承担两组删除重试。
+    if (this.deleting?.sid === sid) return this.deleting.promise;
+    const promise = this.deleteWithRetry(sid).finally(() => {
+      if (this.deleting?.promise === promise) this.deleting = null;
+    });
+    this.deleting = { sid, promise };
+    return promise;
+  }
+
+  private async deleteWithRetry(sid: string): Promise<boolean> {
     const url = `${this.opts.base}api/sessions/${encodeURIComponent(sid)}`;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        const res = await fetch(url, {
+        const res = await withRequestTimeout(signal => fetch(url, {
           method: 'DELETE',
           credentials: 'same-origin',
-        });
+          signal,
+        }), DELETE_TIMEOUT_MS);
         if (res.ok || res.status === 404) return true;
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) return false;
       } catch {
         /* 网络抖动，退避后重试 */
       }
-      await new Promise((r) => window.setTimeout(r, 300 * (attempt + 1)));
+      if (attempt < 2) await new Promise((r) => window.setTimeout(r, 300 * (attempt + 1)));
     }
     return false;
   }
 
   dispose(): void {
     this.disposed = true;
-    this.clearHeartbeat();
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    const ws = this.ws;
-    this.ws = null;
-    if (ws) {
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-    }
+    this.disconnectSocket();
     this.release();
   }
 
@@ -665,22 +697,14 @@ export class TerminalSession {
   async restart(): Promise<void> {
     if (this.restarting || this.disposed) return;
     this.restarting = true;
-    this.clearHeartbeat();
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
     // 先把引用摘掉再关：旧连接迟到的 onclose 会发现「自己已经不是当前连接」，
     // 于是直接忽略，不会把新连接的状态搅乱。
-    const old = this.ws;
-    this.ws = null;
-    if (old) {
-      try {
-        old.close();
-      } catch {
-        /* ignore */
-      }
-    }
+    this.disconnectSocket();
+    this.setState('offline');
     // 旧会话必须删掉。
     // 只把 sid 置空然后重连的话，旧会话会留在服务端没人认领：
     // 服务端的空闲回收要靠 idle-minutes（默认 0 = 不回收），
@@ -918,11 +942,22 @@ export class TerminalSession {
     this.disconnectAndRetry();
   }
 
-  private disconnectAndRetry(): void {
+  private clearReadyTimeout(): void {
+    if (this.readyTimer === null) return;
+    window.clearTimeout(this.readyTimer);
+    this.readyTimer = null;
+  }
+
+  private disconnectSocket(): void {
     const ws = this.ws;
     this.ws = null;
+    this.clearReadyTimeout();
     this.clearHeartbeat();
     try { ws?.close(); } catch { /* 连接已断开 */ }
+  }
+
+  private disconnectAndRetry(): void {
+    this.disconnectSocket();
     this.setState('offline');
     this.scheduleRetry();
   }
@@ -965,6 +1000,8 @@ export class TerminalSession {
     if (this.disposed) return;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    // 传输握手完成不代表会话已就绪。此时只允许同步尺寸，不能写入输入。
+    if (kind !== C_RESIZE && this.state !== 'online') return;
     const frame = new Uint8Array(payload.length + 1);
     frame[0] = kind;
     frame.set(payload, 1);

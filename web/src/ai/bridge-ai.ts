@@ -37,6 +37,7 @@ export interface AiBridgeDeps {
 export class AiBridgeImpl implements AiBridge {
   readonly enabled = true;
   private historyRequest = 0;
+  private openingConversation = '';
   private listRequest = 0;
   private memoryRequest = 0;
 
@@ -187,7 +188,7 @@ export class AiBridgeImpl implements AiBridge {
     const el = this.deps.historyEl;
     if (!el || el.dataset.bound === '1') return;
     el.dataset.bound = '1';
-    el.addEventListener('cancel', () => { this.historyRequest += 1; });
+    el.addEventListener('cancel', () => { this.invalidateHistoryDetail(); });
     document.getElementById('ai-history-close')?.addEventListener('click', () => {
       this.closeHistory();
     });
@@ -217,8 +218,13 @@ export class AiBridgeImpl implements AiBridge {
     });
   }
 
-  private closeHistory(): void {
+  private invalidateHistoryDetail(): void {
     this.historyRequest += 1;
+    this.openingConversation = '';
+  }
+
+  private closeHistory(): void {
+    this.invalidateHistoryDetail();
     const el = this.deps.historyEl;
     if (!el) return;
     if (typeof el.close === 'function') el.close();
@@ -292,6 +298,7 @@ export class AiBridgeImpl implements AiBridge {
       del.disabled = true;
       const ok = await deleteConversation(this.deps.base, item.id);
       if (ok) {
+        if (this.openingConversation === item.id) this.invalidateHistoryDetail();
         if (this.runner?.conversationId === item.id) {
           // 删掉的是当前正在聊的 → 面板一起清掉，避免继续往一条不存在的记录里写
           this.runner.forgetConversation();
@@ -311,8 +318,10 @@ export class AiBridgeImpl implements AiBridge {
   /** 打开某条历史会话：回显到面板，并把会话 id 设为当前会话。 */
   private async openConversation(id: string): Promise<void> {
     const request = ++this.historyRequest;
+    this.openingConversation = id;
     const conv = await getConversation(this.deps.base, id);
     if (request !== this.historyRequest) return;
+    this.openingConversation = '';
     if (!conv) {
       const statusEl = document.getElementById('ai-history-status');
       if (statusEl) {
@@ -345,6 +354,7 @@ export class AiBridgeImpl implements AiBridge {
       }
       return;
     }
+    this.invalidateHistoryDetail();
     this.runner?.forgetConversation();
     this.panel.reset();
     this.panel.addNotice('聊天记录已清空。');

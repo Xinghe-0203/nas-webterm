@@ -566,24 +566,27 @@ step "9/10 打包 .fpk"
 FNPACK="$(find_fnpack)"
 echo "fnpack: ${FNPACK}"
 
+# 在发布目录内暂存两种产物，全部通过校验后才替换先前的 FPK 和校验文件。
+# 构建或验收出错时保留上一次成功构建的文件，避免拿到刚生成但未验证的包。
+PACKAGE_STAGE="$(mktemp -d "${OUT_DIR}/.package-verify.XXXXXX")"
+trap 'rm -rf -- "${PACKAGE_STAGE}"' EXIT
 PRODUCED=()
 for VARIANT in "${VARIANT_LIST[@]}"; do
     DEST="${OUT_DIR}/${VARIANT}"
     STAGE_APP="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${DEST}/manifest" | head -n1 | tr -d '[:space:]')"
     ( cd "${DEST}" && "${FNPACK}" build >/dev/null ) || fail "${VARIANT} 版打包失败"
     [ -f "${DEST}/${STAGE_APP}.fpk" ] || fail "fnpack 未生成 ${STAGE_APP}.fpk"
-    OUT_FILE="${OUT_DIR}/${STAGE_APP}-${APP_VER}.fpk"
+    OUT_FILE="${PACKAGE_STAGE}/${STAGE_APP}-${APP_VER}.fpk"
     chmod 644 "${DEST}/${STAGE_APP}.fpk"
     mv -f "${DEST}/${STAGE_APP}.fpk" "${OUT_FILE}"
-    rm -f "${DEST}/${STAGE_APP}.fpk"
     PRODUCED+=("${OUT_FILE}")
     echo "  → ${OUT_FILE}"
 done
 
 # ---------------------------------------------------------------------------
 step "10/10 校验产物"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"; kill "${DEV_PID:-}" 2>/dev/null || true' EXIT
+TMP_DIR="${PACKAGE_STAGE}/inspect"
+mkdir "${TMP_DIR}"
 
 for OUT_FILE in "${PRODUCED[@]}"; do
     NAME="$(basename "${OUT_FILE}")"
@@ -606,8 +609,8 @@ for OUT_FILE in "${PRODUCED[@]}"; do
     grep -qx 'ui/index.html' "${LIST_FILE}" || fail "${NAME} 缺少 ui/index.html"
     [ -x "${WORK}/cmd/main" ] || fail "${NAME} 的 cmd/main 缺失或不可执行"
 
-    # 只有本轮包含本机架构时才启动解包产物。交叉包仍做上面的完整性检查。
-    if [ "${CAN_RUN_PACKAGE}" -eq 1 ]; then
+    # 解包启动也是冒烟测试。--no-test 仍完整校验包结构、校验和和变体隔离。
+    if [ "${CAN_RUN_PACKAGE}" -eq 1 ] && [ "${RUN_SMOKE}" -eq 1 ]; then
         RUN_DIR="${WORK}/run"
         mkdir -p "${RUN_DIR}/target" "${RUN_DIR}/var" "${RUN_DIR}/home"
         cp -a "${WORK}/cmd" "${RUN_DIR}/cmd"
@@ -636,13 +639,18 @@ for OUT_FILE in "${PRODUCED[@]}"; do
             fail "${NAME} 的 /api/ai/config 返回 ${AI_CODE}（应为 ${EXPECTED_AI_CODE}）"
         echo "  ${PREFIX_N}：/api/ai/config → ${AI_CODE} ✔"
     else
-        echo "  ${NAME} 不含本机架构 ${HOST_ARCH}，跳过解包启动检查"
+        if [ "${RUN_SMOKE}" -eq 0 ]; then
+            echo "  ${NAME} 仅做静态验收（--no-test，跳过解包启动）"
+        else
+            echo "  ${NAME} 不含本机架构 ${HOST_ARCH}，跳过解包启动检查"
+        fi
     fi
 
     # 普通版：产物里不能有任何 AI 痕迹
     if ! printf '%s' "${NAME}" | grep -q -- '-ai-'; then
         mkdir -p "${WORK}/uix"
-        tar -xzf "${WORK}/app.tgz" -C "${WORK}/uix" ui 2>/dev/null || true
+        tar -xzf "${WORK}/app.tgz" -C "${WORK}/uix" ui ||
+            fail "无法解包 ${NAME} 的 UI，不能验证变体隔离"
         for pat in 'execute_command' 'reasoning_effort' 'api/ai' 'ai-dock' 'ai-input' 'ai-settings-dialog'; do
             if grep -rqF -- "${pat}" "${WORK}/uix/ui" 2>/dev/null; then
                 fail "${NAME} 的前端产物里仍有 AI 痕迹：${pat}"
@@ -657,10 +665,14 @@ for OUT_FILE in "${PRODUCED[@]}"; do
     echo "${NAME}（${SIZE}） sha256=${SHA}"
 done
 
+for OUT_FILE in "${PRODUCED[@]}"; do
+    mv -f -- "${OUT_FILE}" "${OUT_FILE}.sha256" "${OUT_DIR}/"
+done
+
 printf '\n\033[1;32m✓ 构建完成\033[0m\n'
 printf '独立目录：\n'
 for VARIANT in "${VARIANT_LIST[@]}"; do printf '  %s\n' "${OUT_DIR}/${VARIANT}"; done
 printf '安装包：\n'
-for f in "${PRODUCED[@]}"; do printf '  %s\n' "${f}"; done
+for f in "${PRODUCED[@]}"; do printf '  %s\n' "${OUT_DIR}/$(basename "${f}")"; done
 printf '安装方式：飞牛应用中心 → 我的应用 → 手动安装 → 选择对应的 .fpk 文件\n'
 printf '两个版本 appname 不同，可以同时安装在一台机器上。\n'

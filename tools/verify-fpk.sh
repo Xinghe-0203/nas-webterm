@@ -76,6 +76,13 @@ printf '\n\033[1m== 2/3 Rust 载荷\033[0m\n'
 mkdir -p "${TMP_DIR}/x"
 tar -xzf "${FPK}" -C "${TMP_DIR}/x" app.tgz manifest cmd/main 2>/dev/null || { bad "读取包元数据"; exit 1; }
 if [ -f "${TMP_DIR}/x/app.tgz" ]; then
+    actual_md5="$(md5sum "${TMP_DIR}/x/app.tgz" | awk '{print $1}')"
+    expected_md5="$(sed -n 's/^checksum[[:space:]]*=[[:space:]]*//p' "${TMP_DIR}/x/manifest" | head -n1 | tr -d '[:space:]')"
+    if [ -n "${expected_md5}" ] && [ "${actual_md5}" = "${expected_md5}" ]; then
+        ok "manifest checksum 与 app.tgz 一致"
+    else
+        bad "manifest checksum 与 app.tgz 一致" "（缺失或不匹配）"
+    fi
     mkdir -p "${TMP_DIR}/app"
     tar -xzf "${TMP_DIR}/x/app.tgz" -C "${TMP_DIR}/app" || exit 1
     ok "app.tgz 已解包"
@@ -127,6 +134,8 @@ if [ -f "${TMP_DIR}/x/app.tgz" ]; then
             ok "index.html 保留网关前缀注入点" || bad "index.html 保留网关前缀注入点"
         grep -q '<base ' "${TMP_DIR}/app/ui/index.html" &&
             bad "index.html 不含 <base> 标签" || ok "index.html 不含 <base> 标签"
+    else
+        bad "ui/index.html 存在"
     fi
 else
     bad "app.tgz 已解包"
@@ -138,8 +147,15 @@ if [ -f "${TMP_DIR}/x/cmd/main" ]; then
         ok "cmd/main 按架构选择二进制" || bad "cmd/main 按架构选择二进制"
     grep -q 'socket-mode' "${TMP_DIR}/x/cmd/main" &&
         ok "cmd/main 传入 socket 权限" || bad "cmd/main 传入 socket 权限"
-    command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning "${TMP_DIR}/x/cmd/main" >/dev/null 2>&1 &&
-        ok "cmd/main shellcheck 无告警" || skip "cmd/main shellcheck" "（未安装 shellcheck）"
+    if command -v shellcheck >/dev/null 2>&1; then
+        if shellcheck -S warning "${TMP_DIR}/x/cmd/main"; then
+            ok "cmd/main shellcheck 无告警"
+        else
+            bad "cmd/main shellcheck 无告警"
+        fi
+    else
+        skip "cmd/main shellcheck" "（未安装 shellcheck）"
+    fi
 fi
 
 printf '\n通过 %d，不适用 %d，失败 %d\n' "${PASS}" "${SKIP}" "${FAIL}"

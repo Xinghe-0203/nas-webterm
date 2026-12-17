@@ -94,6 +94,23 @@ export async function panelScrollChecks() {
     check(`历史记录 ${kind} 展开及中途收起滚动位置稳定`, opened && beforeCollapse >= 0 && near(y(head), beforeCollapse) && head.getAttribute('aria-expanded') === 'false');
   }
   panel.reset();
+  const pending = panel.addCommand({ ...cmd, needsApproval: true }, 1, false);
+  const pendingCard = thread.querySelector<HTMLElement>('.ai-step')!;
+  pending.view.markDone();
+  const answer = await Promise.race([pending.answer, Promise.resolve('unsettled')]);
+  check('任务结束撤下过期审批，不自动发送决定', answer === null &&
+    pendingCard.dataset.state === 'stopped' &&
+    Array.from(pendingCard.querySelectorAll<HTMLButtonElement>('.ai-step-actions button')).every((btn) => btn.disabled || btn.closest('[hidden]')));
+  const unobserved = panel.addCommand(cmd, 2, true);
+  unobserved.view.markDone();
+  const last = () => thread.querySelector<HTMLElement>('.ai-step:last-child');
+  check('无执行结果时不显示已执行', last()?.dataset.state === 'stopped' && !last()?.textContent?.includes('已执行'));
+  const complete = panel.addCommand(cmd, 3, true);
+  complete.view.setOutput('local fixture output', false, 0);
+  complete.view.markStopped();
+  check('停止任务不覆盖已有执行结果', last()?.dataset.state === 'done' && !!last()?.textContent?.includes('local fixture output'));
+
+  panel.reset();
   await layout();
   check('新对话不保留旧的回底提示或示例提问', jump.hidden && !thread.querySelector('.ai-empty button'));
   return checks;

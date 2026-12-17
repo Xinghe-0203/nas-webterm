@@ -71,6 +71,7 @@ fi
 # The production bundle must parse DEC/ANSI terminal mode queries before drawing.
 timeout 35s node tools/verify-vt.mjs --url "$base/" --screenshot "$LAB"
 timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/"
+timeout 25s node tools/verify-terminal-exit.mjs "$base/"
 timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
 timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 

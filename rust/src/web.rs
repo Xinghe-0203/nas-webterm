@@ -343,9 +343,9 @@ async fn ws_handler(
     let cols = query.cols.unwrap_or(120).clamp(2, MAX_COLS);
     let rows = query.rows.unwrap_or(32).clamp(2, MAX_ROWS);
 
-    // 有 sid 就复用已有会话（刷新页面可续上），否则新建。
+    // 有 sid 就复用已有会话；刚退出且尚未回收的会话也能回放最终输出。
     let session = match query.sid.as_deref().and_then(|id| state.mgr.get(id)) {
-        Some(s) if s.is_alive() => s,
+        Some(s) => s,
         _ if query.sid.is_some() => {
             return ws.on_upgrade(|mut socket| async move {
                 let message = serde_json::json!({"code": "not_found", "error": "原终端会话已结束"});
@@ -442,6 +442,7 @@ async fn terminal_loop(
     let info = session.attach();
     let cid = info.cid;
     let mut rx = info.rx;
+    let mut exited = info.exited;
     let _guard = AttachGuard {
         session: session.clone(),
         cid,
@@ -495,20 +496,8 @@ async fn terminal_loop(
     // 全屏 TUI：给前台进程发一个 SIGWINCH，程序会自己把整个界面重画一遍
     // （不少 TUI 会响应它）。这里**不能**再补一条「进入备用屏幕并清屏」的序列，
     // 否则刚回放好的画面会被擦掉。
-    if info.alt_screen {
+    if info.alt_screen && session.accepts_input() {
         session.notify_foreground(libc::SIGWINCH);
-    }
-
-    // 会话在升级前就已经结束：补发退出信息，客户端不会一直等
-    if !session.is_alive() {
-        if let Some(info) = session.exit_info() {
-            let payload = serde_json::to_vec(&info).unwrap_or_default();
-            let _ = ws_send(
-                &mut socket,
-                Message::Binary(Bytes::from(proto::frame(proto::S_EXIT, &payload))),
-            )
-            .await;
-        }
     }
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -516,24 +505,38 @@ async fn terminal_loop(
 
     loop {
         tokio::select! {
-            // 服务端 → 客户端：队列里已经是完整帧（输出帧或退出帧），直接投递
+            // 服务端 → 客户端：先排完输出，再发送一次独立的退出状态。
             chunk = rx.recv() => {
                 match chunk {
                     Some(frame) => {
-                        if !ws_send(&mut socket, Message::Binary(frame)).await {
+                        if !ws_send(&mut socket, Message::Binary(frame.data)).await {
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        // 慢客户端被摘除时也会关闭队列，但没有退出状态，应由前端重连回放。
+                        if let Ok(info) = exited.try_recv() {
+                            let payload = serde_json::to_vec(&info).unwrap_or_default();
+                            if ws_send(
+                                &mut socket,
+                                Message::Binary(Bytes::from(proto::frame(proto::S_EXIT, &payload))),
+                            ).await {
+                                let _ = ws_send(&mut socket, Message::Close(None)).await;
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             // 客户端 → 服务端：输入 / 调整尺寸 / 信号
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Binary(raw))) => {
+                        if !session.accepts_input() {
+                            continue;
+                        }
                         match handle_client_frame(&session, &raw).await {
                             FrameOutcome::Continue => {}
-                            FrameOutcome::Close => break,
                             FrameOutcome::Error(msg) => {
                                 crate::log_warn!("客户端输入处理失败: {}", msg);
                                 let payload =
@@ -556,9 +559,12 @@ async fn terminal_loop(
                     }
                     Some(Ok(Message::Text(text))) => {
                         // 纯文本帧按终端输入处理
+                        if !session.accepts_input() {
+                            continue;
+                        }
                         if let Err(e) = session.write_input(text.as_str().as_bytes().to_vec()).await {
-                            if !session.is_alive() {
-                                break;
+                            if !session.accepts_input() {
+                                continue;
                             }
                             crate::log_warn!("客户端输入处理失败: {}", e);
                             let payload =
@@ -601,8 +607,6 @@ async fn terminal_loop(
 enum FrameOutcome {
     /// 继续等待下一帧
     Continue,
-    /// 会话已经结束，正常关闭
-    Close,
     /// 出错：把原因用 S_ERROR 帧发给客户端后再关闭
     Error(String),
 }
@@ -618,11 +622,11 @@ async fn handle_client_frame(session: &Arc<Session>, raw: &[u8]) -> FrameOutcome
             // 写入超时：前台程序不读输入，PTY 缓冲区写满了。
             // 这时必须告诉用户原因，否则表现就是「终端突然卡死」。
             Err(e) => {
-                if session.is_alive() {
+                if session.accepts_input() {
                     FrameOutcome::Error(e)
                 } else {
-                    // 会话本身已经结束（例如进程刚退出），正常关闭即可
-                    FrameOutcome::Close
+                    // 退出与写输入并发时仍然排完输出，不从这里关闭 WebSocket。
+                    FrameOutcome::Continue
                 }
             }
         },

@@ -43,7 +43,7 @@ export interface StepView {
 
 export interface StepResult {
   view: StepView;
-  answer: Promise<Answer>;
+  answer: Promise<Answer | null>;
   /** 服务端直接执行，不需要用户确认 */
   auto: boolean;
 }
@@ -585,8 +585,8 @@ export class AiPanel {
     this.endAssistant();
 
     let settled = false;
-    let resolveAnswer: (a: Answer) => void = () => undefined;
-    const answer = new Promise<Answer>((resolve) => {
+    let resolveAnswer: (a: Answer | null) => void = () => undefined;
+    const answer = new Promise<Answer | null>((resolve) => {
       resolveAnswer = resolve;
     });
 
@@ -657,7 +657,7 @@ export class AiPanel {
     const stopBtn = this.actionButton('停止', 'danger');
     actions.append(runBtn, editBtn, skipBtn, stopBtn);
 
-    const settle = (result: Answer): void => {
+    const settle = (result: Answer | null): void => {
       if (settled) return;
       settled = true;
       runBtn.disabled = true;
@@ -666,6 +666,14 @@ export class AiPanel {
       stopBtn.disabled = true;
       resolveAnswer(result);
     };
+
+    // 会话结束不是一次审批。只关闭按钮并解除等待，不向后端发送决定。
+    const lockActions = (): void => {
+      settle(null);
+      actions.hidden = true;
+      edit.hidden = true;
+    };
+    const isActive = (): boolean => card.dataset.state === 'pending' || card.dataset.state === 'running';
 
     runBtn.addEventListener('click', () => {
       if (cmd.danger && !armed) {
@@ -736,7 +744,9 @@ export class AiPanel {
 
     const view: StepView = {
       markRunning: () => {
+        if (!isActive()) return;
         if (card.dataset.state === 'pending') {
+          lockActions();
           setState('running', '执行中', '');
           // 审批回执不能覆盖等待期间用户做出的开合选择。
           this.maybeScrollToEnd();
@@ -744,6 +754,8 @@ export class AiPanel {
         this.setStatus('running');
       },
       setOutput: (text: string, timedOut: boolean, exitCode?: number | null) => {
+        if (!isActive()) return;
+        lockActions();
         const trimmed = text.trim();
         if (!trimmed) {
           output.hidden = true;
@@ -752,7 +764,7 @@ export class AiPanel {
           output.textContent = trimmed;
         }
         if (timedOut) {
-          if (card.dataset.state === 'running') setState('error', '执行失败', '超时');
+          setState('error', '执行失败', '超时');
           const note = document.createElement('p');
           note.className = 'ai-step-note';
           note.textContent = '命令执行超时，这里只是已读取的部分输出。';
@@ -763,15 +775,21 @@ export class AiPanel {
           note.className = 'ai-step-danger';
           note.textContent = `命令退出码 ${exitCode}`;
           body.append(note);
-          if (card.dataset.state === 'running') setState('error', '执行失败', `退出码 ${exitCode}`);
-        } else if (card.dataset.state === 'running') {
+          setState('error', '执行失败', `退出码 ${exitCode}`);
+        } else if (!timedOut) {
           setState('done', '已执行', '');
         }
         finish();
       },
       markSkipped: () => this.markCardSkipped(card, label, stateEl, head, body),
-      markStopped: () => this.markCardStopped(card, label, stateEl, head, body),
+      markStopped: () => {
+        if (!isActive()) return;
+        lockActions();
+        this.markCardStopped(card, label, stateEl, head, body);
+      },
       markError: (message: string) => {
+        if (!isActive()) return;
+        lockActions();
         setState('error', '执行失败', '');
         const note = document.createElement('p');
         note.className = 'ai-step-danger';
@@ -780,7 +798,10 @@ export class AiPanel {
         this.maybeScrollToEnd();
       },
       markDone: () => {
-        if (card.dataset.state === 'running') setState('done', '已执行', '');
+        if (isActive()) {
+          lockActions();
+          setState('stopped', card.dataset.state === 'pending' ? '未执行' : '结果未确认', '任务结束');
+        }
         finish();
       },
     };

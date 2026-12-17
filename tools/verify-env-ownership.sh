@@ -15,6 +15,12 @@ set -u
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 MAIN="${ROOT}/cmd/main"
+LAB="$(mktemp -d)" || exit 1
+trap 'rm -rf -- "${LAB}"' EXIT
+unset TRIM_TEMP_LOGFILE
+mkdir -p "${LAB}/vol2/@appdata/wx-vault" || exit 1
+printf '%s\n' 'other app fixture' > "${LAB}/expected.log" || exit 1
+cp "${LAB}/expected.log" "${LAB}/vol2/@appdata/wx-vault/info.log" || exit 1
 
 checks=0
 failed=0
@@ -34,9 +40,9 @@ no() {
 # 打包时构建脚本会按变体改成 nas-webterm / nas-webterm-ai。
 
 # 1) 指向本应用的路径 → 允许
-out="$(TRIM_APPDEST=/var/apps/nas-webterm/target \
-       TRIM_PKGVAR=/var/apps/nas-webterm/var \
-       TRIM_PKGHOME=/var/apps/nas-webterm/home \
+out="$(TRIM_APPDEST="${LAB}/var/apps/nas-webterm/target" \
+       TRIM_PKGVAR="${LAB}/var/apps/nas-webterm/var" \
+       TRIM_PKGHOME="${LAB}/var/apps/nas-webterm/home" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
 if [ "${rc}" -eq 3 ] || [ "${rc}" -eq 0 ]; then
@@ -46,9 +52,9 @@ else
 fi
 
 # 2) 指向本应用的变体（nas-webterm-ai）→ 允许
-out="$(TRIM_APPDEST=/vol2/@appcenter/nas-webterm-ai \
-       TRIM_PKGVAR=/vol2/@appdata/nas-webterm-ai \
-       TRIM_PKGHOME=/vol2/@apphome/nas-webterm-ai \
+out="$(TRIM_APPDEST="${LAB}/vol2/@appcenter/nas-webterm-ai" \
+       TRIM_PKGVAR="${LAB}/vol2/@appdata/nas-webterm-ai" \
+       TRIM_PKGHOME="${LAB}/vol2/@apphome/nas-webterm-ai" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
 if [ "${rc}" -eq 3 ] || [ "${rc}" -eq 0 ]; then
@@ -58,43 +64,41 @@ else
 fi
 
 # 3) 指向别的应用 → 必须拒绝，且不能写进别人的日志
-before_wx="$(wc -c < /vol2/@appdata/wx-vault/info.log 2>/dev/null || echo 0)"
-out="$(TRIM_APPDEST=/vol2/@appcenter/wx-vault \
-       TRIM_PKGVAR=/vol2/@appdata/wx-vault \
-       TRIM_PKGHOME=/vol2/@apphome/wx-vault \
+out="$(TRIM_APPDEST="${LAB}/vol2/@appcenter/wx-vault" \
+       TRIM_PKGVAR="${LAB}/vol2/@appdata/wx-vault" \
+       TRIM_PKGHOME="${LAB}/vol2/@apphome/wx-vault" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
-after_wx="$(wc -c < /vol2/@appdata/wx-vault/info.log 2>/dev/null || echo 0)"
-if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 3 ]; then
+if [ "${rc}" -eq 1 ] && [[ "${out}" == *不属于本应用* ]]; then
     ok "指向别的应用时拒绝执行（返回 ${rc}）"
 else
     no "指向别的应用时拒绝执行" "返回 ${rc}，本该拒绝"
 fi
-if [ "${after_wx}" -eq "${before_wx}" ]; then
+if cmp -s "${LAB}/expected.log" "${LAB}/vol2/@appdata/wx-vault/info.log"; then
     ok "没有往别的应用的日志里写东西"
 else
-    no "没有往别的应用的日志里写东西" "wx-vault 的日志变长了 ${before_wx} → ${after_wx}"
+    no "没有往别的应用的日志里写东西" "模拟日志内容发生变化"
 fi
 
 # 4) 只有 PKGVAR 串了 → 也要拒绝
-out="$(TRIM_APPDEST=/vol2/@appcenter/nas-webterm-ai \
-       TRIM_PKGVAR=/vol2/@appdata/wx-vault \
-       TRIM_PKGHOME=/vol2/@apphome/nas-webterm-ai \
+out="$(TRIM_APPDEST="${LAB}/vol2/@appcenter/nas-webterm-ai" \
+       TRIM_PKGVAR="${LAB}/vol2/@appdata/wx-vault" \
+       TRIM_PKGHOME="${LAB}/vol2/@apphome/nas-webterm-ai" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
-if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 3 ]; then
+if [ "${rc}" -eq 1 ] && [[ "${out}" == *不属于本应用* ]]; then
     ok "只有 PKGVAR 串了时也拒绝执行（返回 ${rc}）"
 else
     no "只有 PKGVAR 串了时也拒绝执行" "返回 ${rc}，本该拒绝"
 fi
 
 # 5) 路径里带通配符 → 仍是字面路径，不能靠 glob 展开冒充本应用
-out="$(TRIM_APPDEST=/vol2/@appcenter/nas-webterm-ai \
-       TRIM_PKGVAR='/vol2/@appdata/nas-webterm*' \
-       TRIM_PKGHOME=/vol2/@apphome/nas-webterm-ai \
+out="$(TRIM_APPDEST="${LAB}/vol2/@appcenter/nas-webterm-ai" \
+       TRIM_PKGVAR="${LAB}/vol2/@appdata/nas-webterm*" \
+       TRIM_PKGHOME="${LAB}/vol2/@apphome/nas-webterm-ai" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
-if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 3 ]; then
+if [ "${rc}" -eq 1 ] && [[ "${out}" == *不属于本应用* ]]; then
     ok "通配符路径不会被展开冒充本应用（返回 ${rc}）"
 else
     no "通配符路径不会被展开冒充本应用" "返回 ${rc}，本该拒绝"

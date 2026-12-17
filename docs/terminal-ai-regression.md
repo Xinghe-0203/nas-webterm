@@ -12,7 +12,7 @@ cargo build --locked --manifest-path rust/Cargo.toml
 bash tools/verify-local-reliability.sh
 ```
 
-集成脚本使用临时目录和回环端口，结束时清理测试进程。它验证全屏终端关闭网页后接回原会话、WebSocket 看似在线却收不到数据时接回原会话、一次慢命令只进入 PTY 一次，以及 AI 流中断后重试和停止的状态。使用 Node.js 24 时，另可运行 `node --test tools/verify-ai-provider.ts`，用真实 Rust 服务和本地模拟接口检查消息格式、首字节前取消、错误处理和密钥保护。
+集成脚本使用临时目录和回环端口，结束时清理测试进程。它验证全屏终端关闭网页后接回原会话、WebSocket 看似在线却收不到数据时接回原会话、终端退出前送达最后的输出、一次慢命令只进入 PTY 一次，以及 AI 流中断后重试和停止的状态。使用 Node.js 24 时，另可运行 `node --test tools/verify-ai-provider.ts`，用真实 Rust 服务和本地模拟接口检查消息格式、首字节前取消、错误处理和密钥保护。
 
 服务器每 20 秒发一次浏览器能读取的心跳。前台页面长期收不到任何帧时尝试接回原 PTY，不会重发断线期间的键盘输入；旧版服务端未声明心跳时仍沿用原有重连行为。
 
@@ -38,6 +38,10 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 检查启动画面、中文输入、长回复、出流时切换标签、全屏界面内滚轮上下翻阅、调整窗口、关掉网页后接回同一会话、退出 TUI 回到 shell，以及 Ctrl+C。全屏 Pi 和 OpenCode 的鼠标与滚动由 TUI 自己接管，与普通 shell 的滚屏历史是两回事。生产包曾在 OpenCode 查询终端模式（DECRQM）时触发 xterm.js 解析异常，表现为程序还在运行但网页画面不再更新。构建目标保留 ES2021 语法以避开该问题；日常回归脚本也会对生产包验证这组查询。参见 [xterm.js #5800](https://github.com/xtermjs/xterm.js/issues/5800)。
 
 如果 NAS 上提示 `command not found`，先在 Web 终端里执行 `command -v pi` / `command -v opencode`。FPK 终端一般使用服务账号（通常是 root）及其 PATH，和个人 SSH / nvm 环境可能不同。必要时使用确切的可执行文件路径或明确设置该 shell 环境；不要把个人账号的凭据复制给服务账号。
+
+## 安装包校验
+
+本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.1.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
 
 ## 覆盖范围
 
