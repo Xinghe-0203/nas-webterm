@@ -8,14 +8,15 @@
 .ai-bubble {
   position: absolute;
   right: 16px;
-  bottom: 16px;
+  --dock-inset: max(16px, var(--terminal-overlay-bottom, 48px));
+  bottom: var(--dock-inset);
   z-index: 30;
   display: flex;
   flex-direction: column;
   width: clamp(320px, var(--bubble-w), 680px);
   max-width: calc(100% - 32px);
   height: clamp(340px, var(--bubble-h), 760px);
-  max-height: calc(100% - 32px);
+  max-height: max(0px, calc(100% - var(--dock-inset) - 16px));
   min-height: 0;
   border: 1px solid var(--bubble-line);
   border-radius: var(--r-xl);
@@ -46,12 +47,9 @@
 }
 
 .ai-launcher {
-  position: absolute;
-  right: 18px;
-  bottom: 18px;
-  z-index: 40;
-  width: 46px;
-  height: 46px;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   cursor: pointer;
@@ -1122,21 +1120,14 @@ html[data-theme="light"] .ai-step-editor {
   background: rgba(240, 92, 92, 0.12);
 }
 
-/* 窄屏：气泡变成贴底的整宽面板 */
+/* 窄屏：气泡尽量使用整宽，仍给终端末行留空 */
 @media (max-width: 720px) {
   .ai-bubble {
     right: 8px;
-    bottom: 8px;
     width: calc(100% - 16px);
     max-width: calc(100% - 16px);
     height: min(85%, var(--bubble-h));
-    max-height: calc(100% - 16px);
-  }
-  .ai-launcher {
-    right: 12px;
-    bottom: 12px;
-    width: 44px;
-    height: 44px;
+    max-height: max(0px, calc(100% - var(--dock-inset) - 8px));
   }
 }
 

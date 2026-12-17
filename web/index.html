@@ -86,12 +86,6 @@
           </div>
         </div>
         <!-- AI-ONLY-BEGIN -->
-        <!-- 右下角圆点入口：悬浮聊天窗默认关闭，点它才打开 -->
-        <button id="ai-launcher" class="ai-launcher" type="button"
-          title="打开 AI 助手（Ctrl+Alt+K）" aria-label="打开 AI 助手"
-          aria-controls="ai-dock" aria-expanded="false" data-ai-only>
-          <span class="ai-launcher-dot" aria-hidden="true"></span>
-        </button>
         <!-- 悬浮聊天窗内容由 web/src/ai/panel.ts 动态构建 -->
         <aside id="ai-dock" class="ai-bubble" hidden aria-label="AI 助手" data-ai-only></aside>
         <!-- AI-ONLY-END -->
@@ -110,6 +104,14 @@
         </div>
         <span id="clipboard-hint" class="clip-hint" role="status" hidden></span>
         <div class="status-right">
+          <!-- AI-ONLY-BEGIN -->
+          <!-- 底栏右侧圆点入口：悬浮聊天窗默认关闭，点它才打开 -->
+          <button id="ai-launcher" class="ai-launcher" type="button"
+            title="打开 AI 助手（Ctrl+Alt+K）" aria-label="打开 AI 助手"
+            aria-controls="ai-dock" aria-expanded="false" data-ai-only>
+            <span class="ai-launcher-dot" aria-hidden="true"></span>
+          </button>
+          <!-- AI-ONLY-END -->
           <button class="statuslink session-toggle" popovertarget="session-details" aria-label="会话详情" title="会话详情">
             <span id="stat-shell">—</span>
             <span id="stat-size">—</span>

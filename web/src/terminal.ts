@@ -381,6 +381,9 @@ export class TerminalSession {
     });
     this.ro = new ResizeObserver(() => this.refreshSize());
     this.ro.observe(container);
+    // 字体加载或切换渲染器可能改变屏幕像素尺寸，即使工作区自身未变。
+    const screen = term.element?.querySelector('.xterm-screen');
+    if (screen) this.ro.observe(screen);
 
     // 先按当前可用区域定好 PTY 尺寸，再交给解析器回放。
     this.refreshSize();
@@ -413,12 +416,30 @@ export class TerminalSession {
     } catch {
       return;
     }
+    this.refreshOverlayInset(term);
     const { cols, rows } = term;
     if (cols !== this.lastCols || rows !== this.lastRows) {
       this.lastCols = cols;
       this.lastRows = rows;
       this.sendResize(cols, rows);
       this.opts.onSize?.(cols, rows);
+    }
+  }
+
+  /** 浮层放在最后一个字符行上方，不牺牲一行 PTY 高度。 */
+  private refreshOverlayInset(term: Terminal): void {
+    const pane = term.element?.closest('.pane.active');
+    const workspace = pane?.closest('.workspace');
+    const app = workspace?.closest<HTMLElement>('#app');
+    const screen = term.element?.querySelector('.xterm-screen');
+    if (!workspace || !app || !screen || term.rows <= 0) return;
+    const rect = screen.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const lastRowTop = rect.bottom - rect.height / term.rows;
+    const bottom = Math.ceil(Math.max(0, workspace.getBoundingClientRect().bottom - lastRowTop) + 4);
+    const value = String(bottom) + 'px';
+    if (app.style.getPropertyValue('--terminal-overlay-bottom') !== value) {
+      app.style.setProperty('--terminal-overlay-bottom', value);
     }
   }
 

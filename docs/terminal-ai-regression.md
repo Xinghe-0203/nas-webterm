@@ -45,7 +45,7 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 
 ## 覆盖范围
 
-- Chromium：终端输出超过滚动历史上限，标签页隐藏以后继续输出再回来上翻，缩到很窄后恢复，跨块 UTF-8/控制序列、Shift+F3 与同字节的光标应答分别处理，以及全屏界面重连。可在启动回环测试服务后给 `tools/verify-reconnect-browser.mjs` 加 `--alt 1047`，另外覆盖 DEC 1047 备用屏模式。
+- Chromium：终端输出超过滚动历史上限，标签页隐藏以后继续输出再回来上翻，缩到很窄后恢复，跨块 UTF-8/控制序列、Shift+F3 与同字节的光标应答分别处理，以及全屏界面重连。最后一行的几何回归覆盖桌面、窄屏、多个像素比和大字号；普通版可对回环测试服务运行 `node tools/verify-terminal-bottom.mjs <URL> plain`。可在启动回环测试服务后给 `tools/verify-reconnect-browser.mjs` 加 `--alt 1047`，另外覆盖 DEC 1047 备用屏模式。
 - Rust 回放：重复切入备用屏幕时保留首次入口；无人连接时裁掉旧输出，也释放超出的缓冲容量。
 - AI 面板：流式思考、长 Markdown、命令卡在实时及历史状态展开和折叠；手动向上读时不跟随，回底后恢复跟随。
 - AI 模型与任务：DeepSeek Flash 的 `low`、`high`、`max` 和关闭思考；通用模型不会收到 DeepSeek 专属开关；慢命令、停止、丢失首个响应、断线回放和过期任务。

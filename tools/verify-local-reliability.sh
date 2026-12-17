@@ -78,3 +78,4 @@ timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 web/node_modules/.bin/esbuild web/tests/agent-transport.test.ts \
     --bundle --platform=node --format=esm --outfile="$LAB/agent-transport.test.mjs"
 node --test "$LAB/agent-transport.test.mjs"
+timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai
