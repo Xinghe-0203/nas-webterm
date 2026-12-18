@@ -24,15 +24,17 @@
 
 适用于 **fnOS 1.1.3100 及以上版本**。每个安装包都包含 x86_64 和 ARM64 两种架构，按功能选一个即可。
 
-| 版本 | 适合的场景 | v1.3.2 下载 | 校验 |
-| --- | --- | --- | --- |
-| **普通版** | 只用终端。安装包不包含 AI 模块 | [nas-webterm-1.3.2.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-1.3.2.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-1.3.2.fpk.sha256) |
-| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | [nas-webterm-ai-1.3.2.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-ai-1.3.2.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-ai-1.3.2.fpk.sha256) |
+源码版本以 `manifest` 为准；可安装的版本请以 [GitHub 最新发行版](https://github.com/Xinghe-0203/nas-webterm/releases/latest) 的附件为准。合并源码不会自动发布安装包。
+
+| 版本 | 适合的场景 | 在发行版附件中查找 |
+| --- | --- | --- |
+| **普通版** | 只用终端。安装包不包含 AI 模块 | `nas-webterm-<版本>.fpk` |
+| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | `nas-webterm-ai-<版本>.fpk` |
 
 > [!IMPORTANT]
 > 终端以 **root** 身份运行。请用 fnOS 管理员账号登录，并保持「严格校验管理员身份」开启。应用通过飞牛统一网关访问，安装版无需额外开放 TCP 端口。
 
-1. 下载上表中的 `.fpk` 文件，在飞牛桌面打开 **应用中心 → 我的应用 → 手动安装**。
+1. 从发行版下载对应的 `.fpk` 和同名 `.sha256` 文件，校验后在飞牛桌面打开 **应用中心 → 我的应用 → 手动安装**。
 2. 选择安装包，按向导完成安装。首次使用可保留默认设置。
 3. 点击桌面的 **Web 终端** 或 **Web 终端 AI**，输入 `pwd` 查看当前工作目录。
 
