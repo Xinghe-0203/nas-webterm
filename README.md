@@ -18,16 +18,16 @@
 
 ![Web 终端 AI 版在左侧运行 df -h，右侧按分区汇总磁盘使用率](docs/screenshots/ai-panel.png)
 
-<p align="center"><sub>v1.3.1 · AI 版演示 · 磁盘数据和模型回复均为示例</sub></p>
+<p align="center"><sub>v1.3.2 · AI 版演示 · 磁盘数据和模型回复均为示例</sub></p>
 
 ## 安装与升级
 
 适用于 **fnOS 1.1.3100 及以上版本**。每个安装包都包含 x86_64 和 ARM64 两种架构，按功能选一个即可。
 
-| 版本 | 适合的场景 | v1.3.1 下载 | 校验 |
+| 版本 | 适合的场景 | v1.3.2 下载 | 校验 |
 | --- | --- | --- | --- |
-| **普通版** | 只用终端。安装包不包含 AI 模块 | [nas-webterm-1.3.1.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-1.3.1.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-1.3.1.fpk.sha256) |
-| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | [nas-webterm-ai-1.3.1.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-ai-1.3.1.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-ai-1.3.1.fpk.sha256) |
+| **普通版** | 只用终端。安装包不包含 AI 模块 | [nas-webterm-1.3.2.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-1.3.2.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-1.3.2.fpk.sha256) |
+| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | [nas-webterm-ai-1.3.2.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-ai-1.3.2.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.2/nas-webterm-ai-1.3.2.fpk.sha256) |
 
 > [!IMPORTANT]
 > 终端以 **root** 身份运行。请用 fnOS 管理员账号登录，并保持「严格校验管理员身份」开启。应用通过飞牛统一网关访问，安装版无需额外开放 TCP 端口。
@@ -179,8 +179,8 @@ cargo test --locked --manifest-path rust/Cargo.toml
 cargo test --locked --manifest-path rust/Cargo.toml --no-default-features
 
 # 校验默认构建生成的双架构安装包
-bash tools/verify-fpk.sh dist/nas-webterm-1.3.1.fpk
-bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.1.fpk
+bash tools/verify-fpk.sh dist/nas-webterm-1.3.2.fpk
+bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.2.fpk
 ```
 
 不打安装包也能本地联调：
