@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Recheck a locally built FPK, then verify that two damaged copies are rejected.
+set -euo pipefail
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+package="${1:?usage: bash tools/verify-fpk-regression.sh <locally built FPK> [x86_64|aarch64|both]}"
+arch="${2:-both}"
+lab="$(mktemp -d)"
+trap 'rm -rf -- "$lab"' EXIT
+mkdir "$lab/archive" "$lab/ui-copy"
+
+make_archive() (
+    cd "$1"
+    shopt -s dotglob nullglob
+    tar -czf "$2" -- *
+)
+
+bash "$root/tools/verify-fpk.sh" "$package" "$arch" > "$lab/valid.log" 2>&1 ||
+    { cat "$lab/valid.log" >&2; exit 1; }
+echo 'PASS: intact package'
+
+tar -xzf "$package" -C "$lab/archive"
+cp "$lab/archive/manifest" "$lab/manifest.original"
+sed -i 's/^checksum[[:space:]]*=.*/checksum=00000000000000000000000000000000/' "$lab/archive/manifest"
+make_archive "$lab/archive" "$lab/bad-checksum.fpk"
+if bash "$root/tools/verify-fpk.sh" "$lab/bad-checksum.fpk" "$arch" > "$lab/checksum.log" 2>&1 ||
+    ! grep -Eq 'manifest checksum.*缺失或不匹配' "$lab/checksum.log"; then
+    cat "$lab/checksum.log" >&2
+    exit 1
+fi
+echo 'PASS: incorrect manifest checksum rejected'
+
+tar -xzf "$lab/archive/app.tgz" -C "$lab/ui-copy"
+rm "$lab/ui-copy/ui/index.html"
+make_archive "$lab/ui-copy" "$lab/archive/app.tgz"
+checksum="$(md5sum "$lab/archive/app.tgz" | awk '{ print $1 }')"
+sed "s/^checksum[[:space:]]*=.*/checksum=$checksum/" "$lab/manifest.original" > "$lab/archive/manifest"
+make_archive "$lab/archive" "$lab/missing-ui.fpk"
+if bash "$root/tools/verify-fpk.sh" "$lab/missing-ui.fpk" "$arch" > "$lab/ui.log" 2>&1 ||
+    ! grep -Eq 'ui/index.html 存在' "$lab/ui.log"; then
+    cat "$lab/ui.log" >&2
+    exit 1
+fi
+echo 'PASS: missing frontend entry rejected with a matching package checksum'

@@ -8,14 +8,15 @@
 .ai-bubble {
   position: absolute;
   right: 16px;
-  bottom: 16px;
+  --dock-inset: max(16px, var(--terminal-overlay-bottom, 48px));
+  bottom: var(--dock-inset);
   z-index: 30;
   display: flex;
   flex-direction: column;
   width: clamp(320px, var(--bubble-w), 680px);
   max-width: calc(100% - 32px);
   height: clamp(340px, var(--bubble-h), 760px);
-  max-height: calc(100% - 32px);
+  max-height: max(0px, calc(100% - var(--dock-inset) - 16px));
   min-height: 0;
   border: 1px solid var(--bubble-line);
   border-radius: var(--r-xl);
@@ -46,12 +47,9 @@
 }
 
 .ai-launcher {
-  position: absolute;
-  right: 18px;
-  bottom: 18px;
-  z-index: 40;
-  width: 46px;
-  height: 46px;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   cursor: pointer;
@@ -189,6 +187,9 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  /* 卡片标题的位移由面板补偿，不能再叠加浏览器对其它节点的锚定。 */
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
   /* 底部留出余量：最后一行不会被输入框边缘贴住 / 截断 */
   padding: 18px;
   display: flex;
@@ -227,16 +228,6 @@
 
 .ai-empty h2 { margin: 5px 0 13px; font-size: 20px; font-weight: 600; }
 .ai-empty p { margin: -8px 0 12px; line-height: 1.7; color: var(--muted); font-size: 14px; }
-.ai-empty .ai-suggestion {
-  display: flex;
-  justify-content: space-between;
-  width: 100%;
-  padding: 0 15px;
-  height: 43px;
-  border-radius: 14px;
-  font-size: 14px;
-}
-.ai-suggestion::after { content: "↗"; color: var(--faint); font: 17px var(--font-ui); }
 
 .ai-msg {
   display: flex;
@@ -479,13 +470,10 @@ html[data-theme="light"] .ai-md .md-code {
   margin: 0 0 0 8px;
   padding-left: 16px;
   border-left: 1px solid var(--glass-line-strong);
-  max-height: 260px;
-  overflow-y: auto;
   font-size: 13px;
   line-height: 1.7;
   color: var(--muted);
   white-space: pre-wrap;
-  scrollbar-width: thin;
 }
 
 .ai-step-purpose {
@@ -1132,21 +1120,14 @@ html[data-theme="light"] .ai-step-editor {
   background: rgba(240, 92, 92, 0.12);
 }
 
-/* 窄屏：气泡变成贴底的整宽面板 */
+/* 窄屏：气泡尽量使用整宽，仍给终端末行留空 */
 @media (max-width: 720px) {
   .ai-bubble {
     right: 8px;
-    bottom: 8px;
     width: calc(100% - 16px);
     max-width: calc(100% - 16px);
     height: min(85%, var(--bubble-h));
-    max-height: calc(100% - 16px);
-  }
-  .ai-launcher {
-    right: 12px;
-    bottom: 12px;
-    width: 44px;
-    height: 44px;
+    max-height: max(0px, calc(100% - var(--dock-inset) - 8px));
   }
 }
 

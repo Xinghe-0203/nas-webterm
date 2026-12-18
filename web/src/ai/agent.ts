@@ -7,7 +7,7 @@
  * 两者在视觉上彻底分开，不会再叠在一起。
  */
 
-import { AiPanel, type Answer, type PendingCommand, type StepView } from './panel';
+import { AiPanel, type PendingCommand, type StepView } from './panel';
 import { ToolFilter } from './tool-filter';
 import { getConversation, type Conversation } from './history';
 
@@ -56,6 +56,7 @@ export class AgentRunner {
   private busy = false;
   private abort: AbortController | null = null;
   private runId = '';
+  private activeSid = '';
   /** 本次消息的请求 id：同一条消息的所有重试共用一个值 */
   private requestId = '';
   /** 已经收到的最后一条事件序号：断线重连时带上，服务端补发漏掉的 */
@@ -97,6 +98,7 @@ export class AgentRunner {
 
   /** 忘掉当前会话但不清面板（删除记录时用）。 */
   forgetConversation(): void {
+    this.stop();
     this.historyRevision += 1;
     this.turns = [];
     this.steps.clear();
@@ -150,18 +152,27 @@ export class AgentRunner {
       this.abort.abort();
       this.abort = null;
     }
-    if (this.runId) {
-      // 通知服务端：这个任务可以停了。
-      // 不通知的话，服务端会以为客户端只是断线，还会在宽限期内继续等。
-      void this.decide(this.runId, 'stop');
-      this.runId = '';
+    if (this.runId || (this.busy && this.activeSid && this.requestId)) {
+      const target = this.runId
+        ? { runId: this.runId }
+        : { sid: this.activeSid, requestId: this.requestId };
+      // 即使初次请求尚未收到 runId，也只取消这条已发出的请求，而非整个标签页。
+      const requestId = this.requestId;
+      const revision = this.historyRevision;
+      void this.sendDecision({ ...target, decision: 'stop' }).then((ok) => {
+        if (!ok && !this.busy && this.requestId === requestId && this.historyRevision === revision) {
+          this.hooks.panel.addNotice('未收到服务端的停止确认，请查看任务状态。', 'error');
+        }
+      });
     }
+    this.activeSid = '';
+    this.runId = '';
     if (this.busy) {
       this.busy = false;
       for (const view of this.steps.values()) view.markStopped();
       this.steps.clear();
       this.hooks.panel.finish();
-      this.hooks.panel.addNotice('已停止。');
+      this.hooks.panel.addNotice('已请求停止。');
       this.hooks.onState?.('idle');
     }
   }
@@ -179,6 +190,7 @@ export class AgentRunner {
     }
 
     this.busy = true;
+    this.activeSid = sid;
     this.historyRevision += 1;
     this.acc = '';
     this.shown = '';
@@ -207,6 +219,7 @@ export class AgentRunner {
     // 不要预先造一个空的助手气泡：思考阶段会先插入「思考过程」卡片，
     // 空气泡会留下一个只有头像的空白消息。正文到达时 appendMarkdown 会懒创建。
     panel.setStatus('thinking');
+    let finishStatus: 'idle' | 'error' = 'idle';
 
     try {
       await this.streamWithRetry(sid, text, history, this.abort.signal);
@@ -217,17 +230,20 @@ export class AgentRunner {
         // 否则下一轮的上下文里会留下一条「没有人回答」的问题。
         const last = this.turns[this.turns.length - 1];
         if (last?.role === 'user' && last.content === text) this.turns.pop();
-        panel.finish('error');
+        finishStatus = 'error';
         panel.addNotice(`AI 请求失败：${err.message}`, 'error');
       }
     } finally {
       if (this.abort !== controller) return;
       this.busy = false;
       this.abort = null;
+      this.activeSid = '';
       this.runId = '';
       this.acc = '';
       this.shown = '';
-      panel.finish();
+      for (const view of this.steps.values()) view.markDone();
+      this.steps.clear();
+      panel.finish(finishStatus);
       this.hooks.onState?.('idle');
     }
   }
@@ -265,7 +281,7 @@ export class AgentRunner {
       err.name = res.status >= 400 && res.status < 500 ? 'HttpClientError' : 'HttpServerError';
       throw err;
     }
-    this.runId = res.headers.get('x-run-id') ?? '';
+    this.runId = res.headers.get('x-run-id') || this.runId;
     // 新会话由服务端分配 id，记下来供下一轮和「聊天记录」使用
     const conv = res.headers.get('x-conversation-id') ?? '';
     if (conv) {
@@ -282,53 +298,60 @@ export class AgentRunner {
     const decoder = new TextDecoder();
     let buf = '';
 
-    for (;;) {
-      const { value, done } = await reader.read();
-      signal.throwIfAborted();
-      if (done) throw new Error('事件流提前结束');
-      buf += decoder.decode(value, { stream: true });
-      let idx = buf.indexOf('\n\n');
-      while (idx >= 0) {
-        const block = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let blockSeq = 0;
-        for (const line of block.split('\n')) {
-          // `id: 12` 是事件序号：记住它，断线后能接着收
-          if (line.startsWith('id:')) {
-            const n = Number(line.slice(3).trim());
-            if (Number.isFinite(n)) blockSeq = n;
-            if (n > this.lastSeq) this.lastSeq = n;
-            continue;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) throw new Error('事件流提前结束');
+        buf += decoder.decode(value, { stream: true });
+        let idx = buf.indexOf('\n\n');
+        while (idx >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let blockSeq = 0;
+          for (const line of block.split('\n')) {
+            // `id: 12` 是事件序号：记住它，断线后能接着收
+            if (line.startsWith('id:')) {
+              const n = Number(line.slice(3).trim());
+              if (Number.isSafeInteger(n) && n > 0) blockSeq = n;
+              continue;
+            }
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            let ev: Record<string, unknown>;
+            try {
+              ev = JSON.parse(payload) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            // 重连补发的事件里，可能有我们已经渲染过的（断线瞬间刚好收到）：
+            // 序号小于等于已渲染位置的就跳过，否则同一段话会出现两遍。
+            if (blockSeq > 0 && blockSeq <= this.renderedSeq) continue;
+            if (blockSeq > 0) {
+              this.renderedSeq = blockSeq;
+              this.lastSeq = blockSeq;
+            }
+            // 已经收到 done 说明服务端已经收尾；后续再补发的 md（如果
+            // 兜底记忆提取阶段又产生事件）不能再渲染，否则重连时会把
+            // 整条回复再叠一遍。
+            if (this.sawDone && ev.type === 'md') continue;
+            await this.handleEvent(ev);
+            signal.throwIfAborted();
+            if (this.sawDone) {
+              // 任务已经真正结束：不用再挂在这个连接上等服务端收尾
+              // （done 之后还有几秒的兜底记忆提取，会让「发送」按钮
+              //  看起来一直转圈）。主动断开，界面立刻回到空闲。
+              return;
+            }
           }
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          let ev: Record<string, unknown>;
-          try {
-            ev = JSON.parse(payload) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          // 重连补发的事件里，可能有我们已经渲染过的（断线瞬间刚好收到）：
-          // 序号小于等于已渲染位置的就跳过，否则同一段话会出现两遍。
-          if (blockSeq > 0 && blockSeq <= this.renderedSeq) continue;
-          if (blockSeq > 0) this.renderedSeq = blockSeq;
-          // 已经收到 done 说明服务端已经收尾；后续再补发的 md（如果
-          // 兜底记忆提取阶段又产生事件）不能再渲染，否则重连时会把
-          // 整条回复再叠一遍。
-          if (this.sawDone && ev.type === 'md') continue;
-          await this.handleEvent(ev);
-          signal.throwIfAborted();
-          if (this.sawDone) {
-            // 任务已经真正结束：不用再挂在这个连接上等服务端收尾
-            // （done 之后还有几秒的兜底记忆提取，会让「发送」按钮
-            //  看起来一直转圈）。主动断开，界面立刻回到空闲。
-            await reader.cancel().catch(() => {});
-            return;
-          }
+          idx = buf.indexOf('\n\n');
         }
-        idx = buf.indexOf('\n\n');
       }
+    } finally {
+      // 解析错误或中止也要释放旧 SSE；不要让它占住服务端的订阅。
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
     }
   }
 
@@ -350,7 +373,10 @@ export class AgentRunner {
     const maxAttempts = 6;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        await this.stream_(sid, text, history, signal, attempt > 0);
+        signal.throwIfAborted();
+        // 响应头还没收到时，用同一个 requestId 重发原请求，服务端负责幂等；
+        // 已拿到 runId 后一律只重连，过期也不能悄悄重新执行。
+        await this.stream_(sid, text, history, signal, !!this.runId);
         return;
       } catch (e) {
         const err = e as Error;
@@ -442,8 +468,8 @@ export class AgentRunner {
       }
       const owner = this.abort;
       const runId = this.runId;
-      void answer.then(async (decided: Answer) => {
-        if (!owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
+      void answer.then(async (decided) => {
+        if (!decided || !owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
         const ok = await this.decide(runId, decided.decision, decided.command, step);
         if (this.abort !== owner || this.sawDone) return;
         if (!ok) {
@@ -500,21 +526,24 @@ export class AgentRunner {
       }
       const raw = this.shown || this.acc;
       panel.endAssistant();
-      for (const view of this.steps.values()) view.markDone();
       // 出错 / 被停止时可能一个字都没显示：不要往本地历史塞空回复
       if (raw.trim()) this.turns.push({ role: 'assistant', content: raw });
       return;
     }
   }
 
-  private async decide(runId: string, decision: string, command?: string, step?: number): Promise<boolean> {
-    if (!runId) return false;
+  private decide(runId: string, decision: string, command?: string, step?: number): Promise<boolean> {
+    if (!runId) return Promise.resolve(false);
+    return this.sendDecision({ runId, decision, command, step });
+  }
+
+  private async sendDecision(payload: { decision: string; runId?: string; sid?: string; requestId?: string; command?: string; step?: number }): Promise<boolean> {
     try {
       const response = await fetch(`${this.hooks.base}api/ai/agent/decide`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runId, decision, command, step }),
+        body: JSON.stringify(payload),
       });
       return response.ok;
     } catch {

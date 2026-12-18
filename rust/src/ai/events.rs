@@ -18,6 +18,7 @@
 //! 缓冲上限 [`MAX_BUFFERED_BYTES`] / [`MAX_BUFFERED_EVENTS`]：一次任务的
 //! 输出通常远小于这个数，超了就把最老的丢掉（宁可少看开头，也不能把内存吃满）。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -46,17 +47,21 @@ const SUB_CHANNEL_CAP: usize = 1024;
 /// 事件总线。
 pub struct EventBus {
     /// 已产生的事件：(序号, 内容)。序号从 1 开始。
-    buffer: Mutex<Vec<(u64, String)>>,
-    /// 缓冲里这些事件的总字节数（按字节封顶比按条数封顶更合理）
-    buffered_bytes: AtomicU64,
+    buffer: Mutex<ReplayBuffer>,
     /// 当前订阅者：(订阅 id, 通道)
     subs: Mutex<Vec<(u64, mpsc::Sender<(u64, String)>)>>,
     /// 订阅者数量（watch：让等待方能被唤醒）
     sub_count: watch::Sender<usize>,
     next_sub_id: AtomicU64,
-    next_seq: AtomicU64,
     /// 任务是否已经结束
     done: AtomicBool,
+}
+
+#[derive(Default)]
+struct ReplayBuffer {
+    events: VecDeque<(u64, String)>,
+    bytes: usize,
+    seq: u64,
 }
 
 impl Default for EventBus {
@@ -69,12 +74,10 @@ impl EventBus {
     pub fn new() -> Self {
         let (tx, _rx) = watch::channel(0usize);
         Self {
-            buffer: Mutex::new(Vec::new()),
-            buffered_bytes: AtomicU64::new(0),
+            buffer: Mutex::new(ReplayBuffer::default()),
             subs: Mutex::new(Vec::new()),
             sub_count: tx,
             next_sub_id: AtomicU64::new(0),
-            next_seq: AtomicU64::new(0),
             done: AtomicBool::new(false),
         }
     }
@@ -84,47 +87,26 @@ impl EventBus {
     /// 事件会被加上 SSE 的 `id:` 字段：客户端据此记住「收到第几条」，
     /// 断线重连时带着这个序号来，服务端把漏掉的补给它。
     pub fn publish(&self, frame: String) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // 分配序号、存入缓冲、推送按同一顺序完成。VecDeque 淘汰最老帧时
+        // 不再每次移动余下的数万帧。
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        buf.seq += 1;
+        let seq = buf.seq;
         let frame = with_sse_id(&frame, seq);
-        {
-            let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-            buf.push((seq, frame.clone()));
-            // 封顶：先按字节数丢最旧的，再兜一层条数上限
-            let mut bytes = self.buffered_bytes.load(Ordering::Relaxed) + frame.len() as u64;
-            let mut drop = 0usize;
-            while bytes > MAX_BUFFERED_BYTES as u64 && drop < buf.len() - 1 {
-                bytes -= buf[drop].1.len() as u64;
-                drop += 1;
-            }
-            let overflow = buf.len().saturating_sub(MAX_BUFFERED_EVENTS).max(drop);
-            if overflow > 0 {
-                // 0..drop 的字节数上面已经减过了；这里把 0..overflow 整段
-                // 从缓冲里移除，只对 drop..overflow 这段再扣一次字节数。
-                for (_, f) in buf.drain(0..overflow).skip(drop) {
-                    bytes = bytes.saturating_sub(f.len() as u64);
-                }
-            }
-            self.buffered_bytes.store(bytes, Ordering::Relaxed);
+        buf.bytes += frame.len();
+        buf.events.push_back((seq, frame.clone()));
+        while buf.bytes > MAX_BUFFERED_BYTES || buf.events.len() > MAX_BUFFERED_EVENTS {
+            let Some((_, removed)) = buf.events.pop_front() else { break };
+            buf.bytes -= removed.len();
         }
-        // 推给所有订阅者。通道满了就把这个订阅者踢掉：它已经跟不上了，
-        // 留着只会让它少看内容还不自知——不如断开，让它走重连续传补齐。
-        let (count, dropped) = {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            let before = subs.len();
-            subs.retain(|(_, tx)| {
-                // 注意：try_send 有副作用（真的往通道里塞一条），
-                // 不能放在会重复执行的判断里——这里 retain 每条只判一次。
-                if tx.is_closed() {
-                    return false;
-                }
-                tx.try_send((seq, frame.clone())).is_ok()
-            });
-            (subs.len(), subs.len() != before)
-        };
-        if dropped {
-            // 订阅数变了要通知等待者，否则 agent 会以为「还有人看」，
-            // 一直等下去（宽限期永远不开始）。
-            let _ = self.sub_count.send_replace(count);
+
+        // 订阅计数必须与列表在同一把锁内更新；锁外通知可能被并发重连
+        // 覆盖为旧值，让等待断开的任务一直休眠或反复空转。
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let before = subs.len();
+        subs.retain(|(_, tx)| !tx.is_closed() && tx.try_send((seq, frame.clone())).is_ok());
+        if subs.len() != before {
+            self.sub_count.send_replace(subs.len());
         }
         seq
     }
@@ -140,47 +122,42 @@ impl EventBus {
             drop(tx);
             return (id, rx);
         }
-        let count = {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            // 拿到锁之后再确认一次：mark_done 先置 done、再清空订阅表，
-            // 如果它刚好在两次检查之间完成，这里就能发现，不会留下一个
-            // 永远等不到新事件、也不会被关闭的订阅。
-            if self.done.load(Ordering::SeqCst) {
-                drop(tx);
-                return (id, rx);
-            }
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.done.load(Ordering::SeqCst) {
             subs.retain(|(_, t)| !t.is_closed());
             subs.push((id, tx));
-            subs.len()
-        };
-        let _ = self.sub_count.send_replace(count);
+            self.sub_count.send_replace(subs.len());
+        }
         (id, rx)
     }
 
     /// 取消订阅。
     pub fn unsubscribe(&self, id: u64) {
-        let count = {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            subs.retain(|(i, _)| *i != id);
-            subs.len()
-        };
-        let _ = self.sub_count.send_replace(count);
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|(i, _)| *i != id);
+        self.sub_count.send_replace(subs.len());
     }
 
     /// 当前有没有客户端在看。
     pub fn has_subscribers(&self) -> bool {
         let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = subs.len();
         subs.retain(|(_, t)| !t.is_closed());
+        if subs.len() != previous {
+            self.sub_count.send_replace(subs.len());
+        }
         !subs.is_empty()
     }
 
-    /// 补发序号大于 `seq` 的事件（客户端断线期间漏掉的那些）。
-    pub fn replay_since(&self, seq: u64) -> Vec<(u64, String)> {
+    /// 必须从下一帧开始连续补发；游标超前或缓冲已被裁掉时不能拼接残缺的
+    /// 命令卡片、输出或审批状态。调用方应提示重新打开历史，绝不重新执行。
+    pub fn replay_since(&self, seq: u64) -> Option<Vec<(u64, String)>> {
         let buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        buf.iter()
-            .filter(|(s, _)| *s > seq)
-            .cloned()
-            .collect()
+        let oldest_cursor = buf.seq - buf.events.len() as u64;
+        if seq < oldest_cursor || seq > buf.seq {
+            return None;
+        }
+        Some(buf.events.iter().skip((seq - oldest_cursor) as usize).cloned().collect())
     }
 
     /// 等到「一个订阅者都没有」为止。
@@ -201,13 +178,11 @@ impl EventBus {
     /// 任务结束：关闭所有订阅通道，客户端的流自然收尾。
     pub fn mark_done(&self) {
         self.done.store(true, Ordering::SeqCst);
-        let count = {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            subs.clear();
-            subs.len()
-        };
-        let _ = self.sub_count.send_replace(count);
-    }}
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.clear();
+        self.sub_count.send_replace(0);
+    }
+}
 
 /// 客户端掉线后的宽限计时器。
 ///
@@ -281,11 +256,11 @@ mod tests {
         bus.publish("b".to_string());
         // 从 0 开始补发：全部
         let texts = |v: Vec<(u64, String)>| v.into_iter().map(|(_, f)| f).collect::<Vec<_>>();
-        assert_eq!(texts(bus.replay_since(0)), vec!["a", "b"]);
+        assert_eq!(texts(bus.replay_since(0).unwrap()), vec!["a", "b"]);
         // 从 1 开始：只剩第二条
-        assert_eq!(texts(bus.replay_since(1)), vec!["b"]);
+        assert_eq!(texts(bus.replay_since(1).unwrap()), vec!["b"]);
         // 已经是最新的：没有要补的
-        assert!(bus.replay_since(2).is_empty());
+        assert!(bus.replay_since(2).unwrap().is_empty());
     }
 
     #[test]
@@ -303,7 +278,7 @@ mod tests {
     fn published_event_carries_sse_id() {
         let bus = EventBus::new();
         bus.publish("data: {\"type\":\"md\"}\n\n".to_string());
-        let (seq, frame) = bus.replay_since(0).into_iter().next().unwrap();
+        let (seq, frame) = bus.replay_since(0).unwrap().into_iter().next().unwrap();
         assert_eq!(seq, 1);
         assert!(frame.starts_with("id: 1\n"));
         assert!(frame.contains("data: {"));
@@ -366,12 +341,36 @@ mod tests {
         for _ in 0..100 {
             bus.publish(format!("data: {{\"t\":\"{}\"}}\n\n", payload));
         }
-        let buf = bus.replay_since(0);
-        assert!(buf.len() < 100, "应该丢掉最老的: {}", buf.len());
+        assert!(bus.replay_since(0).is_none(), "不应静默补发缺头的快照");
+        let buf = bus.replay_since(50).unwrap();
+        assert_eq!(buf.len(), 50);
+        assert_eq!(buf[0].0, 51);
         // 最后一条一定在
         assert_eq!(buf.last().unwrap().0, 100);
         // 序号仍然连续可用（客户端带最新序号接回时不会漏）
-        assert!(bus.replay_since(buf.last().unwrap().0).is_empty());
+        assert!(bus.replay_since(buf.last().unwrap().0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_rejects_future_and_evicted_cursors() {
+        let bus = EventBus::new();
+        assert!(bus.replay_since(1).is_none());
+        bus.publish("a".repeat(MAX_BUFFERED_BYTES + 1));
+        assert!(bus.replay_since(0).is_none());
+        assert!(bus.replay_since(1).unwrap().is_empty());
+        bus.publish("b".into());
+        assert_eq!(bus.replay_since(1).unwrap(), vec![(2, "b".into())]);
+    }
+
+    #[tokio::test]
+    async fn subscriber_pruning_notifies_waiters() {
+        let bus = EventBus::new();
+        let (_, rx) = bus.subscribe();
+        drop(rx);
+        assert!(!bus.has_subscribers());
+        tokio::time::timeout(Duration::from_millis(200), bus.wait_no_subscribers())
+            .await
+            .expect("移除掉线订阅后计数应同步归零");
     }
 
     #[test]

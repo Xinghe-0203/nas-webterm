@@ -7,7 +7,7 @@
 
 import { AiPanel } from './panel';
 import { AgentRunner } from './agent';
-import type { AiPublicConfig } from './config';
+import { reasoningOptions, type AiPublicConfig } from './config';
 import type { AiBridge } from './bridge';
 import {
   clearConversations,
@@ -37,6 +37,7 @@ export interface AiBridgeDeps {
 export class AiBridgeImpl implements AiBridge {
   readonly enabled = true;
   private historyRequest = 0;
+  private openingConversation = '';
   private listRequest = 0;
   private memoryRequest = 0;
 
@@ -187,7 +188,7 @@ export class AiBridgeImpl implements AiBridge {
     const el = this.deps.historyEl;
     if (!el || el.dataset.bound === '1') return;
     el.dataset.bound = '1';
-    el.addEventListener('cancel', () => { this.historyRequest += 1; });
+    el.addEventListener('cancel', () => { this.invalidateHistoryDetail(); });
     document.getElementById('ai-history-close')?.addEventListener('click', () => {
       this.closeHistory();
     });
@@ -217,8 +218,13 @@ export class AiBridgeImpl implements AiBridge {
     });
   }
 
-  private closeHistory(): void {
+  private invalidateHistoryDetail(): void {
     this.historyRequest += 1;
+    this.openingConversation = '';
+  }
+
+  private closeHistory(): void {
+    this.invalidateHistoryDetail();
     const el = this.deps.historyEl;
     if (!el) return;
     if (typeof el.close === 'function') el.close();
@@ -292,6 +298,7 @@ export class AiBridgeImpl implements AiBridge {
       del.disabled = true;
       const ok = await deleteConversation(this.deps.base, item.id);
       if (ok) {
+        if (this.openingConversation === item.id) this.invalidateHistoryDetail();
         if (this.runner?.conversationId === item.id) {
           // 删掉的是当前正在聊的 → 面板一起清掉，避免继续往一条不存在的记录里写
           this.runner.forgetConversation();
@@ -311,8 +318,10 @@ export class AiBridgeImpl implements AiBridge {
   /** 打开某条历史会话：回显到面板，并把会话 id 设为当前会话。 */
   private async openConversation(id: string): Promise<void> {
     const request = ++this.historyRequest;
+    this.openingConversation = id;
     const conv = await getConversation(this.deps.base, id);
     if (request !== this.historyRequest) return;
+    this.openingConversation = '';
     if (!conv) {
       const statusEl = document.getElementById('ai-history-status');
       if (statusEl) {
@@ -345,6 +354,7 @@ export class AiBridgeImpl implements AiBridge {
       }
       return;
     }
+    this.invalidateHistoryDetail();
     this.runner?.forgetConversation();
     this.panel.reset();
     this.panel.addNotice('聊天记录已清空。');
@@ -385,6 +395,10 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    for (const id of ['ai-cfg-model', 'ai-cfg-base']) {
+      document.getElementById(id)?.addEventListener('input', () => this.refreshReasoning());
+    }
+    document.getElementById('ai-cfg-effort')?.addEventListener('change', () => this.refreshReasoning());
     const form = document.getElementById('ai-settings-form') as HTMLFormElement | null;
     form?.addEventListener('invalid', (event) => {
       const group = (event.target as HTMLElement).closest('details');
@@ -545,6 +559,25 @@ export class AiBridgeImpl implements AiBridge {
     }
   }
 
+  private refreshReasoning(saved?: string): void {
+    const model = (document.getElementById('ai-cfg-model') as HTMLInputElement).value.trim();
+    const base = (document.getElementById('ai-cfg-base') as HTMLInputElement).value.trim();
+    const select = document.getElementById('ai-cfg-effort') as HTMLSelectElement;
+    const temperature = document.getElementById('ai-cfg-temp') as HTMLInputElement;
+    const { choices, value, ignoreTemperature } = reasoningOptions(model, saved ?? select.value);
+    const profile = choices.map(([id]) => id).join(',');
+    if (select.dataset.profile !== profile) {
+      select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+      select.dataset.profile = profile;
+    }
+    select.value = value;
+    temperature.disabled = ignoreTemperature;
+    document.getElementById('ai-cfg-temp-hint')!.hidden = !ignoreTemperature;
+    document.getElementById('ai-cfg-model-hint')!.hidden = !(
+      /^https?:\/\/api\.deepseek\.com(?:\/|$)/i.test(base) && /^deepseek-(chat|reasoner)$/i.test(model)
+    );
+  }
+
   /** 填表（打开设置窗时调用）。 */
   private async fillAiSettings(): Promise<void> {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -562,7 +595,7 @@ export class AiBridgeImpl implements AiBridge {
       : 'sk-…';
     ($('ai-cfg-model') as HTMLInputElement).value = cfg.model;
     ($('ai-cfg-temp') as HTMLInputElement).value = String(cfg.temperature);
-    ($('ai-cfg-effort') as HTMLSelectElement).value = cfg.reasoningEffort ?? '';
+    this.refreshReasoning(cfg.reasoningEffort ?? '');
     ($('ai-cfg-tokens') as HTMLInputElement).value = String(cfg.maxTokens);
     ($('ai-cfg-context') as HTMLInputElement).checked = cfg.includeContext;
     ($('ai-cfg-stream') as HTMLInputElement).checked = cfg.stream;
@@ -573,7 +606,7 @@ export class AiBridgeImpl implements AiBridge {
     const hint = $('ai-cfg-key-hint');
     $('ai-cfg-clear-key').hidden = !cfg.hasKey;
     hint.textContent = cfg.hasKey
-      ? `当前 Key：${cfg.keyMask}（保存在服务端）`
+      ? `当前 Key：${cfg.keyMask}。更换接口地址时需重新填写。`
       : '保存在服务端，不会回传到浏览器';
     const status = $('ai-cfg-status');
     status.textContent = '';

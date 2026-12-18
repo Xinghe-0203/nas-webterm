@@ -13,7 +13,9 @@
 //!
 //! 写盘规则与长期记忆一致：先写 `.tmp` 再 rename（原子替换），权限 0600。
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,13 +123,81 @@ pub struct ConversationSummary {
     pub preview: String,
 }
 
+/// 同一份记录只编码一次。未改动的会话在写盘时直接复用原有字节，
+/// 整个缓存和磁盘使用相同的字节/条数上限，避免重启后列表突然变短。
+struct CachedConversation {
+    record: Conversation,
+    encoded: Vec<u8>,
+}
+
+impl std::ops::Deref for CachedConversation {
+    type Target = Conversation;
+
+    fn deref(&self) -> &Conversation {
+        &self.record
+    }
+}
+
+impl CachedConversation {
+    fn encode(mut record: Conversation) -> std::io::Result<Arc<Self>> {
+        let excess = record.turns.len().saturating_sub(MAX_TURNS);
+        record.turns.drain(..excess);
+        let mut encoded = serde_json::to_vec(&record)?;
+        // 原本“至少保留一条会话”的逻辑使超大单个会话完全绕过文件上限。
+        // 只在超限时计算要裁掉的旧轮次，每个被裁掉的轮次最多再编码一次。
+        if encoded.len() + 2 > MAX_FILE_BYTES {
+            let mut remaining = encoded.len() + 2;
+            let mut drop_turns = 0;
+            for turn in record.turns.iter().take(record.turns.len().saturating_sub(1)) {
+                remaining -= serde_json::to_vec(turn)?.len() + 1;
+                drop_turns += 1;
+                if remaining <= MAX_FILE_BYTES {
+                    break;
+                }
+            }
+            record.turns.drain(..drop_turns);
+            if remaining > MAX_FILE_BYTES {
+                // 最新的单轮也放不下时，保留有明确标记的纯文本摘录。
+                // 不截断命令卡片，避免把不完整的命令当成实际执行内容。
+                if let Some(turn) = record.turns.last_mut() {
+                    turn.user = turn.user.chars().take(2048).collect();
+                    turn.assistant = format!(
+                        "（本轮过长，历史仅保留文字摘录，不含完整命令或思考详情。）\n{}",
+                        turn.assistant.chars().take(16384).collect::<String>()
+                    );
+                    turn.blocks = vec![HistoryBlock::Text { text: turn.assistant.clone() }];
+                }
+            }
+            encoded = serde_json::to_vec(&record)?;
+            if encoded.len() + 2 > MAX_FILE_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "聊天记录元数据超限"));
+            }
+        }
+        Ok(Arc::new(Self { record, encoded }))
+    }
+}
+
+fn trim_cache(records: &mut Vec<Arc<CachedConversation>>) {
+    let mut size = 2; // []
+    let mut retained = 0;
+    for item in records.iter().rev().take(MAX_CONVERSATIONS) {
+        size += item.encoded.len() + usize::from(retained > 0);
+        if size > MAX_FILE_BYTES {
+            break;
+        }
+        retained += 1;
+    }
+    records.drain(..records.len() - retained);
+}
+
 /// 聊天记录存储。
 pub struct ChatHistory {
     /// 空路径 = 只在内存里保存（没配 --ai-config 的开发模式）。
     path: PathBuf,
-    cache: Mutex<Vec<Arc<Conversation>>>,
-    // Serializes mutations and atomic file replacement; also tracks clear generations.
-    writer: Mutex<u64>,
+    cache: Mutex<Vec<Arc<CachedConversation>>>,
+    /// 仅串行化修改；读取、新任务的代际校验均不等磁盘。
+    writer: Mutex<()>,
+    generation: AtomicU64,
 }
 
 impl ChatHistory {
@@ -187,10 +257,21 @@ impl ChatHistory {
                 }
             }
         }
+        let mut records = conversations.into_iter().filter_map(|record| {
+            match CachedConversation::encode(record) {
+                Ok(cached) => Some(cached),
+                Err(e) => {
+                    crate::log_warn!("聊天记录无法载入: {}", e);
+                    None
+                }
+            }
+        }).collect();
+        trim_cache(&mut records);
         let store = Self {
             path,
-            cache: Mutex::new(conversations.into_iter().map(Arc::new).collect()),
-            writer: Mutex::new(0),
+            cache: Mutex::new(records),
+            writer: Mutex::new(()),
+            generation: AtomicU64::new(0),
         };
         if cleaned > 0 {
             crate::log_info!("已清理 {} 条聊天记录里的协议标签碎片", cleaned);
@@ -222,11 +303,16 @@ impl ChatHistory {
             .collect()
     }
 
+    /// 续聊校验不复制整份历史（包括思考、命令和输出）。
+    pub fn contains(&self, id: &str) -> bool {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.id == id)
+    }
+
     /// 取一个会话的完整内容。
     pub fn get(&self, id: &str) -> Option<Conversation> {
         let entry = self.cache.lock().unwrap_or_else(|e| e.into_inner())
             .iter().find(|c| c.id == id).cloned()?;
-        Some((*entry).clone())
+        Some(entry.record.clone())
     }
 
     /// 删除一个会话。
@@ -246,18 +332,18 @@ impl ChatHistory {
 
     /// 清空全部会话。
     pub fn clear(&self) {
-        let mut generation = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        *generation += 1;
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
         guard.clear();
         let snapshot = guard.clone();
         drop(guard);
         self.save(&snapshot);
     }
 
-    /// 追加一轮对话。`id` 不存在时就用这个 id 新建会话。
+    /// 清空聊天记录时改变代际，使清空之前的在途请求不再被保存。
     pub fn generation(&self) -> u64 {
-        *self.writer.lock().unwrap_or_else(|e| e.into_inner())
+        self.generation.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -266,43 +352,38 @@ impl ChatHistory {
     }
 
     pub fn finish_turn(&self, id: &str, turn: HistoryTurn, generation: u64, existing: bool) {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if *writer != generation { return; }
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != generation {
+            return;
+        }
+        // 快照只复制 Arc；更新、编码和 I/O 都不持有读者使用的缓存锁。
+        let mut snapshot = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let now = now_millis();
-        // 先把这个会话从原位摘掉，再追加到末尾 —— Vec 的顺序即「最近更新」顺序。
-        let mut pos = guard.iter().position(|c| c.id == id);
-        match pos.take() {
-            Some(i) => {
-                let mut entry = guard.remove(i);
-                let c = Arc::make_mut(&mut entry);
-                if c.title.is_empty() {
-                    c.title = title_of(&turn.user);
-                }
-                c.updated_at = now;
-                c.turns.push(turn);
-                while c.turns.len() > MAX_TURNS {
-                    c.turns.remove(0);
-                }
-                guard.push(entry);
-            }
-            None => {
-                if existing { return; }
-                guard.push(Arc::new(Conversation {
-                    id: id.to_string(),
-                    title: title_of(&turn.user),
-                    created_at: now,
-                    updated_at: now,
-                    turns: vec![turn],
-                }));
+        let mut record = match snapshot.iter().position(|c| c.id == id) {
+            Some(i) => snapshot.remove(i).record.clone(),
+            None if existing => return, // 续聊已被删除，不能复活。
+            None => Conversation {
+                id: id.to_owned(),
+                title: String::new(),
+                created_at: now,
+                updated_at: now,
+                turns: Vec::new(),
+            },
+        };
+        if record.title.is_empty() {
+            record.title = title_of(&turn.user);
+        }
+        record.updated_at = now;
+        record.turns.push(turn);
+        match CachedConversation::encode(record) {
+            Ok(cached) => snapshot.push(cached),
+            Err(e) => {
+                crate::log_warn!("更新聊天记录失败: {}", e);
+                return;
             }
         }
-        // 只保留最近的会话（最旧的在最前面）
-        while guard.len() > MAX_CONVERSATIONS {
-            guard.remove(0);
-        }
-        let snapshot = guard.clone();
-        drop(guard);
+        trim_cache(&mut snapshot);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
         self.save(&snapshot);
     }
 
@@ -334,46 +415,46 @@ impl ChatHistory {
         out
     }
 
-    /// 原子写盘。调用方必须已经拿到锁。
-    fn save(&self, conversations: &[Arc<Conversation>]) {
+    /// 调用方持有写锁。分段写入，不再将所有记录拼成额外的大字符串。
+    fn save(&self, conversations: &[Arc<CachedConversation>]) {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        if let Some(dir) = self.path.parent() {
-            if !dir.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    crate::log_warn!("创建聊天记录目录失败: {}", e);
-                    return;
-                }
-            }
-        }
-        // Count each encoded record once, retaining a suffix under the byte limit.
-        let mut chunks = Vec::new();
-        let mut bytes = 2;
-        for conversation in conversations.iter().rev() {
-            let raw = match serde_json::to_string(conversation.as_ref()) {
-                Ok(raw) => raw,
-                Err(e) => { crate::log_warn!("序列化聊天记录失败: {}", e); return; }
-            };
-            bytes += raw.len() + usize::from(!chunks.is_empty());
-            if bytes > MAX_FILE_BYTES && !chunks.is_empty() { break; }
-            chunks.push(raw);
-        }
-        chunks.reverse();
-        let raw = format!("[{}]", chunks.join(","));
-        let tmp = self.path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, raw.as_bytes()) {
-            crate::log_warn!("写入聊天记录失败: {}", e);
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+        if let Err(e) = self.write_snapshot(conversations) {
             crate::log_warn!("保存聊天记录失败: {}", e);
         }
+    }
+
+    fn write_snapshot(&self, conversations: &[Arc<CachedConversation>]) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_file_name(format!("{}.tmp", new_id(".ai-history")?));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = BufWriter::new(options.open(&tmp)?);
+        let result = (|| {
+            out.write_all(b"[")?;
+            for (index, conversation) in conversations.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(&conversation.encoded)?;
+            }
+            out.write_all(b"]")?;
+            out.flush()?;
+            drop(out);
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -382,18 +463,13 @@ pub fn history_path_for(config_path: &Path) -> PathBuf {
     config_path.with_file_name("ai-history.json")
 }
 
-/// 生成一个新的会话 id。
-pub fn new_conversation_id() -> String {
-    format!("conv-{}", random_hex(12))
-}
-
-fn random_hex(len: usize) -> String {
+/// 不允许熵源故障时用全零 id 复用聊天记录或任务审批。
+pub(super) fn new_id(prefix: &str) -> std::io::Result<String> {
     use std::io::Read;
-    let mut buf = vec![0u8; len];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{:02x}", b)).collect()
+    let mut buf = [0u8; 12];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    let hex: String = buf.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(format!("{prefix}-{hex}"))
 }
 
 /// 当前时间（unix 毫秒）。
@@ -601,6 +677,45 @@ mod tests {
             assert!(!text.contains("<execute"));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disk_and_cache_share_the_byte_cap_even_for_one_conversation() {
+        let path = tmp_path("cap");
+        let store = ChatHistory::load(Some(path.clone()));
+        // 一轮正文在模型上下文和回放中各出现一次，两个这样的轮次放不下。
+        let text = "a".repeat(MAX_FILE_BYTES / 4);
+        store.append_turn("old", turn("old", &text));
+        store.append_turn("new", turn("first", &text));
+        assert!(!store.contains("old"));
+        store.append_turn("new", turn("latest", &text));
+        let record = store.get("new").unwrap();
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(record.turns[0].user, "latest");
+        assert_eq!(record.turns[0].assistant, text);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(metadata.len() <= MAX_FILE_BYTES as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        let restored = ChatHistory::load(Some(path));
+        assert!(!restored.contains("old"));
+        assert_eq!(restored.get("new").unwrap().turns.len(), 1);
+    }
+
+    #[test]
+    fn oversized_single_turn_becomes_a_marked_utf8_excerpt() {
+        let path = tmp_path("excerpt");
+        let store = ChatHistory::load(Some(path.clone()));
+        store.append_turn("huge", turn("问题", &"界".repeat(MAX_FILE_BYTES / 6 + 1)));
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES as u64);
+        let turn = store.get("huge").unwrap().turns.pop().unwrap();
+        assert!(turn.assistant.contains("摘录"));
+        assert!(turn.assistant.ends_with('界'));
+        let restored = ChatHistory::load(Some(path));
+        assert_eq!(restored.get("huge").unwrap().turns[0].assistant, turn.assistant);
     }
 
     #[test]

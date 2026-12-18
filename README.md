@@ -18,21 +18,23 @@
 
 ![Web 终端 AI 版在左侧运行 df -h，右侧按分区汇总磁盘使用率](docs/screenshots/ai-panel.png)
 
-<p align="center"><sub>v1.3.1 · AI 版演示 · 磁盘数据和模型回复均为示例</sub></p>
+<p align="center"><sub>v1.3.2 · AI 版演示 · 磁盘数据和模型回复均为示例</sub></p>
 
 ## 安装与升级
 
 适用于 **fnOS 1.1.3100 及以上版本**。每个安装包都包含 x86_64 和 ARM64 两种架构，按功能选一个即可。
 
-| 版本 | 适合的场景 | v1.3.1 下载 | 校验 |
-| --- | --- | --- | --- |
-| **普通版** | 只用终端。安装包不包含 AI 模块 | [nas-webterm-1.3.1.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-1.3.1.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-1.3.1.fpk.sha256) |
-| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | [nas-webterm-ai-1.3.1.fpk](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-ai-1.3.1.fpk) | [SHA-256](https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.1/nas-webterm-ai-1.3.1.fpk.sha256) |
+源码版本以 `manifest` 为准；可安装的版本请以 [GitHub 最新发行版](https://github.com/Xinghe-0203/nas-webterm/releases/latest) 的附件为准。合并源码不会自动发布安装包。
+
+| 版本 | 适合的场景 | 在发行版附件中查找 |
+| --- | --- | --- |
+| **普通版** | 只用终端。安装包不包含 AI 模块 | `nas-webterm-<版本>.fpk` |
+| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | `nas-webterm-ai-<版本>.fpk` |
 
 > [!IMPORTANT]
 > 终端以 **root** 身份运行。请用 fnOS 管理员账号登录，并保持「严格校验管理员身份」开启。应用通过飞牛统一网关访问，安装版无需额外开放 TCP 端口。
 
-1. 下载上表中的 `.fpk` 文件，在飞牛桌面打开 **应用中心 → 我的应用 → 手动安装**。
+1. 从发行版下载对应的 `.fpk` 和同名 `.sha256` 文件，校验后在飞牛桌面打开 **应用中心 → 我的应用 → 手动安装**。
 2. 选择安装包，按向导完成安装。首次使用可保留默认设置。
 3. 点击桌面的 **Web 终端** 或 **Web 终端 AI**，输入 `pwd` 查看当前工作目录。
 
@@ -81,7 +83,7 @@
 > [!WARNING]
 > AI 可以操作当前终端。安装软件、启停服务和部分 Docker 命令可能自动执行。系统识别到删除、覆盖文件等操作时会请求确认。使用前请确认当前会话和工作目录，审批时核对完整命令。
 
-1. 点击右下角的黑白圆点，选择 **打开设置**，或按 `Ctrl+Alt+A`。
+1. 点击底栏右侧的黑白圆点，选择 **打开设置**，或按 `Ctrl+Alt+A`。
 2. 开启 **启用 AI 助手**，填写服务商提供的接口地址、API Key 和模型名。接口地址末尾的 `/chat/completions` 由应用补齐。
 3. 点击 **测试连接**，成功后保存。想更换模型时，点击输入框下方的模型名即可回到设置。
 
@@ -100,9 +102,9 @@
 
 ### 试一次磁盘检查
 
-在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」，或点击「查看磁盘空间」填入草稿。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
+在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
 
-点击「已执行」可核对完整命令和原始输出。模型提供思考过程时，也可以展开查看。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
+点击「已执行」可核对完整命令和原始输出。模型提供思考过程时，也可以展开查看。查看之前的内容时，面板不会强行跳回最新输出。DeepSeek Flash 可关闭思考，或使用低、高、最大挡；具体接口行为见 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
 
 ## 设置与数据
 
@@ -179,11 +181,22 @@ cargo test --locked --manifest-path rust/Cargo.toml
 cargo test --locked --manifest-path rust/Cargo.toml --no-default-features
 
 # 校验默认构建生成的双架构安装包
-bash tools/verify-fpk.sh dist/nas-webterm-1.3.1.fpk
-bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.1.fpk
+bash tools/verify-fpk.sh dist/nas-webterm-1.3.2.fpk
+bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.2.fpk
 ```
 
-完整构建后运行 `bash tools/dev.sh`，打开 `http://127.0.0.1:18086/app/nas-webterm/`。开发服务关闭了飞牛管理员校验，请仅在本机使用。
+不打安装包也能本地联调：
+
+```bash
+cargo build --locked --manifest-path rust/Cargo.toml
+npm --prefix web ci
+npm --prefix web run build -- --mode ai
+bash tools/dev.sh
+```
+
+打开 `http://127.0.0.1:18086/app/nas-webterm/`。普通版分别使用 Rust 的 `--no-default-features` 和前端的 `--mode plain`。开发服务口仅绑定回环，因为它不经过飞牛管理员校验。AI 联调建议使用 `tools/mock-ai.mjs` 在本机模拟模型，不需要真实密钥。Chromium 可用时，运行 `bash tools/verify-local-reliability.sh` 可用临时目录、本地模拟模型和独立回环端口测试全屏终端重连、慢命令等待及 AI 流重试，不需要 OpenCode 或真实 API Key。
+
+应用源文件及页面构建逻辑使用 TypeScript；浏览器运行的 JS 是构建产物，不需要修改。保留的 `.mjs` 主要是独立测试和维护命令。
 
 | 路径 | 内容 |
 | --- | --- |

@@ -9,7 +9,21 @@ interface FnConfig {
   displayName?: string;
 }
 
-const fn = (window as unknown as { __FN__?: FnConfig }).__FN__ ?? {};
+declare global {
+  interface Window {
+    __FN__?: FnConfig;
+  }
+}
+
+// 服务端只注入 HTML 数据，不拼接可执行脚本。保持原有网关配置接口。
+const { fnBase, fnVersion, fnAppName, fnDisplayName } = document.documentElement.dataset;
+const fn: FnConfig = window.__FN__ ??= {
+  base: fnBase,
+  baseRaw: fnBase,
+  version: fnVersion,
+  appName: fnAppName,
+  displayName: fnDisplayName,
+};
 
 /** 网关前缀由服务端注入；本地开发时退回相对路径。 */
 function resolveBase(): string {
@@ -18,20 +32,5 @@ function resolveBase(): string {
   return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
-async function boot(): Promise<void> {
-  const base = resolveBase();
-  let startupCommand = '';
-  try {
-    const res = await fetch(`${base}api/config`, { credentials: 'same-origin' });
-    const json = await res.json();
-    if (json?.ok) {
-      startupCommand = String(json.data?.startupCommand ?? '');
-    }
-  } catch {
-    /* 配置拉取失败不阻塞终端 */
-  }
-  const app = new App({ base, fontSize: 14, startupCommand });
-  app.start();
-}
-
-void boot();
+// 配置与会话列表由 App 并行读取，首屏不再串行请求两份相同的配置。
+new App({ base: resolveBase(), fontSize: 14 }).start();

@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
+use super::agent::{ClaimError, RunClaim};
 use crate::web::AppState;
 
 // ------------------------------------------------------------------ AI 助手
@@ -107,27 +108,12 @@ async fn ai_test_config(
 ) -> Response {
     let mut cfg = state.ai.get();
     if let Some(axum::Json(patch)) = body {
-        if let Some(v) = patch.base_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-            let v = v.trim_end_matches('/');
-            if !(v.starts_with("http://") || v.starts_with("https://")) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    axum::Json(serde_json::json!({
-                        "ok": false, "error": "接口地址必须以 http:// 或 https:// 开头",
-                    })),
-                )
-                    .into_response();
-            }
-            cfg.base_url = v.to_string();
-        }
-        // 空串 / `-` = 沿用已保存的 Key（设置窗里 Key 是密码框，留空表示不改）
-        if let Some(k) = patch
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty() && *k != "-")
-        {
-            cfg.api_key = k.to_string();
+        if let Err(error) = cfg.apply_provider(patch.base_url.as_deref(), patch.api_key.as_deref()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response();
         }
         if let Some(m) = patch.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             cfg.model = m.to_string();
@@ -140,11 +126,11 @@ async fn ai_test_config(
         )
             .into_response();
     }
-    // 最小请求：8 个 token、确定性输出、不传思考强度
+    // 最小请求：8 个 token，支持时显式关掉思考，避免仅返回推理而没有正文。
     cfg.stream = true;
     cfg.max_tokens = 8;
     cfg.temperature = 0.0;
-    cfg.reasoning_effort = String::new();
+    cfg.use_probe_reasoning();
     let messages = vec![
         serde_json::json!({"role": "system", "content": "你是连通性测试助手，只回复 OK。"}),
         serde_json::json!({"role": "user", "content": "ping"}),
@@ -163,24 +149,20 @@ async fn ai_test_config(
         }
     };
     let mut text = String::new();
-    let mut upstream_error: Option<String> = None;
+    let mut done = false;
+    let mut upstream_error = None;
     let mut finished: Option<(bool, String)> = None;
     while let Some(event) = rx.recv().await {
         match event {
             crate::ai::StreamEvent::Line(line) => {
-                match crate::ai::parse_sse_line(&line) {
-                    Some(d) => {
-                        if let Some(err) = d.error {
-                            upstream_error.get_or_insert(err);
-                        }
-                        text.push_str(&d.text);
+                if let Some(d) = crate::ai::parse_sse_line(&line) {
+                    if let Some(err) = d.error {
+                        upstream_error = Some(err);
+                        break;
                     }
-                    None => {
-                        // 非 SSE 输出（上游直接返回 {"error":…} 或网关错误页）
-                        let raw = line.trim();
-                        if !raw.is_empty() && text.is_empty() && upstream_error.is_none() {
-                            upstream_error = Some(raw.to_string());
-                        }
+                    done |= d.done;
+                    if text.len() < 512 {
+                        text.extend(d.text.chars().take(80));
                     }
                 }
             }
@@ -192,23 +174,26 @@ async fn ai_test_config(
     }
     let latency_ms = started.elapsed().as_millis();
     let (success, stderr) = finished.unwrap_or((false, "请求未返回结果".to_string()));
+    if success && (!done || text.trim().is_empty()) {
+        upstream_error.get_or_insert_with(|| "模型未返回完整正文，请检查接口和模型名".to_string());
+    }
     if let Some(err) = upstream_error {
         return (
             StatusCode::BAD_GATEWAY,
             axum::Json(serde_json::json!({
                 "ok": false,
-                "error": crate::ai::friendly_model_error(&err),
+                "error": crate::ai::friendly_model_error(&err, &cfg.api_key),
                 "latencyMs": latency_ms,
             })),
         )
             .into_response();
     }
-    if !success && text.trim().is_empty() {
+    if !success {
         return (
             StatusCode::BAD_GATEWAY,
             axum::Json(serde_json::json!({
                 "ok": false,
-                "error": format!("连接失败：{}", crate::ai::friendly_model_error(&stderr)),
+                "error": format!("连接失败：{}", crate::ai::friendly_model_error(&stderr, &cfg.api_key)),
                 "latencyMs": latency_ms,
             })),
         )
@@ -283,12 +268,12 @@ async fn ai_agent_resume(
             .into_response();
     };
     let run = if payload.run_id.is_empty() {
-        payload.sid.as_deref().and_then(|sid| state.agents.find_by_sid(sid)).filter(|run| {
-            payload.request_id.as_deref().is_some_and(|id| !id.is_empty() && id == run.request_id())
-        })
+        payload.sid.as_deref().zip(payload.request_id.as_deref())
+            .and_then(|(sid, id)| state.agents.find_request(sid, id))
     } else {
         state.agents.get(&payload.run_id)
             .filter(|run| payload.sid.as_deref().is_none_or(|sid| sid == run.sid))
+            .filter(|run| payload.request_id.as_deref().is_none_or(|id| id == run.request_id))
     };
     let Some(run) = run else {
         // 任务已经结束或不存在：前端应当按「任务已结束」处理
@@ -302,7 +287,7 @@ async fn ai_agent_resume(
         )
             .into_response();
     };
-    if !run.is_retryable() || run.is_stale() {
+    if !run.is_retryable() {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -313,7 +298,7 @@ async fn ai_agent_resume(
         )
             .into_response();
     }
-    let ids = Some((run.id.clone(), run.conversation_id()));
+    let ids = Some((run.id.clone(), run.conversation_id.clone()));
     sse_response(&run.bus(), payload.after_seq, ids)
 }
 
@@ -401,8 +386,11 @@ async fn ai_agent_start(
             .into_response();
     };
     if let Some(id) = payload.resume_run_id.as_deref().filter(|id| !id.is_empty()) {
-        if let Some(run) = state.agents.get(id).filter(|r| r.sid == payload.sid && r.is_retryable() && !r.is_stale()) {
-            return sse_response(&run.bus(), payload.after_seq, Some((run.id.clone(), run.conversation_id())));
+        if let Some(run) = state.agents.get(id).filter(|r| {
+            r.sid == payload.sid && r.is_retryable()
+                && payload.request_id.as_deref().is_none_or(|rid| rid == r.request_id)
+        }) {
+            return sse_response(&run.bus(), payload.after_seq, Some((run.id.clone(), run.conversation_id.clone())));
         }
         return (StatusCode::GONE, axum::Json(serde_json::json!({
             "ok": false, "error": "原任务已过期或不存在", "code": "expired"
@@ -431,96 +419,41 @@ async fn ai_agent_start(
             .into_response();
     };
 
+    let history_store = state.ai.history().clone();
+    let generation = history_store.generation();
+    let existing = payload.conversation_id.as_deref().filter(|id| history_store.contains(id));
+    let run = match state.agents.claim(
+        &payload.sid, payload.request_id.as_deref().unwrap_or(""),
+        &payload.text, existing, payload.after_seq,
+    ) {
+        Ok(RunClaim::Start(run)) => run,
+        Ok(RunClaim::Replay(run)) => {
+            return sse_response(&run.bus(), payload.after_seq,
+                Some((run.id.clone(), run.conversation_id.clone())));
+        }
+        Err(error) => {
+            let (status, code, message) = match error {
+                ClaimError::Busy => (StatusCode::CONFLICT, "busy", "该会话已有 AI 任务正在运行，请等它结束或先停止"),
+                ClaimError::Expired => (StatusCode::GONE, "expired", "原任务已过期或停止，不会重新执行"),
+                ClaimError::Invalid => (StatusCode::BAD_REQUEST, "invalid", "请求内容为空或与原请求标识不匹配"),
+                ClaimError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "无法安全分配任务标识"),
+            };
+            return (status, axum::Json(serde_json::json!({
+                "ok": false, "error": message, "code": code
+            }))).into_response();
+        }
+    };
+    // 仅新任务需要收集模型上下文。重试不能重复触发模型或重新读取整个终端。
     let terminal_ctx = if cfg.include_context {
         Some(crate::ai::terminal_context(&session, cfg.context_chars())).filter(|t| !t.trim().is_empty())
     } else {
         None
     };
-
-    // Explicit resumes were handled above. Only a matching initial request may reuse this run.
-    if let Some(existing) = state.agents.find_by_sid(&payload.sid) {
-        let same_request = match payload.request_id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => id == existing.request_id(),
-            None => payload.text == existing.user_text(),
-        };
-        if same_request {
-            let bus = existing.bus();
-            // 把该任务用的会话 id 一起回给前端：否则前端会继续拿自己
-            // 记着的旧 id 发下一轮，模型的上下文就会接错会话。
-            let ids = Some((existing.id.clone(), existing.conversation_id()));
-            return sse_response(&bus, payload.after_seq, ids);
-        }
-        // 不是同一个请求：任务已结束（done 已发）就清掉它，让新任务能开始；
-        // 还在跑就如实报冲突。
-        if existing.is_finished() {
-            state.agents.remove(&existing.id);
-        } else {
-            // 任务还在跑，这确实是「用户发了条新消息」→ 409，
-            // 别让后面的 create 把它当成「重试」接回去。
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(serde_json::json!({
-                    "ok": false,
-                    "error": "该会话已有 AI 任务正在运行，请等它结束或先停止",
-                    "code": "busy",
-                })),
-            )
-                .into_response();
-        }
-    }
-    let run = match state.agents.create(&payload.sid) {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(serde_json::json!({
-                    "ok": false,
-                    "error": e,
-                    "code": "busy",
-                })),
-            )
-                .into_response();
-        }
-    };
-    let run_id = run.id.clone();
-    // 记下用户请求原文（同步设置，不能放到异步任务里）：
-    // 客户端重发同一条请求时据此判断「是重试」，接回这个任务，
-    // 而不是报「已有 AI 任务正在运行」。
-    run.set_user_text(&payload.text);
-    if let Some(rid) = payload.request_id.as_deref() {
-        run.set_request_id(rid);
-    }
-    // 事件总线：事件先存再广播，客户端断线重连能补上漏掉的
-    let bus = run.bus();
-    let bus_for_task = bus.clone();
-
-    let store = state.agents.clone();
-    let text = payload.text.clone();
-    let session_for_task = session.clone();
-    let run_for_task = run.clone();
-    // 聊天记录：这一轮结束时会追加到对应的会话里。
-    // 没带 conversationId 就是新会话；带了但服务端没有（旧设备残留 / 被删了）
-    // 也当新会话，避免历史凭空多出一堆空会话。
-    let generation = state.ai.history().generation();
-    let existing = payload
-        .conversation_id
-        .as_deref()
-        .filter(|id| state.ai.history().get(id).is_some());
-    let conversation_id = existing
-        .map(|id| id.to_string())
-        .unwrap_or_else(crate::ai::history::new_conversation_id);
-    // 上下文以**服务端保存的会话**为准：这样刷新页面、换设备之后，
-    // 模型依然记得之前聊过什么。前端传来的 messages 只作为兜底
-    // （老客户端 / 服务端历史被清空的情况）。
     let history = match existing {
-        Some(id) => state.ai.history().model_context(id, cfg.history_turns()),
-        None => payload.messages.clone(),
+        Some(id) => history_store.model_context(id, cfg.history_turns()),
+        None => payload.messages,
     };
-    let history_store = state.ai.history().clone();
-    // 记下会话 id：断线重连时把同一个 id 回给前端
-    run.set_conversation_id(&conversation_id);
     let continued = existing.is_some();
-    let conversation_for_task = conversation_id.clone();
     // 长期记忆：跨会话保留的事实（模型用 <remember> 写入）
     let memory = if cfg.memory_enabled {
         Some(state.ai.memory_text()).filter(|m| !m.trim().is_empty())
@@ -530,26 +463,20 @@ async fn ai_agent_start(
     let memory_path = state.ai.memory_path();
     // 先建 SSE 响应（= 订阅事件总线），再启动任务：
     // 反过来的话任务可能已经跑完了，订阅才建立，中间的事件就漏了。
-    let resp = sse_response(&bus, 0, Some((run_id.clone(), conversation_id.clone())));
-    tokio::spawn(async move {
-        crate::ai::agent::run_task(
-            run_for_task,
-            store,
-            cfg,
-            session_for_task,
-            text,
-            history,
-            terminal_ctx,
-            memory,
-            memory_path,
-            conversation_for_task,
-            history_store,
-            generation,
-            continued,
-            bus_for_task,
-        )
-        .await;
-    });
+    let resp = sse_response(&run.bus(), 0, Some((run.id.clone(), run.conversation_id.clone())));
+    tokio::spawn(crate::ai::agent::run_task(
+        run,
+        cfg,
+        session,
+        payload.text,
+        history,
+        terminal_ctx,
+        memory,
+        memory_path,
+        history_store,
+        generation,
+        continued,
+    ));
 
     resp
 }
@@ -570,7 +497,12 @@ fn sse_response(
     // 出现在补发列表和实时流里 → 客户端收到两遍。解决办法是记住快照的
     // 最大序号，实时流里比它小的直接跳过。
     let (sub_id, rx) = bus.subscribe();
-    let snapshot: Vec<(u64, String)> = bus.replay_since(after_seq);
+    let Some(snapshot) = bus.replay_since(after_seq) else {
+        bus.unsubscribe(sub_id);
+        return (StatusCode::GONE, axum::Json(serde_json::json!({
+            "ok": false, "code": "expired", "error": "任务事件已超出回放窗口，请查看聊天记录；不会重新执行"
+        }))).into_response();
+    };
     let snapshot_max = snapshot.last().map(|(s, _)| *s).unwrap_or(after_seq);
     let replay = snapshot.into_iter().map(|(_, f)| f);
     // 心跳：模型思考时可能几十秒不吐一个字，中间的反代 / 网关会当成
@@ -658,8 +590,12 @@ impl Drop for SubscriptionGuard {
 
 #[derive(serde::Deserialize)]
 struct DecideBody {
-    #[serde(rename = "runId")]
+    #[serde(default, rename = "runId")]
     run_id: String,
+    #[serde(default)]
+    sid: String,
+    #[serde(default, rename = "requestId")]
+    request_id: String,
     /// run / skip / stop
     decision: String,
     step: Option<usize>,
@@ -679,7 +615,17 @@ async fn ai_agent_decide(
         )
             .into_response();
     };
-    let Some(run) = state.agents.get(&payload.run_id) else {
+    // 没收到首个响应头时，仅允许按 sid + requestId 停止，不允许据此批准命令。
+    if payload.run_id.is_empty() && payload.decision == "stop" && payload.step.is_none()
+        && state.agents.stop_request(&payload.sid, &payload.request_id) {
+        return axum::Json(serde_json::json!({
+            "ok": true, "data": {"cancelled": true},
+        })).into_response();
+    }
+    let Some(run) = state.agents.get(&payload.run_id)
+        .filter(|r| payload.sid.is_empty() || r.sid == payload.sid)
+        .filter(|r| payload.request_id.is_empty() || r.request_id == payload.request_id)
+    else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -700,20 +646,6 @@ async fn ai_agent_decide(
                 .into_response()
         }
     };
-    // 服务端再复核一次：前端说 run，但命令是高危的，只记日志
-    // （模型给的高危命令必须在卡片上二次确认，改过的命令由 agent 侧重新分类）
-    if decision == crate::ai::agent::Decision::Run {
-        if let Some(cmd) = payload.command.as_deref() {
-            let v = crate::ai::classify_for_exec(cmd);
-            if v.danger {
-                crate::log_warn!(
-                    "agent 高危命令执行：{}（{}）",
-                    crate::log::preview(&cmd, 120),
-                    crate::log::preview(&v.reason, 120)
-                );
-            }
-        }
-    }
     if decision == crate::ai::agent::Decision::Stop && payload.step.is_none() {
         // 「停止」任何时候都有效：哪怕当前没有待审批的命令，
         // 也要把整个任务叫停（模型流 / 等命令 / 宽限期都算）。
@@ -726,7 +658,7 @@ async fn ai_agent_decide(
         }))
         .into_response();
     }
-    if run.decide(payload.step, decision, payload.command.clone()) {
+    if run.decide(payload.step, decision, payload.command) {
         axum::Json(serde_json::json!({"ok": true})).into_response()
     } else {
         (

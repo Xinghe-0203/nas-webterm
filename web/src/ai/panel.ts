@@ -8,7 +8,7 @@
  * 视觉尺寸（宽度/高度）可拖动左上角调整，记忆在 localStorage。
  */
 
-import { renderMarkdown } from './md-html';
+import { renderMarkdown, renderMarkdownParts } from './md-html';
 import { stripProtocolTags } from './tool-filter';
 import type { Conversation, HistoryCommand } from './history';
 // AI 面板的样式独立成文件：普通版的面板模块不进 bundle，这里面的样式也不会进普通版的 CSS。
@@ -43,7 +43,7 @@ export interface StepView {
 
 export interface StepResult {
   view: StepView;
-  answer: Promise<Answer>;
+  answer: Promise<Answer | null>;
   /** 服务端直接执行，不需要用户确认 */
   auto: boolean;
 }
@@ -98,12 +98,11 @@ function activityHeader(expanded: boolean, command?: { text: string; step: numbe
 
 interface ThinkView {
   card: HTMLElement;
-  body: HTMLElement;
   state: HTMLElement;
-  head: HTMLButtonElement;
   textEl: HTMLElement;
   waitEl: HTMLElement;
-  text: string;
+  text: Text;
+  finish: () => void;
 }
 
 const STATUS_TEXT: Record<Status, string> = {
@@ -127,22 +126,22 @@ export class AiPanel {
   private onStop: (() => void) | null = null;
   private onOpenSettings: (() => void) | null = null;
   private assistantEl: HTMLElement | null = null;
+  /** 尚未定型的 Markdown 尾段；定型的块保留原始 DOM 和选区。 */
   private assistantRaw = '';
+  private stableLast: ChildNode | null = null;
+  private thinkingFrame = 0;
   private renderTimer = 0;
   private renderDirty = false;
   private emptyEl: HTMLElement | null = null;
   private ready = false;
   private modelButton: HTMLButtonElement;
   private status: Status = 'idle';
-  /**
-   * 当前被用户展开的卡片。
-   *
-   * 它存在时**不再自动滚到底**：模型随后流式吐出的长文本会把卡片顶出屏幕，
-   * 用户就只剩卡片标题那一条线可看（1.1.1 实测）。
-   */
-  private openCard: HTMLElement | null = null;
-  /** 是否「贴着底部」：只有用户本来就在底部时才跟着新内容滚 */
+  /** 卡片开合与跟随分开：手动回到底部即恢复跟随，不必逐张关掉卡片。 */
   private stick = true;
+  /** 过滤程序设置 scrollTop 后延迟派发的 scroll，避免覆盖刚刚做出的阅读选择。 */
+  private lastTop = 0;
+  /** 回显多轮对话时只在末尾做一次布局和贴底。 */
+  private restoring = false;
   /** 「跳到最新」提示：不跟随的时候露出来 */
   private jumpEl: HTMLButtonElement;
   /** 每一步的思考卡片（step → 卡片） */
@@ -199,11 +198,7 @@ export class AiPanel {
     this.thread.setAttribute('role', 'log');
     this.thread.setAttribute('aria-live', 'polite');
     // 用户滚到底部才继续「跟随」；往回翻看时不要被新内容拽回去
-    this.thread.addEventListener('scroll', () => {
-      const el = this.thread;
-      this.stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
-      this.updateJump();
-    });
+    this.thread.addEventListener('scroll', () => this.trackScroll());
 
     this.composer = document.createElement('form');
     this.composer.className = 'ai-composer';
@@ -230,11 +225,10 @@ export class AiPanel {
     this.jumpEl.className = 'ai-jump';
     this.jumpEl.hidden = true;
     this.jumpEl.textContent = '跳到最新 ↓';
-    this.jumpEl.addEventListener('click', () => {
-      this.setOpenCard(null);
-      this.scrollToEnd();
-    });
+    this.jumpEl.addEventListener('click', () => this.scrollToEnd());
     this.composer.append(this.jumpEl);
+    // 拖动面板或输入框变高时同步可见范围；上翻阅读时仍不追底。
+    new ResizeObserver(() => this.maybeScrollToEnd()).observe(this.thread);
 
     this.input.addEventListener('input', () => this.autoGrow());
     this.input.addEventListener('keydown', (e) => {
@@ -284,6 +278,16 @@ export class AiPanel {
    */
   renderConversation(conv: Conversation): void {
     this.reset();
+    this.restoring = true;
+    try {
+      this.renderTurns(conv);
+    } finally {
+      this.restoring = false;
+      this.scrollToEnd();
+    }
+  }
+
+  private renderTurns(conv: Conversation): void {
     this.ensureThread();
     let stepIndex = 0;
     for (const turn of conv.turns) {
@@ -311,7 +315,6 @@ export class AiPanel {
       }
     }
     this.setStatus('idle');
-    this.scrollToEnd();
   }
 
   /** 开始一步「思考过程」。同一步重复收到事件时复用原卡片。 */
@@ -336,26 +339,15 @@ export class AiPanel {
     const textEl = document.createElement('div');
     textEl.className = 'ai-think-text';
     textEl.hidden = true;
+    const text = document.createTextNode('');
+    textEl.append(text);
     body.append(waitEl, textEl);
 
-    head.addEventListener('click', () => {
-      const open = body.hidden;
-      body.hidden = !open;
-      head.setAttribute('aria-expanded', String(open));
-      if (!body.hidden) {
-        this.setOpenCard(card);
-        this.keepCardVisible(card);
-      } else {
-        this.clearOpenCard(card);
-      }
-    });
-
+    const finish = this.bindDisclosure(head, body);
     card.append(head, body);
     this.thread.append(card);
-    this.thinks.set(step, { card, body, state, head, textEl, waitEl, text: '' });
-    this.collapseOpenCard();
-    this.setOpenCard(card);
-    this.scrollToEnd();
+    this.thinks.set(step, { card, state, textEl, waitEl, text, finish });
+    this.maybeScrollToEnd();
   }
 
   /** 追加思考过程文本。 */
@@ -364,14 +356,19 @@ export class AiPanel {
     if (!this.thinks.has(step)) this.startThinking(step);
     const view = this.thinks.get(step);
     if (!view) return;
-    view.text += delta;
-    view.waitEl.hidden = true;
-    view.textEl.hidden = false;
-    view.textEl.textContent = view.text;
-    // 思考内容超过卡片高度时，始终把最新一行留在可视区。
-    view.textEl.scrollTop = view.textEl.scrollHeight;
-    this.keepCardVisible(view.card);
-    this.maybeScrollToEnd();
+    if (view.textEl.hidden) {
+      view.waitEl.hidden = true;
+      view.textEl.hidden = false;
+    }
+    // 只追加增量，保留已经选中的文字。长思考与命令共用对话区的滚动条。
+    view.text.appendData(delta);
+    if (this.visible && !this.thinkingFrame) {
+      // 一帧内可能有几十个增量，只测量一次；回调执行时再判断是否仍应贴底。
+      this.thinkingFrame = window.requestAnimationFrame(() => {
+        this.thinkingFrame = 0;
+        this.maybeScrollToEnd();
+      });
+    }
   }
 
   /** 结束一步思考：有内容就收起成下拉卡，没内容（模型没返回思维链）就移除。 */
@@ -379,16 +376,14 @@ export class AiPanel {
     const view = this.thinks.get(step);
     if (!view) return;
     this.thinks.delete(step);
-    if (!view.text.trim()) {
+    if (!view.text.data.trim()) {
       view.card.remove();
-      this.clearOpenCard(view.card);
+      this.maybeScrollToEnd();
       return;
     }
     view.card.dataset.state = 'done';
     view.state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
-    view.body.hidden = true;
-    view.head.setAttribute('aria-expanded', 'false');
-    this.clearOpenCard(view.card);
+    view.finish();
   }
 
   /** 任务结束 / 出错时收掉所有还挂着的思考卡。 */
@@ -417,11 +412,7 @@ export class AiPanel {
     textEl.textContent = text;
     body.append(textEl);
 
-    head.addEventListener('click', () => {
-      const open = body.hidden;
-      body.hidden = !open;
-      head.setAttribute('aria-expanded', String(open));
-    });
+    this.bindDisclosure(head, body);
 
     card.append(head, body);
     this.thread.append(card);
@@ -481,12 +472,7 @@ export class AiPanel {
 
     card.append(head, body);
     this.thread.append(card);
-    head.addEventListener('click', () => {
-      body.hidden = !body.hidden;
-      head.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
-    });
-    this.collapseOpenCard();
-    this.scrollToEnd();
+    this.bindDisclosure(head, body);
   }
 
   /** 输入框发送 / 停止。 */
@@ -497,11 +483,8 @@ export class AiPanel {
 
   setVisible(visible: boolean): void {
     this.root.hidden = !visible;
-    if (visible && this.stick) {
-      // 历史回显是在隐藏状态下完成的：display:none 时无法计算 scrollHeight，
-      // 必须等面板真正显示后再贴一次底。
-      this.scrollToEnd();
-    }
+    // display:none 时无法测量历史回显；重新打开时也要刷新回底提示。
+    if (visible) this.maybeScrollToEnd();
   }
 
   get visible(): boolean {
@@ -530,13 +513,21 @@ export class AiPanel {
   /** 清空当前对话（只清界面，服务端历史由 agent.ts 重置）。 */
   reset(): void {
     this.assistantEl = null;
+    this.stableLast = null;
     this.assistantRaw = '';
+    if (this.thinkingFrame) {
+      window.cancelAnimationFrame(this.thinkingFrame);
+      this.thinkingFrame = 0;
+    }
     if (this.renderTimer) {
       window.clearTimeout(this.renderTimer);
       this.renderTimer = 0;
     }
     this.renderDirty = false;
     this.thinks.clear();
+    this.stick = true;
+    this.lastTop = 0;
+    this.jumpEl.hidden = true;
     this.thread.replaceChildren();
     this.renderEmpty();
     this.setStatus('idle');
@@ -551,7 +542,6 @@ export class AiPanel {
     body.textContent = text;
     el.append(body);
     this.thread.append(el);
-    this.setOpenCard(null);
     this.scrollToEnd();
   }
 
@@ -585,6 +575,8 @@ export class AiPanel {
   endAssistant(): void {
     this.flushRender();
     this.assistantEl = null;
+    this.stableLast = null;
+    this.assistantRaw = '';
   }
 
   /** 新建一张命令卡片（可折叠）。 */
@@ -593,8 +585,8 @@ export class AiPanel {
     this.endAssistant();
 
     let settled = false;
-    let resolveAnswer: (a: Answer) => void = () => undefined;
-    const answer = new Promise<Answer>((resolve) => {
+    let resolveAnswer: (a: Answer | null) => void = () => undefined;
+    const answer = new Promise<Answer | null>((resolve) => {
       resolveAnswer = resolve;
     });
 
@@ -650,9 +642,7 @@ export class AiPanel {
 
     card.append(head, body);
     this.thread.append(card);
-    // 只保留一张展开的卡片：新的一张出现时，把上一张收起来
-    this.collapseOpenCard();
-    if (!body.hidden) this.setOpenCard(card);
+    const finish = this.bindDisclosure(head, body);
 
     const setState = (state: string, labelText: string, stateText: string): void => {
       card.dataset.state = state;
@@ -667,7 +657,7 @@ export class AiPanel {
     const stopBtn = this.actionButton('停止', 'danger');
     actions.append(runBtn, editBtn, skipBtn, stopBtn);
 
-    const settle = (result: Answer): void => {
+    const settle = (result: Answer | null): void => {
       if (settled) return;
       settled = true;
       runBtn.disabled = true;
@@ -676,6 +666,14 @@ export class AiPanel {
       stopBtn.disabled = true;
       resolveAnswer(result);
     };
+
+    // 会话结束不是一次审批。只关闭按钮并解除等待，不向后端发送决定。
+    const lockActions = (): void => {
+      settle(null);
+      actions.hidden = true;
+      edit.hidden = true;
+    };
+    const isActive = (): boolean => card.dataset.state === 'pending' || card.dataset.state === 'running';
 
     runBtn.addEventListener('click', () => {
       if (cmd.danger && !armed) {
@@ -690,8 +688,7 @@ export class AiPanel {
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
       setState('running', '执行中', '');
-      this.setOpenCard(card);
-      this.keepCardVisible(card);
+      this.maybeScrollToEnd();
     });
     skipBtn.addEventListener('click', () => {
       settle({ decision: 'skip' });
@@ -730,14 +727,7 @@ export class AiPanel {
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
       setState('running', '执行中', '');
-      this.setOpenCard(card);
-      this.keepCardVisible(card);
-    });
-
-    head.addEventListener('click', () => {
-      body.hidden = !body.hidden;
-      head.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
-      this.setOpenCard(body.hidden ? null : card);
+      this.maybeScrollToEnd();
     });
 
     if (auto) {
@@ -745,26 +735,27 @@ export class AiPanel {
       stateEl.textContent = '';
       resolveAnswer({ decision: 'run' });
       settled = true;
-      this.scrollToEnd();
     } else {
       label.textContent = '请求执行';
       stateEl.textContent = cmd.danger ? '高危 · 待确认' : '待确认';
       this.setStatus('waiting');
-      this.scrollToEnd();
     }
+    this.maybeScrollToEnd();
 
     const view: StepView = {
       markRunning: () => {
+        if (!isActive()) return;
         if (card.dataset.state === 'pending') {
+          lockActions();
           setState('running', '执行中', '');
-          // 保持展开：输出马上会长在这张卡片里
-          body.hidden = false;
-          head.setAttribute('aria-expanded', 'true');
-          this.setOpenCard(card);
+          // 审批回执不能覆盖等待期间用户做出的开合选择。
+          this.maybeScrollToEnd();
         }
         this.setStatus('running');
       },
       setOutput: (text: string, timedOut: boolean, exitCode?: number | null) => {
+        if (!isActive()) return;
+        lockActions();
         const trimmed = text.trim();
         if (!trimmed) {
           output.hidden = true;
@@ -773,7 +764,7 @@ export class AiPanel {
           output.textContent = trimmed;
         }
         if (timedOut) {
-          if (card.dataset.state === 'running') setState('error', '执行失败', '超时');
+          setState('error', '执行失败', '超时');
           const note = document.createElement('p');
           note.className = 'ai-step-note';
           note.textContent = '命令执行超时，这里只是已读取的部分输出。';
@@ -784,32 +775,34 @@ export class AiPanel {
           note.className = 'ai-step-danger';
           note.textContent = `命令退出码 ${exitCode}`;
           body.append(note);
-          if (card.dataset.state === 'running') setState('error', '执行失败', `退出码 ${exitCode}`);
-        } else if (card.dataset.state === 'running') {
+          setState('error', '执行失败', `退出码 ${exitCode}`);
+        } else if (!timedOut) {
           setState('done', '已执行', '');
         }
-        // 执行完就自动折叠：卡片只保留一行「执行状态和命令」，
-        // 需要看输出时点一下标题即可。否则一张张全展开会把对话挤没。
-        body.hidden = true;
-        head.setAttribute('aria-expanded', 'false');
-        this.clearOpenCard(card);
+        finish();
       },
       markSkipped: () => this.markCardSkipped(card, label, stateEl, head, body),
-      markStopped: () => this.markCardStopped(card, label, stateEl, head, body),
+      markStopped: () => {
+        if (!isActive()) return;
+        lockActions();
+        this.markCardStopped(card, label, stateEl, head, body);
+      },
       markError: (message: string) => {
+        if (!isActive()) return;
+        lockActions();
         setState('error', '执行失败', '');
         const note = document.createElement('p');
         note.className = 'ai-step-danger';
         note.textContent = message;
         body.append(note);
+        this.maybeScrollToEnd();
       },
       markDone: () => {
-        if (card.dataset.state === 'running') setState('done', '已执行', '');
-        // 执行完就自动折叠：卡片只保留一行「执行状态和命令」，
-        // 需要看输出时点一下标题即可。否则一张张全展开会把对话挤没。
-        body.hidden = true;
-        head.setAttribute('aria-expanded', 'false');
-        this.clearOpenCard(card);
+        if (isActive()) {
+          lockActions();
+          setState('stopped', card.dataset.state === 'pending' ? '未执行' : '结果未确认', '任务结束');
+        }
+        finish();
       },
     };
 
@@ -954,7 +947,7 @@ export class AiPanel {
     stateEl.textContent = '';
     body.hidden = true;
     head.setAttribute('aria-expanded', 'false');
-    this.clearOpenCard(card);
+    this.maybeScrollToEnd();
     this.setStatus('thinking');
   }
 
@@ -970,7 +963,7 @@ export class AiPanel {
     stateEl.textContent = '';
     body.hidden = true;
     head.setAttribute('aria-expanded', 'false');
-    this.clearOpenCard(card);
+    this.maybeScrollToEnd();
   }
 
   private actionButton(text: string, kind: 'primary' | 'ghost' | 'danger'): HTMLButtonElement {
@@ -1036,7 +1029,7 @@ export class AiPanel {
     if (!this.thread.isConnected) this.root.append(this.thread);
   }
 
-  /** 提问建议只填入草稿，用户可以修改后再发送。 */
+  /** 已就绪时只保留输入入口；尚未配置的用户仍可直接打开设置。 */
   private renderEmpty(): void {
     const wrap = document.createElement('div');
     wrap.className = 'ai-empty';
@@ -1046,23 +1039,7 @@ export class AiPanel {
     const heading = document.createElement('h2');
     heading.textContent = this.ready ? '需要我帮你做什么？' : '连接你的 AI 模型';
     wrap.append(orb, heading);
-    if (this.ready) {
-      const suggestions = [
-        ['查看磁盘空间', '帮我查看各个磁盘的空间占用，哪些分区快满了？'],
-        ['分析系统负载', '检查当前 CPU 和内存占用，列出资源占用最高的进程。'],
-        ['解释终端输出', '解释终端最近的输出，如果有报错，请说明原因和处理方法。'],
-      ];
-      for (const [label, prompt] of suggestions) {
-        const button = this.actionButton(label, 'ghost');
-        button.classList.add('ai-suggestion');
-        button.addEventListener('click', () => {
-          this.input.setRangeText(prompt, this.input.selectionStart, this.input.selectionEnd, 'end');
-          this.autoGrow();
-          this.focusInput();
-        });
-        wrap.append(button);
-      }
-    } else {
+    if (!this.ready) {
       const line = document.createElement('p');
       line.textContent = '启用助手并配置接口，就能在这里分析终端输出、排查问题。';
       const btn = document.createElement('button');
@@ -1078,8 +1055,7 @@ export class AiPanel {
 
   private scheduleRender(): void {
     if (this.renderTimer) return;
-    // 整段重渲染耗时随文本长度线性增长：回复几十 KB 时还按 60ms 刷一次，
-    // 会把主线程占满（输入与滚动都发涩）。内容越长间隔越大，上限 200ms。
+    // 超长的单个段落或代码块仍需整块解析，按未完成部分的长度降低刷新频率。
     const length = this.assistantRaw.length;
     const delay = length > 60_000 ? 200 : length > 20_000 ? 120 : 60;
     this.renderTimer = window.setTimeout(() => {
@@ -1095,100 +1071,79 @@ export class AiPanel {
     }
     if (!this.assistantEl || !this.renderDirty) return;
     this.renderDirty = false;
-    // 双保险：即使流式过滤器在极端分片下漏了协议标签，也不会渲染到界面上
-    this.assistantEl.innerHTML = renderMarkdown(stripProtocolTags(this.assistantRaw));
+    const el = this.assistantEl;
+    const safe = stripProtocolTags(this.assistantRaw);
+    // 保留已完成段落的 DOM，避免长回复反复重排、丢失用户选区和表格横向滚动位置。
+    while (el.lastChild && el.lastChild !== this.stableLast) el.lastChild.remove();
+    if (this.restoring || safe !== this.assistantRaw) {
+      // 过滤了协议标签时不能按清理后的偏移截断原文，保留整段尾部等下一片。
+      el.insertAdjacentHTML('beforeend', renderMarkdown(safe));
+    } else {
+      const { stable, tail, pending } = renderMarkdownParts(safe);
+      if (stable) el.insertAdjacentHTML('beforeend', stable);
+      this.stableLast = el.lastChild;
+      if (tail) el.insertAdjacentHTML('beforeend', tail);
+      this.assistantRaw = pending;
+    }
     this.maybeScrollToEnd();
   }
 
-  /**
-   * 记录「当前展开的卡片」。
-   *
-   * 卡片展开时，如果后面还有大段流式文本进来，自动贴底滚动会把这张卡片
-   * 顶出视口、只剩一条标题线。所以只要有一张卡片展开着，就不再自动滚动；
-   * 用户把它收起来（或改展开另一张）后恢复跟随。
-   */
-  private setOpenCard(card: HTMLElement | null): void {
-    this.openCard = card;
-    if (card) this.keepCardVisible(card);
-  }
-
-  /** 收起指定卡片（如果它就是当前展开的那张）。 */
-  private clearOpenCard(card: HTMLElement): void {
-    if (this.openCard === card) this.openCard = null;
-  }
-
-  /**
-   * 让折叠面板只有一个展开：新卡片出现时收起上一张。
-   *
-   * 展开的卡片是「用户正在看的东西」，同一时刻只该有一张——否则两张卡都
-   * 展开、又都在长高，谁也看不清。
-   */
-  private collapseOpenCard(): void {
-    const prev = this.openCard;
-    this.openCard = null;
-    if (!prev) return;
-    const head = prev.querySelector<HTMLButtonElement>('.ai-step-head, .ai-think-head');
-    const body = prev.querySelector<HTMLElement>('.ai-step-body, .ai-think-body');
-    if (head && body && !body.hidden) {
-      body.hidden = true;
-      head.setAttribute('aria-expanded', 'false');
-    }
-  }
-
-  /**
-   * 把展开的卡片放进可视区域。
-   *
-   * 不够高的时候把卡片顶部对齐到视口顶部（留 6px 余量）；够高就只保证
-   * 标题行可见——用户至少能看见它叫什么、状态是什么，而不是只剩一条缝。
-   */
-  private keepCardVisible(card: HTMLElement): void {
-    window.requestAnimationFrame(() => {
-      const head = card.querySelector<HTMLElement>('.ai-step-head');
-      const box = (head ?? card).getBoundingClientRect();
-      const view = this.thread.getBoundingClientRect();
-      const topGap = box.top - view.top;
-      if (topGap < 0) {
-        this.thread.scrollTop += topGap - 6;
-        this.stick = false;
-      }
-      // 卡片整体比视口还高：标题行贴顶就行，别把标题滚出去
-      const cardBox = card.getBoundingClientRect();
-      if (cardBox.bottom > view.bottom && cardBox.top >= view.top) {
-        this.thread.scrollTop += cardBox.bottom - view.bottom + 6;
-        this.stick = this.thread.scrollTop + this.thread.clientHeight >= this.thread.scrollHeight - 8;
-      }
-      this.updateJump();
+  /** 实时卡片和历史卡片共用同一种开合行为。返回事件收尾时的处理函数。 */
+  private bindDisclosure(head: HTMLButtonElement, body: HTMLElement): () => void {
+    let touched = false;
+    const setExpanded = (open: boolean) => {
+      body.hidden = !open;
+      head.setAttribute('aria-expanded', String(open));
+    };
+    head.addEventListener('click', () => {
+      touched = true;
+      // 长卡片中途收起时，吸顶标题会回到视口上方。按标题位移补偿一次即可，
+      // 不去追卡片底端，也不在下一帧覆盖用户的滚轮操作。
+      const top = head.getBoundingClientRect().top;
+      setExpanded(body.hidden);
+      const shift = head.getBoundingClientRect().top - top;
+      if (Math.abs(shift) > 1) this.thread.scrollTop += shift;
+      this.trackScroll();
+      this.stick = body.hidden && this.atEnd();
     });
+    return () => {
+      // 默认展开的卡片结束时收起，但不收起手动展开或上翻过程中正在读的内容。
+      if (!body.hidden && !touched) {
+        const offscreen = head.getBoundingClientRect().top >= this.thread.getBoundingClientRect().bottom;
+        if (this.stick || offscreen) setExpanded(false);
+      }
+      this.maybeScrollToEnd();
+    };
   }
 
-  /**
-   * 新内容到达后是否要贴底。
-   *
-   * 两个条件：用户本来就在底部（stick），且没有展开的卡片。
-   */
-  private maybeScrollToEnd(): void {
-    if (this.openCard || !this.stick) {
-      this.updateJump();
-      return;
-    }
-    this.scrollToEnd();
-  }
-
-  /** 「跳到最新」只在没跟随、且离底部有明显距离时出现。 */
-  private updateJump(): void {
+  private atEnd(): boolean {
     const el = this.thread;
-    const away = el.scrollHeight - el.scrollTop - el.clientHeight;
-    this.jumpEl.hidden = away < 40;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
+  }
+
+  private trackScroll(): void {
+    if (!this.visible) return;
+    const top = this.thread.scrollTop;
+    const atEnd = this.atEnd();
+    if (top !== this.lastTop) this.stick = atEnd;
+    this.lastTop = top;
+    this.jumpEl.hidden = atEnd;
+  }
+
+  private maybeScrollToEnd(): void {
+    if (this.restoring || !this.visible) return;
+    // 同一帧内先滚动后收到事件时，scroll 回调可能尚未执行。
+    this.trackScroll();
+    if (this.stick) this.scrollToEnd();
   }
 
   private scrollToEnd(): void {
-    this.thread.scrollTop = this.thread.scrollHeight;
+    if (this.restoring) return;
     this.stick = true;
-    // 历史回显是一次性插入的：字体/表格布局可能在这一帧之后才稳定，
-    // 再贴一次底，保证最后一段结论完整露出来。
-    window.requestAnimationFrame(() => {
-      if (this.stick) this.thread.scrollTop = this.thread.scrollHeight;
-    });
+    this.jumpEl.hidden = true;
+    if (!this.visible) return;
+    this.thread.scrollTop = this.thread.scrollHeight;
+    this.lastTop = this.thread.scrollTop;
   }
 }
 

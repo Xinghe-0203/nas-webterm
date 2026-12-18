@@ -1,3 +1,4 @@
+import { withRequestTimeout } from './requestTimeout';
 import { TerminalSession, type ConnState } from './terminal';
 import { AI_BRIDGE, createAiBridge } from './variant-bridge';
 import type { AiBridge } from './ai/bridge';
@@ -42,6 +43,7 @@ const THEME_KEY = 'nas-webterm.theme';
 const FONT_KEY = 'nas-webterm.fontSize';
 /** 会话列表轮询间隔：保证别的设备新开的会话能自动出现在本窗口的标签栏。 */
 const SESSION_SYNC_MS = 2500;
+const SESSION_REQUEST_TIMEOUT_MS = 8_000;
 const FONT_MIN = 9;
 const FONT_MAX = 28;
 
@@ -197,13 +199,15 @@ export class App {
    * 会话（其他设备/其他用户开的）也会全部补成标签页。
    */
   private async bootstrap(): Promise<void> {
-    await this.loadServerConfig();
+    // 服务端在没有 cmd 时会直接使用 startup_command。配置是菜单/状态栏的
+    // 补充信息，不应该挡住会话恢复，也不应影响 /api/sessions 失败时的保护。
+    void this.loadServerConfig();
     const live = await this.loadServerSessions();
     if (!live) {
       // 网关/接口暂时不可用：保持空白并交给轮询重试，绝不先新建一个
       // 默认会话——否则接口恢复后会和已有会话一起变成多余标签。
       this.sessionMeta = new Map();
-      this.showEmpty(true);
+      if (this.tabs.length === 0) this.showEmpty(true);
       this.updateStatusBar();
       this.startSessionSync();
       return;
@@ -261,6 +265,7 @@ export class App {
       const res = await fetch(`${this.base}api/config`, { credentials: 'same-origin' });
       const json = await res.json();
       if (json?.ok) {
+        this.startupCommand = String(json.data?.startupCommand ?? this.startupCommand);
         this.maxSessions = Number(json.data?.maxSessions ?? 0);
         this.shell = String(json.data?.shell ?? '');
         this.cwd = String(json.data?.cwd ?? '');
@@ -271,17 +276,20 @@ export class App {
     }
   }
 
-  /** 读取服务端当前所有会话。失败时返回空数组（调用方按“本轮不动”处理）。 */
+  /** 读取服务端当前所有会话。失败时抛错（调用方按“本轮不动”处理）。 */
   private async fetchSessions(): Promise<SessionInfo[]> {
-    const res = await fetch(`${this.base}api/sessions`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    if (!json?.ok) throw new Error(String(json?.error ?? '读取会话失败'));
-    if (!Array.isArray(json.data)) throw new Error('无效的会话列表');
-    return json.data as SessionInfo[];
+    return withRequestTimeout(async signal => {
+      const res = await fetch(`${this.base}api/sessions`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (!json?.ok) throw new Error(String(json?.error ?? '读取会话失败'));
+      if (!Array.isArray(json.data)) throw new Error('无效的会话列表');
+      return json.data as SessionInfo[];
+    }, SESSION_REQUEST_TIMEOUT_MS);
   }
 
   /** 只取存活会话：会话 id → 会话信息；接口失败返回 null（不要当成“没有会话”）。 */
@@ -388,12 +396,14 @@ export class App {
       }
       this.sessionMeta = live;
 
-      // 服务端已不存在的会话：移除对应标签页（不重复 DELETE）。
-      for (let i = this.tabs.length - 1; i >= 0; i -= 1) {
-        const sid = this.tabs[i].session.sid;
-        if (sid && snapshot.get(this.tabs[i]) === sid && !live.has(sid) && !this.closingSids.has(sid)) {
-          await this.removeTab(i, false);
-        }
+      // 保留已收到退出帧的终端，用户可以查看末尾输出、关闭或手动重启。
+      // 轮询可能比 WebSocket 的最后输出/退出帧先到；连接仍在线时不抢先拆视图。
+      // 遍历请求开始时的标签对象，而不是跨 await 保存可能发生变化的下标。
+      for (const [tab, sid] of snapshot) {
+        if (!sid || tab.session.sid !== sid || live.has(sid) || this.closingSids.has(sid)
+          || tab.session.isExited || tab.session.connState === 'online') continue;
+        const index = this.tabs.indexOf(tab);
+        if (index >= 0) await this.removeTab(index, false);
       }
 
       // 别的设备新开的会话：自动出现标签页。
@@ -511,7 +521,16 @@ export class App {
           this.setTitle(id, cmd ?? defaultLabel);
         }
         const cur = this.tabs.find((t) => t.id === id);
-        if (cur) cur.pid = info.pid ?? null;
+        if (cur) {
+          cur.pid = info.pid ?? null;
+          cur.dotEl.classList.remove('on');
+        }
+        // 如果 WS 就绪帧晚到，轮询可能已把同一 sid 发现为一个标签页。保留用户
+        // 最初打开的页，只释放重复页的本地视图，不向服务端 DELETE 这份 PTY。
+        for (let i = this.tabs.length - 1; i >= 0; i -= 1) {
+          const other = this.tabs[i];
+          if (other.id > id && other.session.sid === info.sid) void this.removeTab(i, false);
+        }
         this.updateStatusBar();
         this.persist();
       },
@@ -568,7 +587,9 @@ export class App {
     this.tabstrip.appendChild(el);
     this.showEmpty(false);
     this.setBlankFlag(false);
-    session.connect();
+    // 新会话先挂载并测出真实行列数再握手，避免第一次提示符按默认尺寸换行。
+    // 恢复的后台标签也要附着，防止会话满额时服务端按「无客户端」回收。
+    if (sid) session.connect();
     this.persist();
     return tab;
   }
@@ -590,7 +611,7 @@ export class App {
     if (active) {
       active.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       active.session.mount(active.panel);
-      active.session.refreshSize();
+      if (!active.session.sid && !active.session.isExited) active.session.connect();
       active.session.focus();
       this.updateHash(active);
       this.updateConnIndicator(active.session.connState);
@@ -607,15 +628,15 @@ export class App {
    *
    * deleteSession = true：普通关闭/同步清理时调用，DELETE 服务端会话，
    * PTY 子进程会被 socket 关闭 + SIGKILL 链带下去，内存立即释放。
-   * deleteSession = false：会话已经不在服务端了（例如服务重启），
-   * 只清理本地 DOM/WS，不再发一次无意义的 DELETE。
+   * deleteSession = false：只清理本地视图（已结束的会话或客户端重复标签），
+   * 不发送 DELETE。
    */
   private async removeTab(index: number, deleteSession: boolean): Promise<void> {
     if (index < 0 || index >= this.tabs.length) return;
     const tab = this.tabs[index];
     const wasActive = index === this.activeIndex;
     const sid = tab.session.sid;
-    if (sid) this.closingSids.add(sid);
+    if (sid && deleteSession) this.closingSids.add(sid);
     this.tabs.splice(index, 1);
     tab.el.remove();
     tab.panel.remove();
@@ -633,7 +654,7 @@ export class App {
     try {
       await tab.session.close(deleteSession);
     } finally {
-      if (sid) {
+      if (sid && deleteSession) {
         // 给 DELETE 请求留一点完成时间，避免 2.5s 后的轮询把会话又加回来。
         window.setTimeout(() => this.closingSids.delete(sid), 5000);
       }
@@ -1005,9 +1026,9 @@ export class App {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       // 回到前台：先补一次会话同步（后台期间可能别的设备新建/关闭了会话），
-      // 再把每个终端的积压输出刷出去并重新 fit 尺寸。
+      // 隐藏的标签没有可测量的尺寸，切换到它时再恢复渲染。
       void this.syncSessions();
-      for (const t of this.tabs) t.session.onVisible();
+      this.tabs[this.activeIndex]?.session.onVisible();
     });
   }
 

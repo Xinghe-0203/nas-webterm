@@ -13,22 +13,28 @@ cd "${ROOT}"
 
 PORT="${DEV_PORT:-18086}"
 HOST="${DEV_HOST:-127.0.0.1}"
+case "${HOST}" in
+    127.0.0.1|'[::1]') ;;
+    *) echo "开发服务关闭管理员校验，只能监听本机回环地址。" >&2; exit 1 ;;
+esac
 BIN="${ROOT}/rust/target/release/nas-webterm"
 # build.sh 用 --target 编译，二进制落在 target/<triple>/release/ 下，这里一起兜底
 if [ ! -x "${BIN}" ]; then
-    HOST_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
+    HOST_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || true)"
     if [ -n "${HOST_TRIPLE}" ] && [ -x "${ROOT}/rust/target/${HOST_TRIPLE}/release/nas-webterm" ]; then
         BIN="${ROOT}/rust/target/${HOST_TRIPLE}/release/nas-webterm"
+    elif [ -x "${ROOT}/rust/target/debug/nas-webterm" ]; then
+        BIN="${ROOT}/rust/target/debug/nas-webterm"
     fi
 fi
 
 if [ ! -x "${BIN}" ]; then
-    echo "未找到后端二进制，请先执行：cargo build --release（目录 ${ROOT}/rust）" >&2
+    echo "未找到后端二进制，请先在 ${ROOT} 执行：cargo build --locked --manifest-path rust/Cargo.toml" >&2
     exit 1
 fi
 
 if [ ! -f "${ROOT}/app/ui/index.html" ]; then
-    echo "未找到前端产物，请先在 ${ROOT}/web 执行：npm install && npx vite build && node scripts/postbuild.mjs" >&2
+    echo "未找到前端产物，请先在 ${ROOT}/web 执行：npm ci --include=dev && npm run build -- --mode ai" >&2
     exit 1
 fi
 

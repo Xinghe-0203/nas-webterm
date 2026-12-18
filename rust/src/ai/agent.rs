@@ -7,10 +7,10 @@
 //! 为什么放服务端：PTY 在服务端，只有它能准确拿到「命令执行前后」的输出分界
 //! （`Session::output_seq` / `output_since`）。放前端只能靠猜。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -20,20 +20,20 @@ use crate::ai::{self, AiConfig, ChatMessage};
 use crate::session::Session;
 
 /// 步数上限由 `AiConfig::max_steps()` 按模型上下文窗口分档给出。
-/// 等待用户审批命令的超时（超时按「跳过」处理）
+/// 等待用户审批命令的超时（超时即停止，不默认为通过）
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 /// 命令执行后「多久没新输出」算跑完
 const QUIET_MS: u64 = 900;
 /// 单条命令最长等待时间
 const CMD_TIMEOUT_MS: u64 = 180_000;
-/// 命令输出回灌上限由 `AiConfig::observe_chars()` 按上下文窗口比例给出。
-/// 一轮里模型最多能「重新提议」几次同一条被拒的命令
-const MAX_REPEAT: usize = 2;
-/// 同一条命令在整次任务里最多执行几次。
-///
-/// 模型有时会在 A、B 两条命令之间来回跳（不是连续重复，`MAX_REPEAT` 抓不到），
-/// 直到 64 步上限才停，用户看到的就是「AI 反复循环」。这里按整次任务计数，
-/// 超过就收尾并提示，避免白烧 token、反复改机器。
+/// 不依赖下一次 HTTP 请求触发清理，正在等待的任务也要到点停下。
+const MAX_RUN_TIME: Duration = Duration::from_secs(2 * 3600);
+const RETRY_WINDOW: Duration = Duration::from_secs(30);
+/// 只留下已撤销的请求标识，不保留旧任务的大型事件缓存。
+const MAX_RETIRED_REQUESTS: usize = 1024;
+const MAX_REQUEST_ID_BYTES: usize = 128;
+/// 正文和思考合计的任务级上限，不允许异常的上游无限占用内存。
+const MAX_MODEL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAME_COMMAND: usize = 3;
 
 /// 一条等待用户审批的命令。
@@ -217,13 +217,6 @@ impl TurnRecorder {
         });
     }
 
-    /// 丢掉最后一条还没真正执行的命令卡（写 PTY 失败等异常路径）。
-    fn drop_last_command(&mut self) {
-        if matches!(self.blocks.last(), Some(HistoryBlock::Command { .. })) {
-            self.blocks.pop();
-        }
-    }
-
     /// 补上刚才那条命令的输出。
     fn fill_command_output(&mut self, output: &str, exit_code: Option<i32>, timed_out: bool) {
         if let Some(HistoryBlock::Command { command }) = self.blocks.last_mut() {
@@ -260,166 +253,128 @@ impl TurnRecorder {
 ///
 /// 用 Drop 保证所有退出路径（正常结束 / 出错 / 客户端走人）都覆盖到，
 /// 不会出现「前端一直转圈等 done」的情况。
-struct DoneGuard {
-    bus: Arc<EventBus>,
-}
+struct DoneGuard(Arc<AgentRun>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        // 统一兜底发一条 done 再收尾。
-        //
-        // 任务有十来个提前结束的出口（模型报错、命令超时停不下来、宽限期
-        // 到了、用户停止、PTY 写失败……），逐个补 done 很容易漏一个；
-        // 漏了的话，断线重连的客户端把缓冲里的事件读完、连接一断，
-        // 界面会停在「执行中」。前端对重复的 done 已经去重。
-        let _ = self.bus.publish(format!(
-            "data: {}\n\n",
-            serde_json::json!({"type": "done"})
-        ));
-        self.bus.mark_done();
+        // 声明在 TurnRecorder 之前，逆序析构保证先写历史，再放开互斥，
+        // 最后只发布一次 done。所有提前返回、取消和异常退出走同一路径。
+        self.0.finish();
     }
 }
 
 impl Drop for TurnRecorder {
     fn drop(&mut self) {
-        // 正常路径已经在发 done 之前 save 过了；这里兜住所有提前 return
-        // （前端断开、模型报错、审批超时……），保证不会漏记。
+        // DoneGuard 在本对象之后析构，所以所有路径都在 done 前完成存储。
         self.save();
     }
+}
+
+struct PendingApproval {
+    step: usize,
+    expires: tokio::time::Instant,
+    tx: oneshot::Sender<(Decision, Option<String>)>,
 }
 
 pub struct AgentRun {
     pub id: String,
     pub sid: String,
-    /// 创建时刻：用于清理卡死（前端异常消失、任务 panic）的僵尸 run
-    created: std::time::Instant,
-    /// 待审批命令 + 决定回传通道
-    pending: Mutex<Option<(usize, tokio::time::Instant, oneshot::Sender<(Decision, Option<String>)>)>>,
-    /// 当前步骤号（前端用来对齐卡片）
-    step: AtomicU64,
-    /// 是否已结束（done 已发出，可以开始新任务）
-    finished: Mutex<bool>,
-    /// 结束时刻：用于判断「客户端重试」的时间窗口
-    finished_at: Mutex<Option<std::time::Instant>>,
-    /// 事件总线：事件先存下来再广播，客户端断线重连能补上漏掉的
+    // 创建时一次性发布完整身份，避免首个 SSE 响应头丢失后读到空 id。
+    pub request_id: String,
+    pub conversation_id: String,
+    user_text: String,
+    created: Instant,
+    pending: Mutex<Option<PendingApproval>>,
+    finished_at: Mutex<Option<Instant>>,
     bus: Arc<EventBus>,
-    /// 客户端掉线宽限计时
     grace: GraceTimer,
-    /// 用户点了「停止」：不等宽限期，立刻收尾
     cancelled: AtomicBool,
-    /// 本次任务的用户请求原文：用来判断「重发的同一条请求」
-    user_text: Mutex<String>,
-    /// 客户端生成的请求 id：同一条消息的所有重试共用一个 id。
-    ///
-    /// 光靠「文本相同」判断重试会误伤：用户 30 秒内又问了一遍同样的话
-    /// 会被当成重试、直接回放旧答案。请求 id 能精确区分「同一次请求的重试」
-    /// 和「用户真的又发了一条」。
-    request_id: Mutex<String>,
-    /// 本次任务写入的聊天会话 id（断线重连时回给前端，避免上下文分裂）
-    conversation_id: Mutex<String>,
-    /// 用户点「停止」时唤醒所有等待点（模型流 / 等审批 / 等命令）
     stop_notify: tokio::sync::Notify,
 }
 
 impl AgentRun {
-    fn new(id: String, sid: String) -> Self {
-        Self {
-            id,
-            sid,
-            created: std::time::Instant::now(),
+    fn new(sid: &str, request_id: &str, text: &str, conversation: Option<&str>) -> std::io::Result<Self> {
+        Ok(Self {
+            id: super::history::new_id("run")?,
+            sid: sid.to_owned(),
+            request_id: request_id.to_owned(),
+            conversation_id: match conversation {
+                Some(id) => id.to_owned(),
+                None => super::history::new_id("conv")?,
+            },
+            user_text: text.to_owned(),
+            created: Instant::now(),
             pending: Mutex::new(None),
-            step: AtomicU64::new(0),
-
-            finished: Mutex::new(false),
             finished_at: Mutex::new(None),
             bus: Arc::new(EventBus::new()),
             grace: GraceTimer::new(),
             cancelled: AtomicBool::new(false),
-            user_text: Mutex::new(String::new()),
-            request_id: Mutex::new(String::new()),
-            conversation_id: Mutex::new(String::new()),
             stop_notify: tokio::sync::Notify::new(),
-        }
+        })
     }
 
-    /// 本次请求的客户端 id（空 = 老客户端，只能按文本判断重试）。
-    pub fn request_id(&self) -> String {
-        self.request_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// 记录客户端请求 id（任务开始时同步设置）。
-    pub fn set_request_id(&self, id: &str) {
-        *self.request_id.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
-    }
-
-    /// 本次任务写入的聊天会话 id。
-    pub fn conversation_id(&self) -> String {
-        self.conversation_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// 记录聊天会话 id（任务开始前同步设置）。
-    pub fn set_conversation_id(&self, id: &str) {
-        *self.conversation_id.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
-    }
-
-    /// 本次任务的用户请求原文。
-    pub fn user_text(&self) -> String {
-        self.user_text.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// 记录用户请求原文（任务开始时调用一次）。
-    pub fn set_user_text(&self, text: &str) {
-        *self.user_text.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
-    }
-
-    /// 事件总线（客户端断线重连要靠它补发漏掉的事件）。
     pub fn bus(&self) -> Arc<EventBus> {
         self.bus.clone()
     }
 
-    /// 用户点了「停止」：不等宽限期，立刻收尾。
+    fn finish(&self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        {
+            let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
+            if finished.is_some() {
+                return;
+            }
+            *finished = Some(Instant::now());
+        }
+        self.bus.publish(ev(serde_json::json!({"type": "done"})));
+        self.bus.mark_done();
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        // 唤醒所有还在等的地方：不唤醒的话，等审批 / 等命令的分支
-        // 要等到超时（最长 10 分钟）才会发现「用户已经点了停止」。
         self.stop_notify.notify_waiters();
     }
 
-    /// 是否被用户叫停。
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || self.created.elapsed() >= MAX_RUN_TIME
     }
 
-    /// 等到「用户点了停止」为止（已经停止时立即返回）。
-    ///
-    /// 先注册通知再检查标记：cancel() 可能正好发生在两者之间，
-    /// 顺序反了会漏掉这一次唤醒，等审批的分支就又要干等 10 分钟。
-    pub async fn wait_stop(&self) {
-        if self.is_cancelled() {
-            return;
-        }
+    async fn wait_stop(&self) {
         let notified = self.stop_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
-        notified.await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until((self.created + MAX_RUN_TIME).into()) => self.cancel(),
+        }
     }
 
-    /// 客户端是否还在看。
-    ///
-    /// 还在 → 正常跑；不在了 → 最多等宽限期，等它回来接着跑。
-    /// 返回 false 表示该收尾了（宽限期过了，或用户点了停止）。
-    pub async fn wait_client(&self) -> bool {
+    /// 只有用户仍在场、任务仍有效时，才能准备输入或继续下一步。
+    fn can_dispatch(&self) -> bool {
+        !self.is_cancelled() && !self.is_finished() && self.bus.has_subscribers()
+    }
+
+    /// 审批和写入之间还要等待提示符，且输入队列可能背压。即使已经批准，
+    /// 也不能在用户停止、连接丢失或会话关闭后把尚未提交的输入排入队列。
+    async fn dispatch(&self, session: &Session, bytes: Vec<u8>) -> Result<(), String> {
+        let stopped = || Err("任务已停止或客户端断开，未提交新输入".to_owned());
+        if !self.can_dispatch() || !session.is_alive() {
+            return stopped();
+        }
+        tokio::select! {
+            biased;
+            _ = self.wait_stop() => stopped(),
+            _ = self.bus.wait_no_subscribers() => stopped(),
+            result = session.write_input(bytes) => result,
+        }
+    }
+
+    async fn wait_client(&self) -> bool {
         loop {
-            if self.is_cancelled() {
+            if self.is_cancelled() || self.is_finished() {
                 return false;
             }
             if self.bus.has_subscribers() {
@@ -430,59 +385,97 @@ impl AgentRun {
             if self.grace.expired() {
                 return false;
             }
-            // 用 select 而不是纯 sleep：用户点停止时立刻醒来，
-            // 不用再等最多 200ms 的轮询间隔。
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                _ = self.wait_stop() => {}
+                _ = self.wait_stop() => return false,
             }
         }
     }
 
-    /// 前端提交审批结果。返回 false 表示没有待审批的命令（可能已超时）。
+    /// 反复断开、重连都要继续受停止和宽限期约束，不独占模型流或命令等待。
+    async fn wait_detached(&self) {
+        loop {
+            self.bus.wait_no_subscribers().await;
+            if !self.wait_client().await {
+                return;
+            }
+        }
+    }
+
+    /// 同一 run 中 step 单调递增，每条审批仅能匹配、消费一次。
     pub fn decide(&self, step: Option<usize>, decision: Decision, command: Option<String>) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_cancelled() || self.is_finished() ||
-            !pending.as_ref().is_some_and(|(expected, expires, _)| Some(*expected) == step && tokio::time::Instant::now() < *expires) {
+        if self.is_cancelled() || self.is_finished()
+            || command.as_deref().is_some_and(|c| decision != Decision::Run || c.trim().is_empty())
+            || !pending.as_ref().is_some_and(|p| Some(p.step) == step && tokio::time::Instant::now() < p.expires)
+        {
             return false;
         }
-        let (_, _, tx) = pending.take().unwrap();
-        tx.send((decision, command)).is_ok()
+        pending.take().unwrap().tx.send((decision, command)).is_ok()
     }
 
-    /// 还认不认这个任务。
-    ///
-    /// * 还在跑 → 认；
-    /// * 刚结束（30 秒内）→ 也认：客户端可能正好在「done 之后、结果收到之前」
-    ///   掉了连接，带着同一条请求重试，这时要接回原结果而不是重跑一遍；
-    /// * 结束很久了 → 不认，当成新任务（用户可能真的又问了一遍同样的话）。
     pub fn is_retryable(&self) -> bool {
-        if !self.is_finished() {
-            return true;
-        }
-        let at = *self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
-        at.map(|t| t.elapsed() < std::time::Duration::from_secs(30))
-            .unwrap_or(false)
+        self.finished_at.lock().unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|at| at.elapsed() < RETRY_WINDOW)
     }
 
-    /// 任务是否已结束（done 已发出）。
-    ///
-    /// 用它在「能不能开始新任务」的判断上：done 之后前端就会允许用户
-    /// 发下一条消息，服务端必须同步放开，否则新消息会被 409 拦住。
-    pub fn is_finished(&self) -> bool {
-        *self.finished.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// 超过 2 小时还没结束的 run 一律视为僵尸（正常任务有步数上限 + 审批超时）。
-    pub fn is_stale(&self) -> bool {
-        self.created.elapsed() > Duration::from_secs(2 * 3600)
+    fn is_finished(&self) -> bool {
+        self.finished_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
-/// 所有进行中的任务。
+pub enum RunClaim {
+    Start(Arc<AgentRun>),
+    Replay(Arc<AgentRun>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    Busy,
+    Expired,
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct Registry {
+    by_sid: HashMap<String, Arc<AgentRun>>,
+    retired: VecDeque<(String, String, Instant)>,
+}
+
+impl Registry {
+    fn retire(&mut self, sid: &str, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        while self.retired.len() >= MAX_RETIRED_REQUESTS {
+            self.retired.pop_front();
+        }
+        self.retired.push_back((sid.to_owned(), request_id.to_owned(), Instant::now()));
+    }
+
+    fn prune(&mut self) {
+        while self.retired.front().is_some_and(|(_, _, at)| at.elapsed() >= MAX_RUN_TIME) {
+            self.retired.pop_front();
+        }
+        let mut expired = Vec::new();
+        self.by_sid.retain(|_, run| {
+            if run.is_retryable() {
+                return true;
+            }
+            expired.push(run.clone());
+            false
+        });
+        for run in expired {
+            self.retire(&run.sid, &run.request_id);
+        }
+    }
+}
+
+/// 判重、检查同一 PTY 的独占权、登记任务在一把锁内原子完成。
 #[derive(Default)]
 pub struct AgentStore {
-    runs: Mutex<HashMap<String, Arc<AgentRun>>>,
+    registry: Mutex<Registry>,
 }
 
 impl AgentStore {
@@ -490,89 +483,72 @@ impl AgentStore {
         Self::default()
     }
 
-    /// 创建一个任务；同一个会话同时只允许一个 agent 在跑。
-    ///
-    /// 两个任务同时操作同一个 PTY 是最糟糕的情况：都会写命令、都从回放
-    /// 缓冲读输出，彼此把对方的输出当成自己的结果，表现就是命令乱序、
-    /// 重复执行、AI 已经汇报完了终端里还在跑另一条命令。多开页面 / 多个
-    /// 浏览器同时点发送很容易触发，所以必须在服务端做互斥，不能只靠前端
-    /// 的 busy 状态（那只管得住当前页面）。
-    pub fn create(&self, sid: &str) -> Result<Arc<AgentRun>, String> {
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        // 顺手清掉已结束 / 僵尸任务，避免长期累积（每个 run 都会抓住一个 Session 引用）。
-        // 已结束的留 30 秒：客户端可能刚好在 done 之后重试，要能接回原结果。
-        runs.retain(|_, r| {
-            if r.is_stale() && !r.is_finished() {
-                r.cancel();
-                return true; // Keep ownership until the cancelled worker finishes.
-            }
-            r.is_retryable() && !r.is_stale()
-        });
-        if runs.values().any(|r| r.sid == sid) {
-            return Err("该会话已有 AI 任务正在运行，请等它结束或先停止".to_string());
+    pub fn claim(
+        &self, sid: &str, request_id: &str, text: &str, conversation: Option<&str>, after: u64,
+    ) -> Result<RunClaim, ClaimError> {
+        if request_id.len() > MAX_REQUEST_ID_BYTES || text.trim().is_empty() {
+            return Err(ClaimError::Invalid);
         }
-        let id = format!("run-{}", random_id());
-        let run = Arc::new(AgentRun::new(id.clone(), sid.to_string()));
-        runs.insert(id, run.clone());
-        Ok(run)
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.prune();
+        if registry.retired.iter().any(|(s, id, _)| s == sid && id == request_id) {
+            return Err(ClaimError::Expired);
+        }
+        if let Some(run) = registry.by_sid.get(sid) {
+            let same = if request_id.is_empty() {
+                run.user_text == text
+            } else {
+                run.request_id == request_id
+            };
+            if same {
+                if run.user_text != text || conversation.is_some_and(|id| id != run.conversation_id) {
+                    return Err(ClaimError::Invalid);
+                }
+                return Ok(RunClaim::Replay(run.clone()));
+            }
+            if !run.is_finished() {
+                return Err(ClaimError::Busy);
+            }
+        }
+        // 非零游标一定来自既有任务，不能退化成一次全新执行。
+        if after != 0 {
+            return Err(ClaimError::Expired);
+        }
+        let run = Arc::new(AgentRun::new(sid, request_id, text, conversation)
+            .map_err(|_| ClaimError::Unavailable)?);
+        if let Some(previous) = registry.by_sid.insert(sid.to_owned(), run.clone()) {
+            registry.retire(sid, &previous.request_id);
+        }
+        Ok(RunClaim::Start(run))
     }
 
-    /// 把一个任务从表里移除（任务已完成、且要开始新任务时用）。
-    pub fn remove(&self, id: &str) {
-        self.runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-    }
-
-    /// 找出这个会话上的任务（包括刚结束、事件还没读完的）。
-    ///
-    /// 为什么连「已结束」的也要返回：客户端可能正好在任务跑完、
-    /// 响应丢失的瞬间重试，此时它的结果还在事件缓冲里。如果这里直接
-    /// 看不到它，服务端会当成新任务再跑一遍——同一串命令就被执行两次。
-    /// 调用方会先比对「是不是同一条请求」，不是的话再把旧任务清掉。
-    pub fn find_by_sid(&self, sid: &str) -> Option<Arc<AgentRun>> {
-        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        runs.values()
-            .find(|r| r.sid == sid && !r.is_stale() && r.is_retryable())
+    pub fn find_request(&self, sid: &str, request_id: &str) -> Option<Arc<AgentRun>> {
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.by_sid.get(sid)
+            .filter(|run| !request_id.is_empty() && run.request_id == request_id)
             .cloned()
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<AgentRun>> {
-        self.runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.by_sid.values().find(|run| run.id == id).cloned()
     }
 
-    /// 标记任务「逻辑上已结束」。
-    ///
-    /// 只是让 `create()` 知道这个会话可以开始新任务了；事件流仍然开着，
-    /// 客户端还能把最后的输出读完（`is_done` 才是真正的收尾）。
-    pub fn finish(&self, id: &str) {
-        if let Some(run) = self.get(id) {
-            // 先记结束时刻再置 finished：反过来的话，存在一个极短的窗口
-            // 「is_finished 为真、finished_at 还是 None」，此时 is_retryable()
-            // 会判 false，客户端带着同一个 runId 重试就接不回原任务了。
-            {
-                let mut at = run.finished_at.lock().unwrap_or_else(|e| e.into_inner());
-                if at.is_none() {
-                    *at = Some(std::time::Instant::now());
-                }
-            }
-            *run.finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    /// 点击停止时可能连响应头都没收到。若停止先到，记下短小的请求标识，
+    /// 使稍后才到的原始请求也无法启动。不能误停同一会话中的其他任务。
+    pub fn stop_request(&self, sid: &str, request_id: &str) -> bool {
+        if sid.is_empty() || sid.len() > MAX_REQUEST_ID_BYTES
+            || request_id.is_empty() || request_id.len() > MAX_REQUEST_ID_BYTES {
+            return false;
         }
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = registry.by_sid.get(sid).filter(|r| r.request_id == request_id) {
+            run.cancel();
+        } else {
+            registry.retire(sid, request_id);
+        }
+        true
     }
-}
-
-fn random_id() -> String {
-    use std::io::Read;
-    let mut buf = [0u8; 12];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// SSE 事件（发给前端的一行 JSON）。
@@ -580,13 +556,58 @@ fn ev(v: serde_json::Value) -> String {
     format!("data: {}\n\n", v)
 }
 
-/// 跑一次 agent 任务，事件通过 `tx` 推给前端。
-///
-/// 前端断开（`tx` 关闭）就立刻停下，不要继续烧 token。
+/// HTTP 传输和协议结束标记缺一不可；截断内容不能触发后续操作。
+#[derive(Default)]
+struct StreamCompletion {
+    end_seen: bool,
+    transfer_ok: bool,
+}
+
+impl StreamCompletion {
+    fn accept(&mut self, delta: &ai::StreamDelta) -> bool {
+        if delta.error.is_some() || (self.end_seen && (!delta.text.is_empty() || !delta.reasoning.is_empty())) {
+            return false;
+        }
+        self.end_seen |= delta.done;
+        true
+    }
+
+    fn complete(&self) -> bool {
+        self.end_seen && self.transfer_ok
+    }
+}
+
+/// 同时检测连续重复、A/B 交替及更长周期。最多 64 步，不解释或
+/// 改写命令语义；只去掉首尾空白。审批前、实际输入前分别检查。
+#[derive(Default)]
+struct LoopGuard {
+    recent: Vec<String>,
+}
+
+impl LoopGuard {
+    fn accept(&mut self, command: &str) -> bool {
+        let key = command.trim();
+        if key.is_empty() || self.recent.iter().filter(|s| s.as_str() == key).count() >= MAX_SAME_COMMAND {
+            return false;
+        }
+        self.recent.push(key.to_owned());
+        let n = self.recent.len();
+        !(1..=n / 2).any(|width| {
+            self.recent[n - 2 * width..n - width] == self.recent[n - width..]
+        })
+    }
+}
+
+fn stop_loop(recorder: &mut TurnRecorder, bus: &EventBus) {
+    let notice = "\n> 检测到重复命令或循环，本次任务已停止，没有再次执行这条命令。\n";
+    recorder.push_text(notice);
+    bus.publish(ev(serde_json::json!({"type": "md", "text": notice})));
+}
+
+/// 跑一次 agent 任务；连接中断后可以续传，宽限期内不推送新输入。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_task(
     run: Arc<AgentRun>,
-    store: Arc<AgentStore>,
     cfg: AiConfig,
     session: Arc<Session>,
     user_text: String,
@@ -594,11 +615,9 @@ pub async fn run_task(
     terminal_context: Option<String>,
     memory: Option<String>,
     memory_path: std::path::PathBuf,
-    conversation_id: String,
     history_store: Arc<ChatHistory>,
     generation: u64,
     continued: bool,
-    bus: Arc<EventBus>,
 ) {
     crate::log_info!(
         "AI agent 任务 {} 开始（会话 {}）：{}",
@@ -606,12 +625,9 @@ pub async fn run_task(
         run.sid,
         crate::log::preview(&user_text, 80)
     );
-    // 任务结束（无论怎么结束）都要通知总线，让前端的流收尾
-    let _done = DoneGuard {
-        bus: bus.clone(),
-    };
-    // 这次任务的一轮对话，结束时写进聊天记录。
-    let mut recorder = TurnRecorder::new(history_store, conversation_id, user_text.clone(), generation, continued);
+    let _done = DoneGuard(run.clone());
+    let bus = run.bus();
+    let mut recorder = TurnRecorder::new(history_store, run.conversation_id.clone(), user_text.clone(), generation, continued);
     let mut messages: Vec<serde_json::Value> = Vec::new();
     // 只带最近 N 轮（一轮 = 用户 + 助手两条），由设置决定
     let keep = cfg.history_turns().saturating_mul(2);
@@ -651,10 +667,9 @@ pub async fn run_task(
     let started = std::time::Instant::now();
     let mut steps_used = 0usize;
     let mut mem_written = false;
-    let mut repeats = 0usize;
-    let mut last_cmd = String::new();
-    // 整次任务内每条命令的执行次数（防止 A→B→A→B 式反复循环）
-    let mut command_counts: HashMap<String, usize> = HashMap::new();
+    let mut proposals = LoopGuard::default();
+    let mut dispatched = LoopGuard::default();
+    let mut remaining_bytes = MAX_MODEL_BYTES;
     // bash 提示符完成标记能否使用：第一次命令探测一次，失败后整个任务
     // 不再每条命令都白等 1.2 秒，也不重复刷同一条 WARN。
     let mut prompt_marker_available = session.supports_prompt_marker();
@@ -678,10 +693,12 @@ pub async fn run_task(
                 run.id,
                 step
             );
-            store.finish(&run.id);
             return;
         }
-        run.step.store(step as u64, Ordering::Relaxed);
+        if !session.is_alive() {
+            bus.publish(ev(serde_json::json!({"type": "error", "error": "终端会话已结束，任务停止"})));
+            return;
+        }
         steps_used = step + 1;
         // ---- 1. 调模型（流式）----
         // 步数多、输出大时先把消息压进窗口预算，避免上游直接 400
@@ -700,14 +717,13 @@ pub async fn run_task(
             Ok(r) => r,
             Err(e) => {
                 let _ = bus.publish(ev(serde_json::json!({"type": "error", "error": e})));
-                store.finish(&run.id);
                 return;
             }
         };
 
         let mut acc = String::new();
         let mut stderr = String::new();
-        let mut ok = false;
+        let mut completion = StreamCompletion::default();
         // 已经通过 `md` 事件发到前端的字节数。命令标签/代码块出现后，后面的
         // 文字先扣住不发：很多模型会在标签后面补一段「已完成」的结论，旧实现
         // 会把它立刻显示出来，然后才执行命令——用户看到的就是
@@ -717,34 +733,16 @@ pub async fn run_task(
         // `first_command_start` 确认真正的命令位置，避免把普通代码块也永久扣住。
         let mut md_sent = 0usize;
         let mut md_hold: Option<usize> = None;
+        let detached = run.wait_detached();
+        tokio::pin!(detached);
         loop {
-            // 等模型下一片，同时能被「停止」唤醒：模型偶尔会停顿好几秒
-            // 才吐下一片，只靠每片检查 cancelled 的话，用户点了停止还要
-            // 干等到下一片来才真正停。
             let next = tokio::select! {
+                biased;
+                _ = run.wait_stop() => return,
+                _ = &mut detached => return,
                 next = rx.recv() => next,
-                _ = run.wait_stop() => None,
             };
-            let Some(evt) = next else {
-                // 用户点了「停止」：立刻中断模型流，不用等它跑完。
-                // （只是「客户端断开」的话，模型流会继续跑完——钱已经花了，
-                //    输出还能补发给重连的客户端。）
-                if run.is_cancelled() {
-                    crate::log_info!("AI agent 任务 {} 用户点了停止，中止模型流", run.id);
-                } else {
-                    // 模型流正常结束（没有更多事件）
-                    break;
-                }
-                drop(rx);
-                store.finish(&run.id);
-                return;
-            };
-            if run.is_cancelled() {
-                crate::log_info!("AI agent 任务 {} 用户点了停止，中止模型流", run.id);
-                drop(rx);
-                store.finish(&run.id);
-                return;
-            }
+            let Some(evt) = next else { break };
             if !run.bus.has_subscribers() {
                 // 客户端断了，但这次模型调用已经付过钱了：让它跑完，
                 // 输出照样记进聊天记录，客户端回来能补看到。
@@ -762,12 +760,18 @@ pub async fn run_task(
             match evt {
                 ai::StreamEvent::Line(line) => {
                     if let Some(d) = ai::parse_sse_line(&line) {
-                        if let Some(err) = d.error {
-                            let msg = ai::friendly_model_error(&err);
-                            let _ = bus.publish(ev(serde_json::json!({"type": "error", "error": msg})));
-                            store.finish(&run.id);
+                        if !completion.accept(&d) {
+                            let msg = d.error.as_deref().map(|err| ai::friendly_model_error(err, &cfg.api_key))
+                                .unwrap_or_else(|| "模型在结束后又返回了内容，本轮未执行命令。".to_owned());
+                            bus.publish(ev(serde_json::json!({"type": "error", "error": msg})));
                             return;
                         }
+                        let received = d.reasoning.len().saturating_add(d.text.len());
+                        let Some(left) = remaining_bytes.checked_sub(received) else {
+                            bus.publish(ev(serde_json::json!({"type": "error", "error": "模型输出已超过任务上限，已停止处理"})));
+                            return;
+                        };
+                        remaining_bytes = left;
                         if !d.reasoning.is_empty() {
                             recorder.push_thinking(&d.reasoning);
                             let _ = bus.publish(ev(serde_json::json!({
@@ -803,13 +807,10 @@ pub async fn run_task(
                                 md_sent = emit_to;
                             }
                         }
-                        if d.done {
-                            ok = true;
-                        }
                     }
                 }
                 ai::StreamEvent::Finished { success, stderr: se } => {
-                    ok = success;
+                    completion.transfer_ok = success;
                     stderr = se;
                     break;
                 }
@@ -824,12 +825,18 @@ pub async fn run_task(
                 "seconds": seconds,
             })));
         }
-        if !ok && acc.is_empty() {
-            let _ = bus.publish(ev(serde_json::json!({
-                    "type": "error",
-                    "error": format!("模型调用失败：{}", ai::friendly_model_error(&stderr)),
-                })));
-            store.finish(&run.id);
+        if !completion.complete() || acc.trim().is_empty() {
+            let error = if !completion.transfer_ok && !stderr.trim().is_empty() {
+                format!("模型调用失败：{}", ai::friendly_model_error(&stderr, &cfg.api_key))
+            } else if !completion.complete() {
+                "模型回复中断，已停止处理，本轮未执行命令。".to_owned()
+            } else {
+                "模型没有返回正文，任务已停止。".to_owned()
+            };
+            bus.publish(ev(serde_json::json!({"type": "error", "error": error})));
+            return;
+        }
+        if run.is_cancelled() {
             return;
         }
 
@@ -881,17 +888,10 @@ pub async fn run_task(
             cmds.len()
         );
         let Some(cmd) = cmds.into_iter().next() else {
-            // 先落盘再发 done：前端收到 done 会立刻允许下一条消息，
-            // 若这时会话还没写入，续聊会被当成新会话而断开。
-            recorder.save();
-            let _ = bus.publish(ev(serde_json::json!({"type": "done", "text": acc.clone()})));
-            // 先标记 run 结束，再做「长期记忆兜底提取」这个额外的模型请求：
-            // 前端已经收到 done、可以立刻发下一条任务，服务端不能还因为旧 run
-            // 没结束而返回 409「已有任务正在运行」。
-            store.finish(&run.id);
             // 兜底记忆提取可能还要几秒（又一次模型调用）。放到后台任务里做，
             // 不占着当前任务的收尾：DoneGuard 会在函数返回时立刻关闭事件流，
             // 前端不会因为「done 之后还挂着连接」而以为任务没结束。
+            let run_id = run.id.clone();
             tokio::spawn(async move {
                 finish_with_memory(
                     &cfg,
@@ -899,7 +899,7 @@ pub async fn run_task(
                     &acc,
                     &memory_path,
                     mem_written,
-                    &run.id,
+                    &run_id,
                     steps_used,
                     started,
                 )
@@ -908,49 +908,11 @@ pub async fn run_task(
             return;
         };
 
-        if cmd.command == last_cmd {
-            repeats += 1;
-            if repeats >= MAX_REPEAT {
-                recorder.push_text("\n> 该命令已被跳过多次，先停下。换个思路再试。\n");
-                let _ = bus.publish(ev(serde_json::json!({
-                        "type": "md",
-                        "text": "\n> 该命令已被跳过多次，先停下。换个思路再试。\n",
-                    })));
-                recorder.save();
-                let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
-                store.finish(&run.id);
-                return;
-            }
-        } else {
-            repeats = 0;
-            last_cmd = cmd.command.clone();
+        if !proposals.accept(&cmd.command) {
+            stop_loop(&mut recorder, &bus);
+            return;
         }
-
-        // 整次任务内的总次数：模型交替提议 A、B、A、B 时，只看「连续重复」
-        // 是抓不到的，会一路跑到步数上限。
-        let times = command_counts
-            .entry(cmd.command.clone())
-            .or_insert(0usize);
-        *times += 1;
-        if *times > MAX_SAME_COMMAND {
-            let notice = format!(
-                "\n> 命令 `{}` 已经在本次任务里执行/提议了 {} 次，先停在这里。请根据已有输出给出结论，或换一种做法。\n",
-                cmd.command, *times
-            );
-            recorder.push_text(&notice);
-            let _ = bus.publish(ev(serde_json::json!({
-                    "type": "md",
-                    "text": notice,
-                })));
-            recorder.save();
-            let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
-            crate::log_warn!(
-                "AI agent {} 检测到重复命令循环，停止：{}（第 {} 次）",
-                run.id,
-                crate::log::preview(&cmd.command, 120),
-                *times
-            );
-            store.finish(&run.id);
+        if !run.wait_client().await {
             return;
         }
 
@@ -975,7 +937,7 @@ pub async fn run_task(
         let expires = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
         let approval = (!auto).then(|| {
             let (tx, rx) = oneshot::channel();
-            *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, expires, tx));
+            *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingApproval { step, expires, tx });
             rx
         });
         let _ = bus.publish(ev(serde_json::json!({
@@ -993,17 +955,11 @@ pub async fn run_task(
         if let Some(mut prx) = approval {
             let deadline = tokio::time::sleep_until(expires);
             tokio::pin!(deadline);
-            let disconnected = async {
-                loop {
-                    bus.wait_no_subscribers().await;
-                    if !run.wait_client().await { break; }
-                }
-            };
             let decided = tokio::select! {
                 biased;
                 _ = run.wait_stop() => None,
                 _ = &mut deadline => None,
-                _ = disconnected => None,
+                _ = run.wait_detached() => None,
                 r = &mut prx => r.ok(),
             };
             let (decision, edited) = match decided {
@@ -1011,18 +967,12 @@ pub async fn run_task(
                 // 超时 / 用户停止 / 前端断开：按停止处理
                 _ => {
                     run.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    recorder.save();
-                    let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
-                    store.finish(&run.id);
                     return;
                 }
             };
 
             match decision {
                 Decision::Stop => {
-                    recorder.save();
-                    let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
-                    store.finish(&run.id);
                     return;
                 }
                 Decision::Skip => {
@@ -1035,41 +985,25 @@ pub async fn run_task(
                 Decision::Run => {}
             }
 
-            // 用户在卡片里改过命令就用改后的
-            if let Some(c) = edited {
-                let c = c.trim().to_string();
-                if !c.is_empty() {
-                    // 改完可能变成高危命令，必须重新确认
-                    let verdict = ai::classify_for_exec(&c);
-                    if verdict.danger && !pending.danger {
-                        let _ = bus.publish(ev(serde_json::json!({
-                                "type": "error",
-                                "error": format!(
-                                    "改后的命令属于高危操作（{}），已放弃执行",
-                                    verdict.reason
-                                ),
-                            })));
-                        messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": "用户改后的命令被判定为高危，未执行。请换一个安全的方案。",
-                        }));
-                        continue;
-                    }
-                    to_run = c;
+            if let Some(edited) = edited {
+                let edited = edited.trim();
+                // 一条高危命令的确认不能被复用为另一条命令的确认。
+                if edited.is_empty() || (edited != pending.command && ai::classify_for_exec(edited).danger) {
+                    bus.publish(ev(serde_json::json!({
+                        "type": "error", "error": "改后的命令为空或属于高危操作，未执行。"
+                    })));
+                    return;
                 }
+                to_run = edited.to_owned();
             }
         }
-
-        // 到这里命令一定会执行（用户改过就用改后的版本），记进聊天记录。
-        recorder.push_command(&HistoryCommand {
-            command: to_run.clone(),
-            purpose: pending.purpose.clone(),
-            output: String::new(),
-            exit_code: None,
-            timed_out: false,
-            danger: pending.danger,
-            auto,
-        });
+        if !dispatched.accept(&to_run) {
+            stop_loop(&mut recorder, &bus);
+            return;
+        }
+        if !run.wait_client().await {
+            return;
+        }
 
         // ---- 3. 写进 PTY 并回收输出 ----
         // 先清掉 shell 里可能存在的半行输入：用户在终端里敲了一半中文后
@@ -1082,12 +1016,20 @@ pub async fn run_task(
         // 真正出现再开始写命令，避免把「^C 回显」算进下一条命令的输出。
         let mut marker_supported = prompt_marker_available;
         let clear_before = session.output_seq();
-        let _ = session.write_input(vec![0x03]).await;
+        if let Err(error) = run.dispatch(&session, vec![0x03]).await {
+            bus.publish(ev(serde_json::json!({"type": "error", "error": error})));
+            return;
+        }
         if marker_supported {
             // 同时验证标记是否真的生效：用户的 .bashrc 可能覆盖 PROMPT_COMMAND，
             // 或者会话里 exec 过别的 shell。1200ms 内没看到标记就退回
             // 「输出安静」判断，避免每条命令都白等 3 分钟超时。
-            let (_, _, missing) = session.wait_for_prompt(clear_before, 1200).await;
+            let (_, _, missing) = tokio::select! {
+                biased;
+                _ = run.wait_stop() => return,
+                _ = bus.wait_no_subscribers() => return,
+                result = session.wait_for_prompt(clear_before, 1200) => result,
+            };
             if missing {
                 marker_supported = false;
                 // 会话里没有这个标记：本次任务后续命令直接走静默判断，
@@ -1106,6 +1048,9 @@ pub async fn run_task(
             // 非 bash：没有完成标记，只能等一小段回显
             let clear_at = session.output_seq();
             for _ in 0..12 {
+                if !run.can_dispatch() {
+                    return;
+                }
                 if session.output_seq() > clear_at {
                     break;
                 }
@@ -1115,12 +1060,20 @@ pub async fn run_task(
         let seq = session.output_seq();
         let mut bytes = to_run.as_bytes().to_vec();
         bytes.push(b'\r');
-        if let Err(e) = session.write_input(bytes).await {
-            recorder.drop_last_command();
+        if let Err(e) = run.dispatch(&session, bytes).await {
             let _ = bus.publish(ev(serde_json::json!({"type": "error", "error": e})));
-            store.finish(&run.id);
             return;
         }
+        // 只有成功提交输入后才写入历史。审批中止或准备阶段断开都不算执行。
+        recorder.push_command(&HistoryCommand {
+            command: to_run.clone(),
+            purpose: pending.purpose.clone(),
+            output: String::new(),
+            exit_code: None,
+            timed_out: false,
+            danger: pending.danger,
+            auto,
+        });
         let _ = bus.publish(ev(serde_json::json!({
                 "type": "exec",
                 "step": step,
@@ -1128,38 +1081,25 @@ pub async fn run_task(
             })));
 
         let cmd_started = std::time::Instant::now();
-        // 命令等待也要能被「停止 / 关页面」打断：SSE 连接一断开就 Ctrl+C
-        // 收尾，不要让用户点了停止后服务端还因为旧任务在等命令而返回 409。
-        let mut wait_command = Box::pin(async {
+        // 不要在首次重连后直接 await 命令：那会绕开后续的停止和掉线。
+        let wait_command = async {
             if marker_supported {
                 session.wait_for_prompt(seq, CMD_TIMEOUT_MS).await
             } else {
-                let (text, _seq2, to) = session.wait_quiet(seq, QUIET_MS, CMD_TIMEOUT_MS).await;
+                let (text, _, to) = session.wait_quiet(seq, QUIET_MS, CMD_TIMEOUT_MS).await;
                 (text, None, to)
             }
-        });
-        let (output, exit_code, timed_out) = tokio::select! {
-            r = &mut wait_command => r,
-            // 用户点了「停止」：当前命令已经在 PTY 里跑了，先让它跑完
-            // （立刻 Ctrl+C 可能留下半截输出），但不再回灌模型、也不再执行后续命令。
-            _ = run.wait_stop() => {
-                crate::log_info!("AI agent 任务 {} 等待命令时用户点了停止", run.id);
-                let _ = session.write_input(vec![0x03]).await;
-                store.finish(&run.id);
-                return;
-            }
-            _ = bus.wait_no_subscribers() => {
-                // 命令已经写进 PTY 了，让它跑完；但客户端不在，
-                // 拿到输出后不再回灌模型、也不再执行后续命令。
-                if !run.wait_client().await {
-                    let _ = session.write_input(vec![0x03]).await;
-                    crate::log_info!("AI agent 任务 {} 等待命令时客户端未回来，已停止", run.id);
-                    store.finish(&run.id);
-                    return;
-                }
-                // 客户端回来了：继续等这条命令跑完
-                wait_command.await
-            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = run.wait_stop() => None,
+            _ = run.wait_detached() => None,
+            result = wait_command => Some(result),
+        };
+        let Some((output, exit_code, timed_out)) = result else {
+            let _ = session.write_input(vec![0x03]).await;
+            recorder.fill_command_output("任务已停止，未确认命令退出状态。", None, false);
+            return;
         };
         // 超时说明命令可能还在跑（tail -f、交互式程序、卡住的网络命令）。
         // 必须先 Ctrl+C 停掉它，否则下一轮会把下一条命令写进这个程序，
@@ -1171,14 +1111,14 @@ pub async fn run_task(
                 step,
                 crate::log::preview(&to_run, 120)
             );
+            let after = session.output_seq();
             let _ = session.write_input(vec![0x03]).await;
             if marker_supported {
-                let after = session.output_seq();
                 let (_, _, still_running) = session.wait_for_prompt(after, 2_000).await;
                 if still_running {
                     // 第二次 Ctrl+C：有些程序第一次只清行/退出插入模式。
-                    let _ = session.write_input(vec![0x03]).await;
                     let after = session.output_seq();
+                    let _ = session.write_input(vec![0x03]).await;
                     let (_, _, still_running) = session.wait_for_prompt(after, 1_500).await;
                     if still_running {
                         // 还停不下来就不能再往 PTY 写命令了：下一条会被这个
@@ -1196,7 +1136,6 @@ pub async fn run_task(
                             step,
                             crate::log::preview(&to_run, 120)
                         );
-                        store.finish(&run.id);
                         return;
                     }
                 }
@@ -1213,12 +1152,6 @@ pub async fn run_task(
             cmd_started.elapsed().as_millis(),
             timed_out
         );
-        // 命令已经写进 PTY（只能让它自己跑完），但客户端不在就没必要再回灌模型。
-        if !run.wait_client().await {
-            crate::log_info!("AI agent 任务 {} 命令执行后客户端未回来，停止", run.id);
-            store.finish(&run.id);
-            return;
-        }
         // 单条命令回灌上限按上下文窗口的 10% 推导
         let observe = cfg.observe_chars();
         let cleaned = clean_output(&output, &to_run);
@@ -1243,6 +1176,16 @@ pub async fn run_task(
                 "output": shown,
             })));
 
+        if timed_out || !session.is_alive() {
+            bus.publish(ev(serde_json::json!({
+                "type": "error", "error": "命令超时或终端会话结束，任务已停止，请先核对终端状态。"
+            })));
+            return;
+        }
+        if !run.wait_client().await {
+            return;
+        }
+
         // 没有输出时也要明确告诉模型「命令是执行完了的」，否则模型容易
         // 把空输出当失败、反复重试同一条命令（cd / export / true 很常见）。
         let output_for_model = if trimmed.trim().is_empty() {
@@ -1250,18 +1193,12 @@ pub async fn run_task(
         } else {
             trimmed
         };
-        let timeout_note = if timed_out {
-            "；注意：命令超过最长等待时间，已被 Ctrl+C 中断，这里只是中断前读到的部分输出"
-        } else {
-            ""
-        };
         messages.push(serde_json::json!({
             "role": "user",
             "content": format!(
-                "命令 `{}` 已执行结束（退出码：{}{}）。输出如下（可能含提示符，请忽略提示符本身）：\n```\n{}\n```\n继续：若目标未达成，给出下一条命令；若已达成，用 Markdown 总结。",
+                "命令 `{}` 已执行结束（退出码：{}）。输出如下（可能含提示符，请忽略提示符本身）：\n```\n{}\n```\n继续：若目标未达成，给出下一条命令；若已达成，用 Markdown 总结。",
                 to_run,
                 exit_code.map(|c| c.to_string()).unwrap_or_else(|| "未知（非 bash shell）".to_string()),
-                timeout_note,
                 output_for_model
             ),
         }));
@@ -1273,15 +1210,12 @@ pub async fn run_task(
             "type": "md",
             "text": notice,
         })));
-    recorder.save();
-    let _ = bus.publish(ev(serde_json::json!({"type": "done"})));
     crate::log_info!(
         "AI agent 任务 {} 结束（达到步数上限 {} 步，耗时 {:?}）",
         run.id,
         steps_used,
         started.elapsed()
     );
-    store.finish(&run.id);
 }
 
 /// 收尾：打印完成日志；如果这一轮模型没主动写长期记忆，再用一次小请求兜底提取。
@@ -1317,7 +1251,7 @@ async fn finish_with_memory(
     let mut probe_cfg = cfg.clone();
     probe_cfg.max_tokens = 256;
     probe_cfg.temperature = 0.0;
-    probe_cfg.reasoning_effort = String::new();
+    probe_cfg.use_probe_reasoning();
     probe_cfg.stream = true;
 
     let messages = vec![
@@ -1341,17 +1275,25 @@ async fn finish_with_memory(
         return;
     };
     let mut text = String::new();
+    let mut completion = StreamCompletion::default();
     while let Some(evt) = rx.recv().await {
         match evt {
             crate::ai::StreamEvent::Line(line) => {
                 if let Some(d) = crate::ai::parse_sse_line(&line) {
-                    if !d.text.is_empty() {
-                        text.push_str(&d.text);
+                    if !completion.accept(&d) || text.len().saturating_add(d.text.len()) > 64 * 1024 {
+                        return;
                     }
+                    text.push_str(&d.text);
                 }
             }
-            crate::ai::StreamEvent::Finished { .. } => break,
+            crate::ai::StreamEvent::Finished { success, .. } => {
+                completion.transfer_ok = success;
+                break;
+            }
         }
+    }
+    if !completion.complete() {
+        return;
     }
     let fact = text.trim().trim_matches('"').trim();
     if fact.is_empty()
@@ -1695,47 +1637,172 @@ fn is_in_path(word: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn claim_new(store: &AgentStore, sid: &str, request_id: &str) -> Arc<AgentRun> {
+        match store.claim(sid, request_id, "同一条问题", None, 0).unwrap() {
+            RunClaim::Start(run) => run,
+            RunClaim::Replay(_) => panic!("应创建新任务"),
+        }
+    }
+
+    fn arm(run: &AgentRun, step: usize, ttl: Duration) -> oneshot::Receiver<(Decision, Option<String>)> {
+        let (tx, rx) = oneshot::channel();
+        *run.pending.lock().unwrap() = Some(PendingApproval {
+            step, expires: tokio::time::Instant::now() + ttl, tx,
+        });
+        rx
+    }
+
     #[test]
     fn decision_only_consumes_matching_pending_step_once() {
         let store = AgentStore::new();
-        let run = store.create("session").unwrap();
-        let other = store.create("other").unwrap();
-        let (tx, mut rx) = oneshot::channel();
-        *run.pending.lock().unwrap() = Some((3, tokio::time::Instant::now() + APPROVAL_TIMEOUT, tx));
+        let run = claim_new(&store, "session", "one");
+        let other = claim_new(&store, "other", "two");
+        let mut rx = arm(&run, 3, APPROVAL_TIMEOUT);
         assert!(!other.decide(Some(3), Decision::Skip, None));
         assert!(!run.decide(None, Decision::Skip, None));
-        assert!(!run.decide(Some(2), Decision::Skip, None));
+        assert!(!run.decide(Some(2), Decision::Run, None));
+        assert!(!run.decide(Some(3), Decision::Run, Some("  ".to_string())));
         assert!(run.decide(Some(3), Decision::Skip, None));
         assert_eq!(rx.try_recv().unwrap().0, Decision::Skip);
         assert!(!run.decide(Some(3), Decision::Skip, None));
+
+        let _rx = arm(&run, 4, Duration::ZERO);
+        assert!(!run.decide(Some(4), Decision::Run, None));
+        let _rx = arm(&run, 5, APPROVAL_TIMEOUT);
+        run.cancel();
+        assert!(!run.decide(Some(5), Decision::Run, None));
     }
 
     #[test]
-    fn store_keeps_finished_run_for_retry_window() {
+    fn store_keeps_finished_run_for_retry_then_rejects_retired_request() {
         let store = AgentStore::new();
-        let run = store.create("sid-1").expect("应该能创建");
-        run.set_user_text("看看磁盘");
-        run.set_request_id("req-1");
-        store.finish(&run.id);
-        // 刚结束：同一个会话还能找到它（前端重试要接回原结果）
-        let found = store.find_by_sid("sid-1").expect("30 秒内应该还认得");
-        assert_eq!(found.id, run.id);
-        assert_eq!(found.request_id(), "req-1");
-        // 但这时开新任务不能再被它挡住（done 已发，前端已允许下一条）
-        store.remove(&found.id);
-        assert!(store.create("sid-1").is_ok());
+        let run = claim_new(&store, "session", "one");
+        run.finish();
+        assert!(matches!(store.claim("session", "one", "同一条问题", None, 0),
+            Ok(RunClaim::Replay(existing)) if existing.id == run.id && existing.conversation_id == run.conversation_id));
+        let second = claim_new(&store, "session", "two");
+        second.finish();
+        assert!(matches!(store.claim("session", "one", "同一条问题", None, 0),
+            Err(ClaimError::Expired)));
+        assert!(store.find_request("session", "one").is_none());
+        assert!(store.get(&run.id).is_none());
+        assert!(matches!(store.claim("session", "third", "同一条问题", None, 8),
+            Err(ClaimError::Expired)));
+        *second.finished_at.lock().unwrap() = Some(Instant::now() - RETRY_WINDOW);
+        assert!(matches!(store.claim("session", "two", "同一条问题", None, 0),
+            Err(ClaimError::Expired)));
     }
 
     #[test]
-    fn store_separates_runs_by_request_id() {
+    fn concurrent_claims_have_one_worker_and_one_identity() {
         let store = AgentStore::new();
-        let run = store.create("sid-2").expect("应该能创建");
-        run.set_request_id("req-a");
-        assert_eq!(run.request_id(), "req-a");
-        // 同一个会话第二个任务会被挡住（会话互斥）
-        assert!(store.create("sid-2").is_err());
-        // 不同会话互不影响
-        assert!(store.create("sid-3").is_ok());
+        let barrier = std::sync::Barrier::new(8);
+        let outcomes = std::thread::scope(|scope| {
+            let handles = (0..8).map(|_| scope.spawn(|| {
+                barrier.wait();
+                match store.claim("session", "one", "同一条问题", None, 0).unwrap() {
+                    RunClaim::Start(r) => (true, r),
+                    RunClaim::Replay(r) => (false, r),
+                }
+            })).collect::<Vec<_>>();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(outcomes.iter().filter(|(started, _)| *started).count(), 1);
+        assert!(outcomes.iter().all(|(_, r)| Arc::ptr_eq(r, &outcomes[0].1)));
+        assert!(matches!(store.claim("session", "two", "同一条问题", None, 0), Err(ClaimError::Busy)));
+        assert!(matches!(store.claim("session", "one", "不同问题", None, 0), Err(ClaimError::Invalid)));
+        assert!(matches!(store.claim("session", "one", "同一条问题", Some("other"), 0), Err(ClaimError::Invalid)));
+        let other = claim_new(&store, "other", "one");
+        assert_ne!(other.id, outcomes[0].1.id);
+    }
+
+    #[test]
+    fn early_stop_never_cancels_a_different_request() {
+        let store = AgentStore::new();
+        let current = claim_new(&store, "session", "current");
+        assert!(!store.stop_request("session", ""));
+        assert!(store.stop_request("session", "late"));
+        assert!(!current.is_cancelled());
+        assert!(store.stop_request("session", "current"));
+        assert!(current.is_cancelled());
+        assert!(matches!(store.claim("session", "new", "新问题", None, 0), Err(ClaimError::Busy)));
+        current.finish();
+        assert!(matches!(store.claim("session", "late", "迟到的请求", None, 0), Err(ClaimError::Expired)));
+    }
+
+    #[tokio::test]
+    async fn admission_closes_on_stop_disconnect_and_timeout() {
+        let run = AgentRun::new("session", "request", "question", None).unwrap();
+        assert!(!run.can_dispatch());
+        let (sub, _rx) = run.bus.subscribe();
+        assert!(run.can_dispatch());
+        run.bus.unsubscribe(sub);
+        assert!(!run.can_dispatch());
+        let (_other, _rx2) = run.bus.subscribe();
+        assert!(run.can_dispatch());
+        run.cancel();
+        assert!(!run.can_dispatch());
+        tokio::time::timeout(Duration::from_millis(200), run.wait_stop()).await.unwrap();
+        let mut stale = AgentRun::new("session", "old", "question", None).unwrap();
+        stale.created = Instant::now() - MAX_RUN_TIME;
+        let (_, _rx3) = stale.bus.subscribe();
+        assert!(!stale.can_dispatch());
+        assert!(!stale.wait_client().await);
+    }
+
+    #[test]
+    fn guard_releases_run_once_after_history() {
+        let store = AgentStore::new();
+        let run = claim_new(&store, "session", "one");
+        let history = Arc::new(ChatHistory::load(None));
+        let (sub, mut rx) = run.bus.subscribe();
+        {
+            let _guard = DoneGuard(run.clone());
+            let mut recorder = TurnRecorder::new(history.clone(), run.conversation_id.clone(),
+                "问题".into(), history.generation(), false);
+            recorder.push_text("回答");
+        }
+        assert!(history.contains(&run.conversation_id));
+        assert!(run.is_finished());
+        run.finish();
+        assert!(rx.try_recv().unwrap().1.contains("done"));
+        assert!(rx.try_recv().is_err());
+        assert!(!run.bus.has_subscribers());
+        run.bus.unsubscribe(sub);
+        claim_new(&store, "session", "two");
+    }
+
+    #[test]
+    fn model_response_needs_both_end_marker_and_transport_success() {
+        let mut state = StreamCompletion::default();
+        assert!(!state.complete());
+        state.transfer_ok = true;
+        assert!(!state.complete());
+        let end = ai::StreamDelta { done: true, ..Default::default() };
+        assert!(state.accept(&end));
+        assert!(state.accept(&end));
+        assert!(state.complete());
+        state.transfer_ok = false;
+        assert!(!state.complete());
+        assert!(!state.accept(&ai::StreamDelta { text: "late".into(), ..Default::default() }));
+        assert!(!state.accept(&ai::StreamDelta { reasoning: "late".into(), ..Default::default() }));
+        assert!(!state.accept(&ai::StreamDelta { error: Some("failed".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn loop_guard_rejects_adjacent_periodic_and_dispersed_repeats() {
+        for (accepted, rejected) in [
+            (vec!["A"], " A "),
+            (vec!["A", "B", "A"], "B"),
+            (vec!["first", "A", "B", "C", "A", "B"], "C"),
+            (vec!["A", "B", "A", "C", "A", "D"], "A"),
+        ] {
+            let mut guard = LoopGuard::default();
+            for key in accepted {
+                assert!(guard.accept(key));
+            }
+            assert!(!guard.accept(rejected));
+        }
     }
 
     #[test]
@@ -1820,7 +1887,6 @@ mod tests {
             "pwd",
             "systemctl status nginx",
             "/usr/bin/env bash",
-            "opencode --help",
             "htop -d 5",
             "cat 你好.txt",
             "grep 中文 note.md",
@@ -1836,6 +1902,7 @@ mod tests {
         // 用户自己装的 CLI 即使不在固定词表里，也要认成命令（前提是真装了）
         if is_in_path("opencode") {
             assert!(looks_like_command_line("opencode"));
+            assert!(looks_like_command_line("opencode --help"));
         }
     }
 

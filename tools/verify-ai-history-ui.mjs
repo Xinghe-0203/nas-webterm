@@ -324,6 +324,24 @@ async function connectTarget(port, url) {
       "document.querySelector('#ai-history-list .ai-history-delete')",
       6000,
     );
+    // 模拟删除前已经发出的详情响应，比删除请求更晚抵达页面。
+    await cdp.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = async (input, init) => {
+        const url = new URL(input, location.href);
+        const res = await original(input, init);
+        if (!init?.method && url.pathname.includes('/api/ai/history/')) {
+          const snapshot = await res.text();
+          await new Promise((resolve) => { window.__releaseHistoryFixture = resolve; });
+          return new Response(snapshot, { status: res.status, headers: res.headers });
+        }
+        return res;
+      };
+      document.querySelector('#ai-history-list .ai-history-open').click();
+    })()`);
+    if (!await waitFor(cdp, "typeof window.__releaseHistoryFixture === 'function'", 6000)) {
+      throw new Error('删除测试没有等到待返回的详情');
+    }
     await cdp.eval("document.querySelector('#ai-history-list .ai-history-delete').click()");
     await waitFor(
       cdp,
@@ -339,6 +357,11 @@ async function connectTarget(port, url) {
       "document.querySelectorAll('.ai-msg-user').length === 0",
     );
     check('删除当前会话后面板清空', clearedPanel === true);
+    await cdp.eval('window.__releaseHistoryFixture()');
+    await sleep(250);
+    check('延迟详情不能重新打开已删除的会话',
+      await cdp.eval("document.querySelectorAll('.ai-msg-user').length === 0 && document.getElementById('ai-history-dialog').open"));
+
 
     // ---- 清空按钮的二次确认 ----
     await cdp.eval("document.getElementById('ai-history-clear').click()");

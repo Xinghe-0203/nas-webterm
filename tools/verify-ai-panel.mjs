@@ -19,6 +19,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { panelScrollChecks } from './ai-panel-scroll.ts';
 
 const args = { wait: 6000 };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -226,6 +227,7 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
         pos: style.position,
         right: Math.round(w.right - r.right),
         bottom: Math.round(w.bottom - r.bottom),
+        requiredInset: parseFloat(style.getPropertyValue('--terminal-overlay-bottom')) || 0,
         w: Math.round(r.width),
         h: Math.round(r.height),
         backdrop: style.backdropFilter || style.webkitBackdropFilter,
@@ -233,10 +235,10 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
       });
     })()`);
     const geo = JSON.parse(String(floating));
-    // 悬浮窗锚定在终端工作区右下角，不挤占终端宽度。
+    // 悬浮窗仍靠工作区右侧，但底部必须让开终端最后一行。
     check(
-      '聊天框悬浮在工作区右下角',
-      geo.pos === 'absolute' && geo.right <= 24 && geo.bottom <= 24,
+      '聊天框靠右悬浮，不覆盖终端最后一行',
+      geo.pos === 'absolute' && geo.right <= 24 && geo.requiredInset > 0 && geo.bottom >= geo.requiredInset - 1,
       JSON.stringify(geo),
     );
     check(
@@ -394,11 +396,8 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     await sleep(400);
     check('新对话清空消息', (await cdp.eval("document.querySelectorAll('.ai-msg').length === 0")) === true);
 
-    await cdp.eval("document.querySelector('.ai-suggestion')?.click()");
-    check(
-      '提问建议只填入草稿',
-      (await cdp.eval("Boolean(document.querySelector('.ai-input')?.value.includes('磁盘') && !document.querySelector('.ai-msg-user'))")) === true,
-    );
+    const scrollChecks = await cdp.eval(`(${panelScrollChecks.toString()})()`);
+    for (const [name, ok, detail] of scrollChecks) check(name, ok, detail);
   } catch (e) {
     check('执行过程无异常', false, String(e).slice(0, 200));
   } finally {

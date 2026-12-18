@@ -1,0 +1,108 @@
+import type { TerminalSession } from '../web/src/terminal.ts';
+
+/**
+ * 由 verify-tabs.mjs 在真实浏览器里调用。使用同一份打包后的 TerminalSession，
+ * 独立挂一个不连接 WS 的本地终端，测试输出不会打进用户的 PTY 或回放历史。
+ */
+export async function* terminalScrollChecks() {
+  const app = (window as unknown as { __webterm__: { activeSession(): TerminalSession } }).__webterm__;
+  const Session = app.activeSession().constructor as typeof TerminalSession;
+  const session = new Session({ base: './' });
+  const pane = document.createElement('div');
+  pane.className = 'pane active';
+  pane.style.zIndex = '10000';
+  document.body.appendChild(pane);
+  const checks: [string, boolean, string][] = [];
+  const render = () => new Promise<void>(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  const drain = async () => {
+    const until = performance.now() + 10_000;
+    do {
+      await render();
+      if (performance.now() > until) throw new Error('终端输出队列没有排空');
+    } while (session['writing'] || session['outQueueBytes']);
+  };
+  try {
+    session.mount(pane);
+    await document.fonts.ready;
+    const term = session['term']!;
+    const screen = pane.querySelector<HTMLElement>('.xterm-screen')!;
+    const top = () => {
+      const b = term.buffer.active;
+      return Number(b.getLine(b.viewportY)?.translateToString(true).match(/^row-(\d+)/)?.[1]);
+    };
+    const check = (name: string, ok: boolean) => checks.push([
+      name, ok, JSON.stringify({ top: top(), cols: term.cols, rows: term.rows, scrollback: term.buffer.normal.baseY }),
+    ]);
+    let seq = 0;
+    const emit = (count: number) => session.writeSystemLine(
+      Array.from({ length: count }, () => 'row-' + (++seq) + '  终端历史记录\r\n').join(''));
+    // 交还给 CDP 发送真实滚轮事件。Chromium 里手造 WheelEvent 的
+    // wheelDeltaY 方向与物理滚轮不同，不能作为滚轮回归依据。
+    const wheel = (deltaY: number) => {
+      const rect = screen.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, deltaX: 0, deltaY };
+    };
+    emit(8420);
+    await drain();
+    check('满缓冲区时末行、末列没有被面板内边距裁掉',
+      term.buffer.normal.baseY === 8000 && screen.clientWidth <= term.element!.clientWidth &&
+      screen.clientHeight <= term.element!.clientHeight);
+    const last = top();
+    yield wheel(-360);
+    await render();
+    const reading = top();
+    check('8,000 行回滚记录可以用滚轮向上翻阅', reading < last);
+    emit(50);
+    await drain();
+    check('阅读历史时实时输出不抢滚动', top() === reading);
+    pane.classList.remove('active');
+    emit(80);
+    await drain();
+    pane.classList.add('active');
+    session.mount(pane);
+    await render();
+    check('后台新增 80 行，切回后仍然保留原来阅读的位置', top() === reading);
+    yield wheel(-360);
+    await render();
+    const earlier = top();
+    yield wheel(-360);
+    await render();
+    check('切回后的前两次上滚不失效、不跳向相反方向', earlier < reading && top() < earlier);
+    const beforeDown = top();
+    yield wheel(360);
+    await render();
+    check('下滚能返回较新内容', top() > beforeDown);
+    const beforeCollapse = top();
+    const { cols, rows } = term;
+    pane.style.cssText = 'inset:auto; width:1px; height:1px';
+    session.refreshSize();
+    await render();
+    pane.style.cssText = 'z-index:10000';
+    session.onVisible();
+    await render();
+    check('窗口短暂折叠为 1px 不破坏行列数或截断历史',
+      top() === beforeCollapse && term.cols === cols && term.rows === rows && term.buffer.normal.baseY === 8000);
+
+    // 回放恰好为旧上限 4 MiB 时，同一帧又收到实时内容。NUL 不会移动光标，
+    // 因此可以验证最前面的切屏指令与最后的跨帧中文都被完整解析。
+    session.writeSystemLine('\x1b[?1049h\x1b[2J\x1b[H');
+    session['pushOutput'](new Uint8Array(4 * 1024 * 1024));
+    const bytes = new TextEncoder().encode('已恢复');
+    session['pushOutput'](bytes.subarray(0, 1));
+    session['pushOutput'](bytes.subarray(1));
+    await drain();
+    check('4 MiB 回放与实时输出相接时保留备用屏入口和完整 UTF-8',
+      term.buffer.active.type === 'alternate' && session.bufferText().includes('已恢复'));
+    session.writeSystemLine('\x1b[?1049l');
+    await drain();
+    const normal = top();
+    yield wheel(-360);
+    await render();
+    check('退出全屏 TUI 后普通屏仍可滚动', term.buffer.active.type === 'normal' && top() < normal);
+    return checks;
+  } finally {
+    session.dispose();
+    pane.remove();
+  }
+}

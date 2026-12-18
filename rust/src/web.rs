@@ -102,7 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(public)
         .merge(api)
         .fallback(static_handler)
-        .layer(middleware::from_fn_with_state(state.clone(), security_headers))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -162,49 +162,18 @@ pub async fn admin_guard(State(state): State<Arc<AppState>>, req: axum::extract:
     next.run(req).await
 }
 
-/// 每个 HTML 响应一个随机 nonce：首页有一段内联脚本（注入网关前缀），
-/// 用 nonce 放行它就能把 CSP 里的 `script-src 'unsafe-inline'` 去掉。
-#[derive(Clone)]
-pub struct CspNonce(pub String);
-
-/// 生成一个 per-response 的 CSP nonce（16 字节随机数的 hex）。
-fn csp_nonce() -> String {
-    use std::io::Read as _;
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return buf.iter().map(|b| format!("{:02x}", b)).collect();
-        }
-    }
-    // 极端环境（无 /dev/urandom）也要保证响应能发出去：pid + 纳秒可接受，
-    // 因为页面本身只有管理员能开，nonce 的作用是给 CSP 一个可信白名单。
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{}", std::process::id(), nanos)
-}
-
-/// 统一安全响应头。
-async fn security_headers(
-    State(_state): State<Arc<AppState>>,
-    mut req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    // 先把 nonce 放进请求扩展，首页模板会把它写进内联脚本的 nonce 属性。
-    let nonce = csp_nonce();
-    req.extensions_mut().insert(CspNonce(nonce.clone()));
+/// 首页只从同源模块加载脚本，无需为每个 HTTP / WebSocket 请求生成 nonce。
+async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    let csp = format!(
-        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-         script-src 'self' 'nonce-{}'; connect-src 'self'; font-src 'self' data:; \
-         frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
-        nonce
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+             script-src 'self'; connect-src 'self'; font-src 'self' data:; \
+             frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+        ),
     );
-    if let Ok(value) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, value);
-    }
     headers.insert(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
@@ -374,9 +343,9 @@ async fn ws_handler(
     let cols = query.cols.unwrap_or(120).clamp(2, MAX_COLS);
     let rows = query.rows.unwrap_or(32).clamp(2, MAX_ROWS);
 
-    // 有 sid 就复用已有会话（刷新页面可续上），否则新建。
+    // 有 sid 就复用已有会话；刚退出且尚未回收的会话也能回放最终输出。
     let session = match query.sid.as_deref().and_then(|id| state.mgr.get(id)) {
-        Some(s) if s.is_alive() => s,
+        Some(s) => s,
         _ if query.sid.is_some() => {
             return ws.on_upgrade(|mut socket| async move {
                 let message = serde_json::json!({"code": "not_found", "error": "原终端会话已结束"});
@@ -473,6 +442,7 @@ async fn terminal_loop(
     let info = session.attach();
     let cid = info.cid;
     let mut rx = info.rx;
+    let mut exited = info.exited;
     let _guard = AttachGuard {
         session: session.clone(),
         cid,
@@ -496,6 +466,7 @@ async fn terminal_loop(
         "appName": state.cfg.app_name,
         "altScreen": info.alt_screen,
         "needAltEnter": info.need_alt_enter,
+        "heartbeatMs": HEARTBEAT.as_millis() as u64,
     });
     let ready_bytes = serde_json::to_vec(&ready).unwrap_or_default();
     if !ws_send(
@@ -509,10 +480,8 @@ async fn terminal_loop(
 
     // 断线重连回放。
     //
-    // 必须**分片**发送：回放缓冲区最大能到 4MB（TUI 场景），
-    // 整块塞进一个 WebSocket 帧的话，前端会因超出待发队列上限（1MB）
-    // 把整帧丢掉 —— 重连后终端就一片空白，而且没有任何提示。
-    // 按 64KB 分片后，前端的背压逻辑只会丢最早的几片，不会整段消失。
+    // 按 64 KiB 分片，前端可以在网络仍传输回放时开始解析。
+    // 前端容量足够容纳一次完整回放；真过载时重新请求快照，不从中间截断转义序列。
     for chunk in info.replay.chunks(REPLAY_CHUNK_SIZE) {
         if !ws_send(
             &mut socket,
@@ -527,20 +496,8 @@ async fn terminal_loop(
     // 全屏 TUI：给前台进程发一个 SIGWINCH，程序会自己把整个界面重画一遍
     // （不少 TUI 会响应它）。这里**不能**再补一条「进入备用屏幕并清屏」的序列，
     // 否则刚回放好的画面会被擦掉。
-    if info.alt_screen {
+    if info.alt_screen && session.accepts_input() {
         session.notify_foreground(libc::SIGWINCH);
-    }
-
-    // 会话在升级前就已经结束：补发退出信息，客户端不会一直等
-    if !session.is_alive() {
-        if let Some(info) = session.exit_info() {
-            let payload = serde_json::to_vec(&info).unwrap_or_default();
-            let _ = ws_send(
-                &mut socket,
-                Message::Binary(Bytes::from(proto::frame(proto::S_EXIT, &payload))),
-            )
-            .await;
-        }
     }
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -548,24 +505,38 @@ async fn terminal_loop(
 
     loop {
         tokio::select! {
-            // 服务端 → 客户端：队列里已经是完整帧（输出帧或退出帧），直接投递
+            // 服务端 → 客户端：先排完输出，再发送一次独立的退出状态。
             chunk = rx.recv() => {
                 match chunk {
                     Some(frame) => {
-                        if !ws_send(&mut socket, Message::Binary(frame)).await {
+                        if !ws_send(&mut socket, Message::Binary(frame.data)).await {
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        // 慢客户端被摘除时也会关闭队列，但没有退出状态，应由前端重连回放。
+                        if let Ok(info) = exited.try_recv() {
+                            let payload = serde_json::to_vec(&info).unwrap_or_default();
+                            if ws_send(
+                                &mut socket,
+                                Message::Binary(Bytes::from(proto::frame(proto::S_EXIT, &payload))),
+                            ).await {
+                                let _ = ws_send(&mut socket, Message::Close(None)).await;
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             // 客户端 → 服务端：输入 / 调整尺寸 / 信号
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Binary(raw))) => {
+                        if !session.accepts_input() {
+                            continue;
+                        }
                         match handle_client_frame(&session, &raw).await {
                             FrameOutcome::Continue => {}
-                            FrameOutcome::Close => break,
                             FrameOutcome::Error(msg) => {
                                 crate::log_warn!("客户端输入处理失败: {}", msg);
                                 let payload =
@@ -588,9 +559,12 @@ async fn terminal_loop(
                     }
                     Some(Ok(Message::Text(text))) => {
                         // 纯文本帧按终端输入处理
+                        if !session.accepts_input() {
+                            continue;
+                        }
                         if let Err(e) = session.write_input(text.as_str().as_bytes().to_vec()).await {
-                            if !session.is_alive() {
-                                break;
+                            if !session.accepts_input() {
+                                continue;
                             }
                             crate::log_warn!("客户端输入处理失败: {}", e);
                             let payload =
@@ -615,9 +589,10 @@ async fn terminal_loop(
                     Some(Err(_)) => break,
                 }
             }
-            // 心跳：穿过 nginx 的 300s 读超时
+            // 穿过网关读超时，并让浏览器检测无 Close 事件的失联。
+            // WebSocket 协议层 Ping 在浏览器 JS 中不可见。
             _ = heartbeat.tick() => {
-                if !ws_send(&mut socket, Message::Ping(axum::body::Bytes::new())).await {
+                if !ws_send(&mut socket, Message::Binary(Bytes::from_static(&[proto::S_HEARTBEAT]))).await {
                     break;
                 }
             }
@@ -632,8 +607,6 @@ async fn terminal_loop(
 enum FrameOutcome {
     /// 继续等待下一帧
     Continue,
-    /// 会话已经结束，正常关闭
-    Close,
     /// 出错：把原因用 S_ERROR 帧发给客户端后再关闭
     Error(String),
 }
@@ -649,11 +622,11 @@ async fn handle_client_frame(session: &Arc<Session>, raw: &[u8]) -> FrameOutcome
             // 写入超时：前台程序不读输入，PTY 缓冲区写满了。
             // 这时必须告诉用户原因，否则表现就是「终端突然卡死」。
             Err(e) => {
-                if session.is_alive() {
+                if session.accepts_input() {
                     FrameOutcome::Error(e)
                 } else {
-                    // 会话本身已经结束（例如进程刚退出），正常关闭即可
-                    FrameOutcome::Close
+                    // 退出与写输入并发时仍然排完输出，不从这里关闭 WebSocket。
+                    FrameOutcome::Continue
                 }
             }
         },
@@ -712,11 +685,7 @@ fn send_signal(session: &Arc<Session>, signal: &str) {
 }
 
 /// 静态资源 / 首页。
-async fn static_handler(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(nonce): axum::extract::Extension<CspNonce>,
-    uri: Uri,
-) -> Response {
+async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = uri.path();
     let prefix = state.cfg.gateway_prefix.clone();
     // 剥掉网关前缀，得到相对 ui 目录的路径
@@ -729,7 +698,7 @@ async fn static_handler(
         path.trim_start_matches('/').to_string()
     };
     if rel.is_empty() || rel == "index.html" {
-        return serve_index(&state, &nonce.0).await;
+        return serve_index(&state).await;
     }
     // URL 里的路径是百分号编码的：文件名里带编码字符的资源要解码后才找得到。
     // 解码后的路径依然交给 resolve_asset 做组件级校验（`..` 会被拒绝）。
@@ -763,7 +732,7 @@ async fn static_handler(
 }
 
 /// 读取首页模板并注入网关前缀等变量。
-async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
+async fn serve_index(state: &Arc<AppState>) -> Response {
     let index_path = state.cfg.ui_dir.join("index.html");
     let template = match tokio::fs::read_to_string(&index_path).await {
         Ok(t) => t,
@@ -778,14 +747,7 @@ async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
                 .into_response();
         }
     };
-    let base = state.base_raw();
-    let html = template
-        .replace("__FN_NONCE__", nonce)
-        .replace("__FN_BASE_RAW__", &base)
-        .replace("__FN_BASE__", &base)
-        .replace("__FN_VERSION__", &state.cfg.version)
-        .replace("__FN_APPNAME__", &state.cfg.app_name)
-        .replace("__FN_DISPLAY_NAME__", &state.cfg.display_name);
+    let html = render_index(&template, &state.base_raw(), &state.cfg);
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -794,6 +756,39 @@ async fn serve_index(state: &Arc<AppState>, nonce: &str) -> Response {
         html,
     )
         .into_response()
+}
+
+/// 所有占位符都位于带引号的 HTML 属性中。只扫描原始模板一次，
+/// 避免多次复制整个页面，也不会把配置值中形似占位符的文本再次展开。
+fn render_index(mut template: &str, base: &str, cfg: &Config) -> String {
+    let mut html = String::with_capacity(template.len());
+    while let Some((before, tail)) = template.split_once("__FN_") {
+        html.push_str(before);
+        template = tail;
+        let (value, rest) = match tail.split_once("__") {
+            Some(("BASE_RAW" | "BASE", rest)) => (base, rest),
+            Some(("VERSION", rest)) => (cfg.version.as_str(), rest),
+            Some(("APPNAME", rest)) => (cfg.app_name.as_str(), rest),
+            Some(("DISPLAY_NAME", rest)) => (cfg.display_name.as_str(), rest),
+            _ => {
+                html.push_str("__FN_");
+                continue;
+            }
+        };
+        for c in value.chars() {
+            match c {
+                '&' => html.push_str("&amp;"),
+                '"' => html.push_str("&quot;"),
+                '\'' => html.push_str("&#39;"),
+                '<' => html.push_str("&lt;"),
+                '>' => html.push_str("&gt;"),
+                _ => html.push(c),
+            }
+        }
+        template = rest;
+    }
+    html.push_str(template);
+    html
 }
 
 /// 百分号解码（只处理 %XX，不把 `+` 当空格）。
@@ -889,6 +884,25 @@ pub fn dev_addr(cfg: &Config) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_escapes_attributes_and_does_not_expand_configuration() {
+        let cfg = Config {
+            display_name: "终端 \"A\" & 'B' <demo>".into(),
+            app_name: "__FN_DISPLAY_NAME__".into(),
+            version: "1.2.3".into(),
+            ..Config::default()
+        };
+        let template = r#"<html data-fn-base="__FN_BASE_RAW__" data-fn-app-name="__FN_APPNAME__" data-fn-display-name="__FN_DISPLAY_NAME__" data-fn-version="__FN_VERSION__"><script src="__FN_BASE_RAW__assets/app.js"></script>"#;
+        assert_eq!(
+            render_index(template, "/app/a&b/", &cfg),
+            r#"<html data-fn-base="/app/a&amp;b/" data-fn-app-name="__FN_DISPLAY_NAME__" data-fn-display-name="终端 &quot;A&quot; &amp; &#39;B&#39; &lt;demo&gt;" data-fn-version="1.2.3"><script src="/app/a&amp;b/assets/app.js"></script>"#
+        );
+        assert_eq!(
+            render_index("__FN_OTHER____FN_BASE____FN_", "/", &cfg),
+            "__FN_OTHER__/__FN_"
+        );
+    }
 
     #[test]
     fn percent_decode_decodes_hex_escapes() {
