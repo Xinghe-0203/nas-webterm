@@ -30,6 +30,12 @@ for (let i = 2; i < process.argv.length; i += 1) {
 }
 const BASE = (args.url || 'http://127.0.0.1:18086/app/nas-webterm-ai/').replace(/\/+$/, '');
 
+if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(BASE).hostname)) {
+  throw new Error('该测试需要自动批准固定的 fixture 命令，只允许运行在回环地址');
+}
+const expected = 'printf "slow-start\\n"; sleep 2; printf "slow-end\\n"';
+const requestId = 'wait-' + Date.now();
+let approvedAt = 0;
 const checks = [];
 function check(name, ok, detail = '') {
   checks.push({ name, ok: Boolean(ok), detail });
@@ -56,7 +62,7 @@ const started = Date.now();
 const res = await fetch(`${BASE}/api/ai/agent`, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ sid, text: '测试慢命令等待' }),
+  body: JSON.stringify({ sid, requestId, text: '测试慢命令等待' }),
 });
 if (!res.ok || !res.body) throw new Error(`agent HTTP ${res.status}`);
 
@@ -83,8 +89,20 @@ for (;;) {
       try { ev = JSON.parse(payload); } catch { continue; }
       if (ev.type === 'md' && commandSeen && !observed) mdAfterCommand += 1;
       if (ev.type === 'observed') observedAt = Date.now();
-      if (ev.type === 'command') commandSeen = true;
-      if (ev.type === 'command') commandEvents += 1;
+      if (ev.type === 'command') {
+        commandSeen = true;
+        commandEvents += 1;
+        if (commandEvents !== 1 || ev.command !== expected || !ev.needsApproval || ev.auto ||
+            ev.runId !== res.headers.get('X-Run-Id') || !Number.isInteger(ev.step)) {
+          throw new Error('拒绝批准非预期的命令、自动执行卡或重复的命令卡');
+        }
+        const decision = await fetch(`${BASE}/api/ai/agent/decide`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sid, requestId, runId: ev.runId, step: ev.step, command: ev.command, decision: 'run' }),
+        });
+        if (!decision.ok || !(await decision.json()).ok) throw new Error('命令审批没有成功');
+        approvedAt = Date.now();
+      }
       if (ev.type === 'exec') execEvents += 1;
       if (ev.type === 'observed') observed = ev;
       if (ev.type === 'done') doneAt = Date.now();
@@ -95,7 +113,7 @@ clearTimeout(hardTimeout);
 
 check('收到命令卡片', commandEvents === 1, `count=${commandEvents}`);
 check('命令只写入 PTY 一次', execEvents === 1, `count=${execEvents}`);
-check('observed 至少等了 1.5 秒（没有把 sleep 2 的停顿当完成）', observedAt - started >= 1500, `${observedAt - started}ms`);
+check('observed 至少等了 1.5 秒（没有把 sleep 2 的停顿当完成）', approvedAt > 0 && observedAt - approvedAt >= 1500, `${observedAt - approvedAt}ms`);
 check('命令输出包含停顿后的第二段', Boolean(observed?.output?.includes('slow-end')), JSON.stringify(observed?.output ?? '').slice(0, 120));
 check('退出码为 0（PROMPT_COMMAND 标记解析正确）', observed?.exitCode === 0, String(observed?.exitCode));
 check('命令结束前没有提前汇报结论', mdAfterCommand === 0, `md=${mdAfterCommand}`);

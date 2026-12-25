@@ -20,6 +20,8 @@
  * 需要一个会下发命令的 mock 模型（tools/mock-ai.mjs）。
  */
 
+import { approveFixtureDiskCheck, requireFixture } from './verify-ai-fixture-approval.mjs';
+
 const args = {};
 for (let i = 2; i < process.argv.length; i += 1) {
   if (!process.argv[i].startsWith('--')) continue;
@@ -30,6 +32,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
   i += 1;
 }
 const BASE = `${(args.url || 'http://127.0.0.1:18086/app/nas-webterm-ai/').replace(/\/+$/, '')}/`;
+requireFixture(BASE);
 
 const checks = [];
 function check(name, ok, detail = '') {
@@ -70,7 +73,10 @@ async function runAgent(sid, text, conversationId) {
           if (!line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
           if (!payload || payload === '[DONE]') continue;
-          try { events.push(JSON.parse(payload)); } catch { /* 忽略 */ }
+          let ev;
+          try { ev = JSON.parse(payload); } catch { continue; }
+          await approveFixtureDiskCheck(BASE, ev);
+          events.push(ev);
         }
       }
     }

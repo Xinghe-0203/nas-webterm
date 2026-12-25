@@ -7,7 +7,7 @@
 
 import { AiPanel } from './panel';
 import { AgentRunner } from './agent';
-import { reasoningOptions, type AiPublicConfig } from './config';
+import { reasoningOptions, type AiPublicConfig, type ApiProtocol } from './config';
 import type { AiBridge } from './bridge';
 import {
   clearConversations,
@@ -395,6 +395,10 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    document.getElementById('ai-cfg-protocol')?.addEventListener('change', () => {
+      this.updateProtocolUi(true);
+      this.refreshReasoning();
+    });
     for (const id of ['ai-cfg-model', 'ai-cfg-base']) {
       document.getElementById(id)?.addEventListener('input', () => this.refreshReasoning());
     }
@@ -432,12 +436,8 @@ export class AiBridgeImpl implements AiBridge {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     const btn = $('ai-cfg-test') as HTMLButtonElement;
-    const patch: Record<string, string> = {
-      baseUrl: ($('ai-cfg-base') as HTMLInputElement).value.trim(),
-      model: ($('ai-cfg-model') as HTMLInputElement).value.trim(),
-    };
-    const key = ($('ai-cfg-key') as HTMLInputElement).value.trim();
-    if (key) patch.apiKey = key;
+    const patch = this.providerFields();
+    if (!patch) return;
     btn.disabled = true;
     status.textContent = '正在测试连接…';
     status.className = 'ai-cfg-status';
@@ -450,9 +450,15 @@ export class AiBridgeImpl implements AiBridge {
       });
       const json = await res.json().catch(() => null);
       if (!json?.ok) throw new Error(String(json?.error ?? `HTTP ${res.status}`));
-      const data = json.data as { latencyMs?: number; model?: string } | undefined;
-      status.textContent = `连接成功（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
-      status.className = 'ai-cfg-status ok';
+      const data = json.data as { latencyMs?: number; model?: string; limited?: boolean; warning?: string } | undefined;
+      const detail = `（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
+      if (data?.limited) {
+        status.textContent = `接口已响应${detail}，${data.warning || '尚未确认完整回复或工具调用'}`;
+        status.className = 'ai-cfg-status warn';
+      } else {
+        status.textContent = `连接成功${detail}`;
+        status.className = 'ai-cfg-status ok';
+      }
     } catch (e) {
       status.textContent = `连接失败：${(e as Error).message}`;
       status.className = 'ai-cfg-status err';
@@ -506,21 +512,21 @@ export class AiBridgeImpl implements AiBridge {
   private async saveSettingsUi(): Promise<void> {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
+    const provider = this.providerFields();
+    if (!provider) return;
     const patch: Record<string, unknown> = {
+      ...provider,
       enabled: ($('ai-cfg-enabled') as HTMLInputElement).checked,
-      baseUrl: ($('ai-cfg-base') as HTMLInputElement).value.trim(),
-      model: ($('ai-cfg-model') as HTMLInputElement).value.trim(),
-      temperature: Number(($('ai-cfg-temp') as HTMLInputElement).value),
-      reasoningEffort: ($('ai-cfg-effort') as HTMLSelectElement).value,
+      ...(provider.protocol === 'openai' ? {
+        temperature: Number(($('ai-cfg-temp') as HTMLInputElement).value),
+        reasoningEffort: ($('ai-cfg-effort') as HTMLSelectElement).value,
+      } : {}),
       maxTokens: Number(($('ai-cfg-tokens') as HTMLInputElement).value),
       includeContext: ($('ai-cfg-context') as HTMLInputElement).checked,
       stream: ($('ai-cfg-stream') as HTMLInputElement).checked,
       contextWindow: Number(($('ai-cfg-window') as HTMLInputElement).value),
       memoryEnabled: ($('ai-cfg-memory') as HTMLInputElement).checked,
     };
-    const key = ($('ai-cfg-key') as HTMLInputElement).value.trim();
-    if (key) patch.apiKey = key;
-
     const btn = $('ai-cfg-save') as HTMLButtonElement;
     btn.disabled = true;
     status.textContent = '保存中…';
@@ -559,11 +565,69 @@ export class AiBridgeImpl implements AiBridge {
     }
   }
 
+  private protocol(): ApiProtocol {
+    return (document.getElementById('ai-cfg-protocol') as HTMLSelectElement).value === 'anthropic'
+      ? 'anthropic' : 'openai';
+  }
+
+  /** Identical protocol, address, model and credential scope for Test and Save. */
+  private providerFields(): Record<string, string> | undefined {
+    const val = (id: string) => (document.getElementById(id) as HTMLInputElement).value.trim();
+    const protocol = this.protocol();
+    const baseUrl = val('ai-cfg-base'), model = val('ai-cfg-model'), apiKey = val('ai-cfg-key');
+    const switched = this.cfg?.hasKey && protocol !== (this.cfg.protocol ?? 'openai');
+    if (!baseUrl || !model || (switched && !apiKey)) {
+      const status = document.getElementById('ai-cfg-status')!;
+      status.className = 'ai-cfg-status err';
+      status.textContent = !baseUrl || !model ? '请填写接口地址和服务商提供的模型 ID。'
+        : '切换接口协议后请重新填写 API Key，不会复用之前的凭据。';
+      return;
+    }
+    return { protocol, baseUrl, model, ...(apiKey ? { apiKey } : {}) };
+  }
+
+  private updateProtocolUi(changed: boolean): void {
+    const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const native = this.protocol() === 'anthropic';
+    const base = $<HTMLInputElement>('ai-cfg-base'), model = $<HTMLInputElement>('ai-cfg-model');
+    const key = $<HTMLInputElement>('ai-cfg-key');
+    // Switching an official default may prefill the other official endpoint,
+    // but never rewrite a user's gateway or carry a typed secret into a new protocol.
+    if (changed) {
+      key.value = '';
+      if (native && /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(base.value)) {
+        base.value = 'https://api.anthropic.com'; model.value = '';
+      } else if (!native && /^https:\/\/api\.anthropic\.com(?:\/v1(?:\/messages)?)?\/?$/i.test(base.value)) {
+        base.value = 'https://api.deepseek.com'; model.value = 'deepseek-flash';
+      }
+    }
+    const newScope = this.cfg?.hasKey && this.protocol() !== (this.cfg.protocol ?? 'openai');
+    key.placeholder = newScope ? '不同协议需要重新填写 Key'
+      : this.cfg?.hasKey ? `已配置（${this.cfg.keyMask}），留空不修改` : native ? 'sk-ant-…' : 'sk-…';
+    $('ai-cfg-key-hint').textContent = newScope ? '不会将已保存的 Key 用于另一个协议。'
+      : this.cfg?.hasKey ? `当前 Key：${this.cfg.keyMask}。更换接口地址或协议时需重新填写。`
+      : '保存在服务端，不会回传到浏览器';
+    base.placeholder = native ? 'https://api.anthropic.com' : 'https://api.deepseek.com';
+    model.placeholder = native ? '填写服务商提供的 Claude 模型 ID' : 'deepseek-flash';
+    $('ai-cfg-models').replaceChildren(...(native ? [] : ['deepseek-flash','deepseek-v4-pro']).map(n => new Option(n,n)));
+    $('ai-cfg-base-hint').textContent = native
+      ? '原生端点为 /v1/messages。可以填写服务根地址、/v1 或完整 Messages 地址。'
+      : '末尾的 /chat/completions 会自动补上。';
+    $('ai-cfg-openai-params').hidden = native;
+    $('ai-cfg-native-params').hidden = !native;
+  }
+
   private refreshReasoning(saved?: string): void {
     const model = (document.getElementById('ai-cfg-model') as HTMLInputElement).value.trim();
     const base = (document.getElementById('ai-cfg-base') as HTMLInputElement).value.trim();
     const select = document.getElementById('ai-cfg-effort') as HTMLSelectElement;
     const temperature = document.getElementById('ai-cfg-temp') as HTMLInputElement;
+    if (this.protocol() === 'anthropic') {
+      select.disabled = temperature.disabled = true;
+      document.getElementById('ai-cfg-model-hint')!.hidden = true;
+      return;
+    }
+    select.disabled = false;
     const { choices, value, ignoreTemperature } = reasoningOptions(model, saved ?? select.value);
     const profile = choices.map(([id]) => id).join(',');
     if (select.dataset.profile !== profile) {
@@ -588,13 +652,12 @@ export class AiBridgeImpl implements AiBridge {
       return;
     }
     ($('ai-cfg-enabled') as HTMLInputElement).checked = cfg.enabled;
+    ($('ai-cfg-protocol') as HTMLSelectElement).value = cfg.protocol ?? 'openai';
     ($('ai-cfg-base') as HTMLInputElement).value = cfg.baseUrl;
     ($('ai-cfg-key') as HTMLInputElement).value = '';
-    ($('ai-cfg-key') as HTMLInputElement).placeholder = cfg.hasKey
-      ? `已配置（${cfg.keyMask}），留空不修改`
-      : 'sk-…';
     ($('ai-cfg-model') as HTMLInputElement).value = cfg.model;
     ($('ai-cfg-temp') as HTMLInputElement).value = String(cfg.temperature);
+    this.updateProtocolUi(false);
     this.refreshReasoning(cfg.reasoningEffort ?? '');
     ($('ai-cfg-tokens') as HTMLInputElement).value = String(cfg.maxTokens);
     ($('ai-cfg-context') as HTMLInputElement).checked = cfg.includeContext;
@@ -603,11 +666,7 @@ export class AiBridgeImpl implements AiBridge {
     ($('ai-cfg-memory') as HTMLInputElement).checked = cfg.memoryEnabled ?? true;
     this.renderDerived(cfg);
     void this.loadMemoryText();
-    const hint = $('ai-cfg-key-hint');
     $('ai-cfg-clear-key').hidden = !cfg.hasKey;
-    hint.textContent = cfg.hasKey
-      ? `当前 Key：${cfg.keyMask}。更换接口地址时需重新填写。`
-      : '保存在服务端，不会回传到浏览器';
     const status = $('ai-cfg-status');
     status.textContent = '';
     status.className = 'ai-cfg-status';

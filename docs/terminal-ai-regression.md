@@ -2,7 +2,7 @@
 
 ## 如何本地验证
 
-需要 Linux、Rust stable、Node.js 22+、npm，以及 Chromium（也可通过 `CHROME_BIN` 指定）。不需要安装 FPK、访问 NAS 或配置真实模型密钥。
+需要 Linux、Rust stable、Node.js 22+、npm，以及 Chromium（也可通过 `CHROME_BIN` 指定）、Python 3。不需要安装 FPK、访问 NAS 或配置真实模型密钥。
 
 ```bash
 npm --prefix web ci
@@ -17,6 +17,17 @@ bash tools/verify-local-reliability.sh
 服务器每 20 秒发一次浏览器能读取的心跳。前台页面长期收不到任何帧时尝试接回原 PTY，不会重发断线期间的键盘输入；旧版服务端未声明心跳时仍沿用原有重连行为。
 
 普通平铺终端输出有有界滚动历史，不保证无限保留；全屏 TUI 使用备用屏幕，鼠标事件也可能由 TUI 自己接管。围绕这两种模式分别测试，不把它们混为一谈。
+
+## 模型工具协议到真实 PTY
+
+```bash
+cargo build --locked --manifest-path rust/Cargo.toml
+python3 tools/verify-agent-protocol.py rust/target/debug/nas-webterm
+node --test tools/verify-agent-stream.mjs tools/verify-tool-filter.mjs
+CHROME_BIN=chromium node tools/verify-agent-panel-fixture.mjs
+```
+
+协议检查通过回环模拟接口、真实 Rust 服务、SSE、用户审批和独立 Bash PTY，分别覆盖 Chat Completions 和 Anthropic Messages 的原生工具事件及多轮回执。原生工具参数、调用 ID、退出状态和结果必须匹配；DeepSeek 的完整特殊文本封装可作为待审批提案，不完整或混杂的封装不会执行。普通代码块只作为文本展示；停止、跳过、网络重连或重复提案不应产生未授权的 PTY 写入。Anthropic 模式仅接受原生 `tool_use`，不执行正文中的伪工具标签。此测试的 fixture 不使用实际 API 账号或真实 NAS。CI 从提交中重跑这些检查，不承担打包或发布职责。
 
 ## Pi / OpenCode 真实终端界面
 

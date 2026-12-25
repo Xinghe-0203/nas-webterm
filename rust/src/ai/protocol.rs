@@ -231,7 +231,7 @@ pub fn strip_protocol_tags(text: &str) -> String {
         if closing {
             // 孤立的闭合标签：有 '>' 就整段丢掉，没有就只丢 `</name`
             if is_exact_tag(name) {
-                if let Some(end) = close_tag_end(rest, 0, name) {
+                if let Some(end) = close_tag_end(rest, lt, name) {
                     rest = &rest[end..];
                     continue;
                 }
@@ -312,7 +312,7 @@ mod tests {
         let text = "结果\n<execute\n成功\n</execute_command>\n结束";
         let out = strip_protocol_tags(text);
         assert!(!out.contains("execute"));
-        assert!(out.contains("成功") && out.contains("结束"));
+        assert_eq!(out, "结果\n\n成功\n\n结束");
     }
 
     #[test]

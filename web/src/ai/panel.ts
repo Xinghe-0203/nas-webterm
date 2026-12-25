@@ -9,7 +9,7 @@
  */
 
 import { renderMarkdown, renderMarkdownParts } from './md-html';
-import { stripProtocolTags } from './tool-filter';
+import { ToolFilter, stripProtocolTags } from './tool-filter';
 import type { Conversation, HistoryCommand } from './history';
 // AI 面板的样式独立成文件：普通版的面板模块不进 bundle，这里面的样式也不会进普通版的 CSS。
 import './panel.css';
@@ -19,7 +19,7 @@ export interface PendingCommand {
   purpose: string;
   danger: boolean;
   reason: string;
-  /** 需要人工确认（删除 / 改写文件）；false 表示服务端会直接执行 */
+  /** 当前服务端每步均须审批；旧服务端可能上报 false。 */
   needsApproval: boolean;
 }
 
@@ -32,7 +32,7 @@ export interface Answer {
 
 export interface StepView {
   /** 命令已写入 PTY */
-  markRunning(): void;
+  markRunning(command?: string): void;
   /** 拿到命令输出与退出码（可选，用于卡片里显示） */
   setOutput(text: string, timedOut: boolean, exitCode?: number | null): void;
   markSkipped(): void;
@@ -295,9 +295,13 @@ export class AiPanel {
       const blocks = turn.blocks?.length
         ? turn.blocks
         : [{ type: 'text' as const, text: turn.assistant }];
+      let hadToolText = false;
+      let hadCommand = false;
       for (const block of blocks) {
         if (block.type === 'text') {
-          const safe = stripProtocolTags(String(block.text ?? ''));
+          const filter = new ToolFilter();
+          const safe = filter.push(String(block.text ?? '')) + filter.finish();
+          hadToolText ||= filter.sawToolMarkup;
           if (safe.trim()) {
             this.startAssistant();
             this.appendMarkdown(safe);
@@ -309,9 +313,13 @@ export class AiPanel {
           if (text.trim()) this.addHistoryThinking(text, Number(block.seconds ?? 0));
         } else if (block.command?.command) {
           // 命令卡片要有命令本体；旧数据 / 损坏文件里的空块直接跳过
+          hadCommand = true;
           this.addHistoryCommand(block.command, stepIndex);
           stepIndex += 1;
         }
+      }
+      if (hadToolText && !hadCommand) {
+        this.addNotice('这条历史回复包含工具调用文本，但记录中没有实际执行的命令。');
       }
     }
     this.setStatus('idle');
@@ -425,16 +433,17 @@ export class AiPanel {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
-    const failed = cmd.timedOut || (cmd.exitCode !== null && cmd.exitCode !== 0);
-    card.dataset.state = failed ? 'error' : 'done';
+    const unknown = typeof cmd.exitCode !== 'number';
+    const failed = cmd.timedOut || (!unknown && cmd.exitCode !== 0);
+    card.dataset.state = failed ? 'error' : unknown ? 'stopped' : 'done';
 
     const { head, label, state: stateEl } = activityHeader(false, { text: cmd.command, step });
-    label.textContent = failed ? '执行失败' : '已执行';
+    label.textContent = failed ? '执行失败' : unknown ? '已提交到终端' : '已执行';
     stateEl.textContent = cmd.timedOut
       ? '超时'
       : typeof cmd.exitCode === 'number' && cmd.exitCode !== 0
         ? `退出码 ${cmd.exitCode}`
-        : '';
+        : unknown ? '退出码未知' : '';
 
     const body = document.createElement('div');
     body.className = 'ai-step-body';
@@ -592,7 +601,7 @@ export class AiPanel {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
-    card.dataset.state = auto ? 'running' : 'pending';
+    card.dataset.state = auto ? 'queued' : 'pending';
 
     const { head, label, state: stateEl, setCommand } = activityHeader(!auto, { text: cmd.command, step });
 
@@ -673,7 +682,12 @@ export class AiPanel {
       actions.hidden = true;
       edit.hidden = true;
     };
-    const isActive = (): boolean => card.dataset.state === 'pending' || card.dataset.state === 'running';
+    const isActive = (): boolean => ['pending', 'queued', 'submitting', 'unconfirmed', 'running'].includes(card.dataset.state ?? '');
+    const submit = (result: Answer): void => {
+      settle(result);
+      lockActions();
+      setState('submitting', '已提交', '等待服务端确认');
+    };
 
     runBtn.addEventListener('click', () => {
       if (cmd.danger && !armed) {
@@ -682,21 +696,18 @@ export class AiPanel {
         runBtn.classList.add('armed');
         return;
       }
-      settle({ decision: 'run' });
+      submit({ decision: 'run' });
       // 不收起：用户点「执行」就是想看这条命令跑出什么，
       // 卡片保持展开，后续输出直接长在里面
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
-      setState('running', '执行中', '');
       this.maybeScrollToEnd();
     });
     skipBtn.addEventListener('click', () => {
-      settle({ decision: 'skip' });
-      this.markCardSkipped(card, label, stateEl, head, body);
+      submit({ decision: 'skip' });
     });
     stopBtn.addEventListener('click', () => {
-      settle({ decision: 'stop' });
-      this.markCardStopped(card, label, stateEl, head, body);
+      submit({ decision: 'stop' });
     });
 
     editBtn.addEventListener('click', () => {
@@ -721,17 +732,14 @@ export class AiPanel {
       }
       setCommand(next);
       cmdBlock.textContent = next;
-      settle({ decision: 'run', command: next });
-      edit.hidden = true;
-      actions.hidden = false;
+      submit({ decision: 'run', command: next });
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
-      setState('running', '执行中', '');
       this.maybeScrollToEnd();
     });
 
     if (auto) {
-      label.textContent = '执行中';
+      label.textContent = '准备执行';
       stateEl.textContent = '';
       resolveAnswer({ decision: 'run' });
       settled = true;
@@ -742,10 +750,13 @@ export class AiPanel {
     }
     this.maybeScrollToEnd();
 
+    let ackWarning: HTMLElement | undefined;
     const view: StepView = {
-      markRunning: () => {
+      markRunning: (command?: string) => {
         if (!isActive()) return;
-        if (card.dataset.state === 'pending') {
+        ackWarning?.remove();
+        if (command) { setCommand(command); cmdBlock.textContent = command; }
+        if (card.dataset.state !== 'running') {
           lockActions();
           setState('running', '执行中', '');
           // 审批回执不能覆盖等待期间用户做出的开合选择。
@@ -755,6 +766,7 @@ export class AiPanel {
       },
       setOutput: (text: string, timedOut: boolean, exitCode?: number | null) => {
         if (!isActive()) return;
+        ackWarning?.remove();
         lockActions();
         const trimmed = text.trim();
         if (!trimmed) {
@@ -777,30 +789,38 @@ export class AiPanel {
           body.append(note);
           setState('error', '执行失败', `退出码 ${exitCode}`);
         } else if (!timedOut) {
-          setState('done', '已执行', '');
+          if (exitCode == null) setState('stopped', '已收到回执', '退出码未知');
+          else setState('done', '已执行', '');
         }
         finish();
       },
-      markSkipped: () => this.markCardSkipped(card, label, stateEl, head, body),
+      markSkipped: () => {
+        if (!isActive() || card.dataset.state === 'running') return;
+        lockActions();
+        this.markCardSkipped(card, label, stateEl, head, body);
+      },
       markStopped: () => {
         if (!isActive()) return;
         lockActions();
         this.markCardStopped(card, label, stateEl, head, body);
       },
       markError: (message: string) => {
-        if (!isActive()) return;
+        // An ACK can be lost even though exec/observed reached the browser.
+        if (card.dataset.state !== 'submitting' && card.dataset.state !== 'pending') return;
         lockActions();
-        setState('error', '执行失败', '');
+        setState('unconfirmed', '审批未确认', '');
         const note = document.createElement('p');
         note.className = 'ai-step-danger';
         note.textContent = message;
+        ackWarning = note;
         body.append(note);
         this.maybeScrollToEnd();
       },
       markDone: () => {
         if (isActive()) {
           lockActions();
-          setState('stopped', card.dataset.state === 'pending' ? '未执行' : '结果未确认', '任务结束');
+          const pending = card.dataset.state === 'pending' || card.dataset.state === 'queued';
+          setState('stopped', pending ? '未收到执行回执' : '结果未确认', '任务结束');
         }
         finish();
       },

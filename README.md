@@ -78,13 +78,18 @@
 
 ## AI 助手
 
-仅 AI 版提供。需要一个 NAS 可以访问、兼容 OpenAI Chat Completions 的模型接口。
+仅 AI 版提供。需要 NAS 可以访问的模型服务，支持 OpenAI Chat Completions 和 Anthropic Messages 两种接口协议。
 
 > [!WARNING]
-> AI 可以操作当前终端。安装软件、启停服务和部分 Docker 命令可能自动执行。系统识别到删除、覆盖文件等操作时会请求确认。使用前请确认当前会话和工作目录，审批时核对完整命令。
+> AI 可以操作当前终端，而 fnOS 安装版终端默认以 root 身份运行。每条 AI 命令必须经用户确认后才执行；请核对完整命令、目标会话及实际工作目录。模型的普通文本、Markdown 代码示例或不完整工具调用不能直接当作已授权命令。
 
 1. 点击底栏右侧的黑白圆点，选择 **打开设置**，或按 `Ctrl+Alt+A`。
-2. 开启 **启用 AI 助手**，填写服务商提供的接口地址、API Key 和模型名。接口地址末尾的 `/chat/completions` 由应用补齐。
+2. 开启 **启用 AI 助手**，按服务商提供的 API 选择接口协议，填写接口地址、API Key 和模型名。已有设置默认保留 OpenAI Chat Completions；切换协议或接口地址时重新填写该接口的 Key，避免把旧密钥交给不同接口。除本机隔离测试外，推荐使用 HTTPS 接口。
+
+   | 协议 | 官方地址示例 | 模型与工具调用 |
+   | --- | --- | --- |
+   | OpenAI Chat Completions | `https://api.deepseek.com` | 如 `deepseek-flash`；使用 `tools`、`tool_calls`、`tool_call_id` |
+   | Anthropic Messages | `https://api.anthropic.com` | 填写服务商实际提供的 Claude 模型 ID；原生 `tool_use`、`tool_result` |
 3. 点击 **测试连接**，成功后保存。想更换模型时，点击输入框下方的模型名即可回到设置。
 
 <details>
@@ -104,7 +109,7 @@
 
 在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
 
-点击「已执行」可核对完整命令和原始输出。模型提供思考过程时，也可以展开查看。查看之前的内容时，面板不会强行跳回最新输出。DeepSeek Flash 可关闭思考，或使用低、高、最大挡；具体接口行为见 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
+先核对命令卡并选择执行或跳过，等待实际命令回执。只有收到本次命令的完成信号，才能确认执行结束并继续分析；输出暂时静默不代表命令完成。点击命令卡可查看完整命令和输出。模型提供思考过程时，也可以展开查看。查看之前的内容时，面板不会强行跳回最新输出。DeepSeek Flash 可关闭思考，或使用低、高、最大挡；具体接口行为见 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。Anthropic Messages 采用服务商默认的思考设置，并保留接口实际返回的可显示思考及多轮所需内容；不将 DeepSeek 的思考挡位发送给 Anthropic。参见 [Anthropic 流式接口](https://platform.claude.com/docs/en/build-with-claude/streaming) 与 [Anthropic 工具调用](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
 
 ## 设置与数据
 
@@ -149,6 +154,8 @@ sudo tail -n 80 /var/apps/nas-webterm-ai/var/info.log
 | `Ctrl+Shift+V` 无法粘贴 | HTTP 下可用 `Ctrl+V`。通过 HTTPS 访问时检查浏览器的剪贴板权限 |
 | 找不到 AI 入口 | 确认打开的是 **Web 终端 AI**，尝试按 `Ctrl+Alt+K` |
 | AI 连接失败 | 使用「测试连接」查看错误，检查 NAS 到模型接口的网络、模型名和密钥 |
+| DeepSeek 返回 DSML 等内部工具标记，命令未执行 | 确认网关支持 Chat Completions 原生工具调用；不完整的工具调用不会执行。保存正确设置后重新发起任务，不要手工复制未经审核的命令 |
+| AI 命令未能启动或完成 | 确认当前终端已回到空闲 Bash 提示符；若正在使用全屏程序或前台任务，先按自己的需要正常退出，再重新请求 |
 
 仍有问题？[提交 Issue](https://github.com/Xinghe-0203/nas-webterm/issues/new) 时请附上 fnOS 版本、应用版本、处理器架构和复现步骤。分享截图或日志前请遮盖密钥、主机名及敏感命令参数。
 

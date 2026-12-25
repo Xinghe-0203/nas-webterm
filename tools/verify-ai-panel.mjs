@@ -15,6 +15,7 @@
  * 用法：node tools/verify-ai-panel.mjs --url http://127.0.0.1:18120/app/nas-webterm/
  */
 
+import { approveDiskFixture } from './fixture-approval-ui.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -263,7 +264,8 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     const label = String(await cdp.eval("document.querySelector('.ai-step-label')?.textContent || ''"));
     check('标题显示命令执行状态', label.includes('执行') || label.includes('请求'), `label=${label}`);
     const collapsed = await cdp.eval("document.querySelector('.ai-step-body')?.hidden === true");
-    check('命令默认折叠', collapsed === true || collapsed === null);
+    check('等待审批的命令默认展开，可看到完整命令', collapsed === false);
+    await approveDiskFixture(cdp, waitFor);
 
     // 展开并等输出。headless 下点击可能赶上卡片刚被创建、还在切换状态，
     // 这里点一次、确认展开，没展开就再点，避免测试自身的时序问题。

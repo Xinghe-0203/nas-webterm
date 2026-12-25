@@ -569,6 +569,16 @@ impl ClientOutput {
     }
 }
 
+// AI-ONLY-BEGIN agent-input-state-type
+#[cfg(feature = "ai")]
+#[derive(Clone, Copy, Default)]
+pub struct AgentInputState {
+    pub generation: u64,
+    pub output_at: u64,
+    pub partial: bool,
+}
+// AI-ONLY-END agent-input-state-type
+
 pub struct Session {
     pub id: String,
     pub shell: String,
@@ -577,6 +587,10 @@ pub struct Session {
     /// 环境标记值（写进所有子孙进程的 environ，用于结束会话时清理整棵进程树）
     marker: String,
     master: Mutex<Box<dyn MasterPty + Send>>,
+    // AI-ONLY-BEGIN agent-input-state-field
+    #[cfg(feature = "ai")]
+    input_state: Mutex<AgentInputState>,
+    // AI-ONLY-END agent-input-state-field
     input_tx: mpsc::Sender<Vec<u8>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     size: Mutex<PtySize>,
@@ -713,6 +727,10 @@ impl Session {
             pid,
             marker,
             master: Mutex::new(pair.master),
+            // AI-ONLY-BEGIN agent-input-state-init
+            #[cfg(feature = "ai")]
+            input_state: Mutex::new(AgentInputState::default()),
+            // AI-ONLY-END agent-input-state-init
             input_tx,
             killer: Mutex::new(Some(killer)),
             size: Mutex::new(size),
@@ -863,7 +881,7 @@ impl Session {
                 if let Some(s) = weak.upgrade() {
                     let mut payload = command.trim().to_string().into_bytes();
                     payload.push(b'\n');
-                    let _ = s.input_tx.send(payload).await;
+                    let _ = s.write_input(payload).await;
                 }
             });
         }
@@ -1103,12 +1121,54 @@ impl Session {
         if !self.accepts_input() {
             return Err("会话已结束".to_string());
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.input_tx.send(data)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err("会话已结束".to_string()),
-            Err(_) => Err("终端输入阻塞：程序没有在读取输入".to_string()),
+        let slot = self.input_slot().await?;
+        // AI-ONLY-BEGIN record-manual-input
+        #[cfg(feature = "ai")]
+        let mut state = self.input_state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "ai")]
+        self.note_input(&mut state, &data);
+        // AI-ONLY-END record-manual-input
+        slot.send(data);
+        Ok(())
+    }
+
+    async fn input_slot(&self) -> Result<mpsc::Permit<'_, Vec<u8>>, String> {
+        match tokio::time::timeout(Duration::from_secs(2), self.input_tx.reserve()).await {
+            Ok(Ok(slot)) => Ok(slot),
+            Ok(Err(_)) => Err("会话已结束".into()),
+            Err(_) => Err("终端输入阻塞：程序没有在读取输入".into()),
         }
     }
+
+    // AI-ONLY-BEGIN agent-input-state-methods
+    #[cfg(feature = "ai")]
+    pub fn agent_input_state(&self) -> AgentInputState {
+        *self.input_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "ai")]
+    fn note_input(&self, state: &mut AgentInputState, bytes: &[u8]) {
+        state.generation = state.generation.wrapping_add(1);
+        state.output_at = self.output_seq();
+        state.partial = !matches!(bytes.last(), Some(b'\r' | b'\n' | 0x03));
+    }
+
+    /// Reserve space before locking so that backpressure never blocks manual input
+    /// while the agent checks ownership. Validate and enqueue in one critical section.
+    #[cfg(feature = "ai")]
+    pub async fn write_agent_input(&self, data: Vec<u8>, expected: u64, require_shell: bool)
+        -> Result<AgentInputState, String> {
+        let slot = self.input_slot().await?;
+        let mut state = self.input_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.accepts_input() || state.generation != expected
+            || (require_shell && (state.partial || !self.top_shell_foreground())) {
+            return Err("终端输入或前台程序已变化，未提交新的输入。".into());
+        }
+        self.note_input(&mut state, &data);
+        slot.send(data);
+        Ok(*state)
+    }
+    // AI-ONLY-END agent-input-state-methods
 
     /// 当前前台进程组身份：`(pgid, 进程组组长 /proc starttime)`。
     ///
@@ -1128,6 +1188,16 @@ impl Session {
         let start = proc_start_time(pgid as u32)?;
         Some((pgid, start))
     }
+
+    // AI-ONLY-BEGIN verify-agent-foreground
+    /// A preparatory clear-line signal is only appropriate when the original
+    /// shell owns the terminal. An unknown foreground identity is not permission.
+    #[cfg(feature = "ai")]
+    pub fn top_shell_foreground(&self) -> bool {
+        matches!((self.pid, self.foreground_identity()),
+            (Some(shell), Some((pgid, _))) if pgid > 0 && pgid as u32 == shell)
+    }
+    // AI-ONLY-END verify-agent-foreground
 
     /// 查询发生时，记录“谁有能力读取这个应答”。
     fn query_recipient(&self, foreground: Option<(i32, u64)>) -> Option<QueryRecipient> {
@@ -1256,7 +1326,11 @@ impl Session {
         if allowed.is_empty() {
             return Ok(());
         }
-        self.write_input(allowed).await
+        // Terminal protocol replies are not user keystrokes/edits. Owner matching
+        // above already discarded unsolicited or stale replies.
+        let slot = self.input_slot().await?;
+        slot.send(allowed);
+        Ok(())
     }
 
     /// 调整 PTY 尺寸。
@@ -1504,11 +1578,11 @@ impl Session {
 
     /// 等这条会话回到 shell 提示符，并取回命令输出与退出码。
     ///
-    /// 与 `wait_quiet` 的区别：这是**确定性的完成判断**，不是靠猜。
+    /// 只有观察到顶层 shell 标记才有确定退出码，绝不把输出中途停顿当成执行完成。
     /// `PROMPT_COMMAND` 会在命令结束后输出
     /// `ESC ] 1337 ; nas-webterm-prompt:<会话 id> ; <shell pid> ; <退出码> BEL`，
-    /// 这里在回放缓冲里等这个序列；它只会由 shell 自己产生，命令输出里
-    /// 即使出现同样的文字也不会被误认（标记带 128 位随机会话 id）。
+    /// 这里只认本会话、顶层 shell PID 对应的标记。它是同一 PTY 内的完成
+    /// 约定，不是对任意不可信前台程序的认证，不能代替逐步审批。
     ///
     /// 返回 `(输出, 退出码, 是否超时)`。超时时输出只包含已读到的部分；
     /// 调用方必须再发 Ctrl+C，避免下一条命令被正在运行的程序吃掉。
@@ -1535,7 +1609,7 @@ impl Session {
                     Ok((offset, code)) => {
                         let pos = begin + offset;
                         let start = (from.saturating_sub(dropped) as usize).min(pos);
-                        Some((replay[start..pos].to_vec(), code))
+                        Some((replay[start..pos].to_vec(), code, from < dropped))
                     }
                     Err(offset) => {
                         scan_from = (dropped + (begin + offset) as u64).max(from);
@@ -1544,8 +1618,10 @@ impl Session {
                 }
             };
 
-            if let Some((bytes, code)) = found {
-                return (strip_ansi(&String::from_utf8_lossy(&bytes)), Some(code), false);
+            if let Some((bytes, code, clipped)) = found {
+                let mut output = strip_ansi(&String::from_utf8_lossy(&bytes));
+                if clipped { output.insert_str(0, "…（此前输出已超出终端回放上限）\n"); }
+                return (output, Some(code), false);
             }
             if start.elapsed() >= Duration::from_millis(timeout_ms) {
                 return (self.output_since(from), None, true);
@@ -1553,40 +1629,6 @@ impl Session {
             // 会话已经结束就不用再等了
             if !self.is_alive() {
                 return (self.output_since(from), None, false);
-            }
-        }
-    }
-
-    /// 等这条会话「安静下来」：连续 `idle_ms` 没有新输出，或超过 `timeout_ms`。
-    ///
-    /// **仅作为非 bash shell 的兜底**。它是启发式判断：命令中途停顿超过
-    /// `idle_ms` 就会被误判成执行完成，从而把下一条命令写进还在运行的程序。
-    /// bash 会话一律用 `wait_for_prompt`。
-    #[cfg(feature = "ai")]
-    pub async fn wait_quiet(&self, from: u64, idle_ms: u64, timeout_ms: u64) -> (String, u64, bool) {
-        let start = std::time::Instant::now();
-        let mut last = self.output_seq();
-        let mut last_change = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let cur = self.output_seq();
-            if cur != last {
-                last = cur;
-                last_change = std::time::Instant::now();
-            } else if cur > from
-                && last_change.elapsed() >= Duration::from_millis(idle_ms)
-            {
-                let text = self.output_since(from);
-                return (text, cur, false);
-            }
-            if start.elapsed() >= Duration::from_millis(timeout_ms) {
-                let text = self.output_since(from);
-                return (text, self.output_seq(), true);
-            }
-            // 会话已经结束就不用再等了
-            if !self.is_alive() {
-                let text = self.output_since(from);
-                return (text, self.output_seq(), false);
             }
         }
     }
@@ -2607,6 +2649,38 @@ fn detect_locale() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // AI-ONLY-BEGIN test-agent-foreground
+    #[cfg(feature = "ai")]
+    #[tokio::test]
+    async fn agent_foreground_check_does_not_interrupt_a_users_program() {
+        struct Cleanup(Arc<Session>);
+        impl Drop for Cleanup { fn drop(&mut self) { self.0.kill(); } }
+        let cfg = Config { shell: "/bin/bash".into(), cwd: "/tmp".into(), ..Config::default() };
+        let session = Session::spawn(&cfg, format!("s-agent-fg-{}", std::process::id()), 80, 24, None).unwrap();
+        let _cleanup = Cleanup(session.clone());
+        assert!(session.wait_for_prompt(0, 4000).await.1.is_some());
+        assert!(session.top_shell_foreground());
+        let original = session.agent_input_state();
+        session.write_input(b"# unfinished user text".to_vec()).await.unwrap();
+        let partial = session.agent_input_state();
+        assert!(partial.partial);
+        assert!(session.write_agent_input(b"pwd\r".to_vec(), original.generation, true).await.is_err());
+        assert!(session.write_agent_input(b"pwd\r".to_vec(), partial.generation, true).await.is_err());
+        let from = session.output_seq();
+        session.write_input(b"\r".to_vec()).await.unwrap();  // manual user submitted the harmless comment
+        assert!(session.wait_for_prompt(from, 4000).await.1.is_some());
+        let from = session.output_seq();
+        session.write_input(b"sleep 1\r".to_vec()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.top_shell_foreground() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("foreground child not observed");
+        assert_eq!(session.wait_for_prompt(from, 4000).await.1, Some(0));
+        assert!(session.top_shell_foreground());
+    }
+    // AI-ONLY-END test-agent-foreground
 
     #[tokio::test]
     async fn reconnect_snapshot_and_live_stream_do_not_overlap() {

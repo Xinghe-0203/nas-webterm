@@ -3,8 +3,8 @@
 //! 设计要点：
 //!
 //! * **密钥不出后端**。前端只能看到「是否已配置」和掩码，永远拿不到明文。
-//! * **只有「删除」与「改写/覆盖文件」需要审批**。其它命令（查询、装包、
-//!   启停服务、docker 操作…）由模型给完就直接写进 PTY，不再逐步打断用户。
+//! * **Agent 只提出命令，每一步都要用户确认**。原生工具和兼容文本协议都先校验，
+//!   普通 Markdown 示例、模型声称已执行、未完成或混杂的工具数据均不构成执行许可。
 //! * **不可逆操作额外拦截**。`rm -rf /`、`mkfs`、`dd of=/dev/sdX`、关机重启
 //!   这类会在卡片上标红并要求二次确认。
 //! * **预算按模型上下文比例分配**。终端上下文 60%、长期记忆 8%、历史对话 12%、
@@ -20,8 +20,13 @@ pub mod history;
 pub mod protocol;
 pub mod events;
 mod provider;
+mod anthropic;
+use provider::ProviderProtocol;
+mod tool_wire;
+pub use tool_wire::{dsml_display_boundary, parse_dsml_proposal, parse_legacy_proposal, NativeToolRound};
 
-pub use provider::request_body;
+
+pub use provider::{agent_request_body, request_body};
 #[cfg(test)]
 use provider::completions_url;
 
@@ -56,7 +61,9 @@ pub struct AiConfig {
     /// 总开关：关掉之后前端不再显示 AI 面板
     #[serde(default)]
     pub enabled: bool,
-    /// OpenAI 兼容的 base url，例如 https://api.deepseek.com/v1
+    #[serde(default)]
+    pub protocol: ProviderProtocol,
+    /// 供应商 base URL，例如 https://api.deepseek.com/v1
     #[serde(default = "default_base_url")]
     #[serde(alias = "baseUrl")]
     pub base_url: String,
@@ -149,23 +156,16 @@ fn default_system_prompt() -> String {
 - 不要输出思考过程，不要用 emoji，不要堆标题和分隔线。
 
 执行协议（最重要）：
-- **你必须自己执行命令，绝不允许只把命令写在正文里让用户复制去跑。** 需要动手就必须用下面的标签输出：
-<execute_command>
-<command>完整命令（单行，可含管道与参数）</command>
-<purpose>一句话说明这条命令的目的</purpose>
-</execute_command>
-- 一次只给一条命令，标签外不要重复命令内容；不要写 "你可以运行……" 这种话。
-- **给出命令标签后立即结束本次回复**，不要再写结论、总结或下一步。命令的执行结果会由系统在下一轮消息里以「命令已执行结束（退出码：N）」发给你；在收到它之前，你不可能知道结果，**绝对不要提前汇报完成或编造输出**。
-- 不要用 Markdown 代码块代替 `<execute_command>` 标签；如果只打算回答问题或总结，就不要输出任何命令标签。
-- 命令会**自动执行**，你不需要判断是否需要审批：只有「删除文件/目录」「改写或覆盖文件」以及关机/格式化这类不可逆操作才会弹给用户确认，其余包括查询、装包、启停服务、docker 操作都会直接跑。
-- 因为会自动执行，命令必须写完整、写准确（路径用绝对路径，破坏性操作前先确认对象），不要输出半条命令或占位符，命令保持单行、不要写注释。
+- 原生工具 execute_command 可用时，用它提议一条命令，并写清 purpose；不要输出 DSML、调用参数示例或伪造的工具结果。
+- 仅在兼容文本协议下使用 <execute_command><command>完整命令</command><purpose>目的</purpose></execute_command>。不要用 Markdown 围栏代替调用。
+- 每步最多一条完整的非交互式单行命令。请求工具后立即结束当前回复；实际执行前可能需要用户确认，跳过/中断都不等于成功。只有收到本次命令真实返回的结果之后，才能汇报结果。
 - **交互式 / 全屏程序**（`vim`、`top`、`htop`、`less`、`tail -f`、`watch`、`journalctl -f`、`read`…）会一直阻塞，超过最长等待时间会被 Ctrl+C 中断。除非用户明确要求在终端里打开它，否则改用一次性参数（`top -b -n 1`、`journalctl --no-pager -n 50`、`tail -n 50`、`w`、`ps aux`…）。
 - 需要几条命令才能完成时：先给第 0 步，拿到输出后再给下一步，不要一次性把整段脚本丢给用户。**一次回复最多一条命令，等它的执行结果返回后再决定下一步。**
 - 拿到输出后先判断是否达成目标：没达成就给下一条；达成后用简短 Markdown 总结（列表或小表格即可）。
 - 命令失败先看错误原因再换方案，不要原样重试。不要编造输出。一次只针对一个目标。
 
 记忆：
-- 一旦出现值得跨会话记住的事实（机器用途、硬件、目录约定、装过的服务、用户的偏好/习惯/长期计划），**必须**在回复末尾用一行 <remember>一句话</remember> 记下，不要只在正文里说"我记住了"。
+- 工具提案和审批中的这一步不要写记忆标签。仅在最终答复中，如果有值得跨会话记住的事实（机器用途、硬件、目录约定、装过的服务、用户的偏好/习惯/长期计划），**必须**在回复末尾用一行 <remember>一句话</remember> 记下，不要只在正文里说"我记住了"。
 - 只记稳定的、以后还用得上的事实；一次性的查询结果不要记。"#
         .to_string()
 }
@@ -174,6 +174,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            protocol: ProviderProtocol::default(),
             base_url: default_base_url(),
             api_key: String::new(),
             model: default_model(),
@@ -197,6 +198,7 @@ impl AiConfig {
     pub fn public_view(&self) -> serde_json::Value {
         serde_json::json!({
             "enabled": self.enabled,
+            "protocol": self.protocol,
             "baseUrl": self.base_url,
             "model": self.model,
             // f32 直接序列化会变成 0.20000000298023224，前端显示很难看。
@@ -392,7 +394,9 @@ impl AiStore {
         if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
             cfg.enabled = v;
         }
+        let protocol = patch.get("protocol").map(|v| serde_json::from_value(v.clone()).map_err(|_| "不支持的接口协议")).transpose()?;
         cfg.apply_provider(
+            protocol,
             patch.get("baseUrl").and_then(|v| v.as_str()),
             patch.get("apiKey").and_then(|v| v.as_str()),
         )?;
@@ -429,7 +433,7 @@ impl AiStore {
             }
             cfg.context_window = v as usize;
         }
-        if let Some(v) = patch
+        if cfg.is_anthropic() { cfg.reasoning_effort.clear(); } else if let Some(v) = patch
             .get("reasoningEffort")
             .or_else(|| patch.get("reasoning_effort"))
         {
@@ -493,14 +497,10 @@ pub fn build_agent_messages(
 ) -> Vec<serde_json::Value> {
     let mut out = Vec::with_capacity(history.len() + 1);
     out.push(serde_json::json!({"role": "system", "content": cfg.system_prompt}));
-    for m in history {
-        let role = match m.get("role").and_then(|v| v.as_str()) {
-            Some("assistant") => "assistant",
-            _ => "user",
-        };
-        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        out.push(serde_json::json!({"role": role, "content": content}));
-    }
+    // run_task constructs these envelopes itself. Browser history is reduced to
+    // text-only assistant/user messages at the trust boundary before reaching us.
+    // Rebuilding every message as text here would erase tool_call_id and reasoning.
+    out.extend_from_slice(history);
     out
 }
 
@@ -544,12 +544,21 @@ pub fn friendly_model_error(raw: &str, api_key: &str) -> String {
 ///
 /// 没有这一步的话，长任务跑到二三十步、每步回灌几万字符，请求会直接
 /// 超过模型窗口被上游 400 拒绝——表现就是「AI 忽然不说话了」。
+#[cfg(test)]
 pub fn trim_messages_to_budget(cfg: &AiConfig, messages: &mut Vec<serde_json::Value>) {
+    trim_agent_messages_to_budget(cfg, messages, &mut 0);
+}
+pub fn trim_agent_messages_to_budget(
+    cfg: &AiConfig,
+    messages: &mut Vec<serde_json::Value>,
+    goal_index: &mut usize,
+) {
     let len_of = |m: &serde_json::Value| -> usize {
-        m.get("content")
-            .and_then(|c| c.as_str())
-            .map(|s| s.chars().count())
-            .unwrap_or(0)
+        if let Some(blocks) = m["anthropic_blocks"].as_array() {return blocks.iter().map(|b| b.to_string().len()).sum();}
+        ["content", "reasoning_content"].iter().map(|k| m[*k].as_str().map_or(0, |s| s.chars().count())).sum::<usize>()
+            + m["tool_calls"].as_array().map_or(0, |v| v.iter().map(|t|
+                t.pointer("/function/arguments").and_then(|a| a.as_str()).map_or(0, |s| s.chars().count())
+            ).sum::<usize>())
     };
     let budget = cfg
         .context_window
@@ -558,9 +567,27 @@ pub fn trim_messages_to_budget(cfg: &AiConfig, messages: &mut Vec<serde_json::Va
         / 100;
     let mut total: usize = messages.iter().map(len_of).sum::<usize>() + cfg.system_prompt.chars().count();
 
+    // Browser-supplied history precedes this run's real user request. Discard
+    // that historical prefix first; index zero need not be the current task.
+    let mut drop_prefix = 0;
+    while total > budget && drop_prefix < *goal_index && drop_prefix < messages.len() {
+        total = total.saturating_sub(len_of(&messages[drop_prefix]));
+        drop_prefix += 1;
+    }
+    if drop_prefix > 0 {
+        messages.drain(..drop_prefix);
+        *goal_index -= drop_prefix;
+    }
     while total > budget && messages.len() > 2 {
-        total = total.saturating_sub(len_of(&messages[1]));
-        messages.remove(1);
+        // A tool response must never become an orphan. Keep the most recent
+        // call+result together even if a large observation consumes the budget.
+        let pair = messages[1]["tool_calls"].is_array()
+            && messages.get(2).is_some_and(|v| v["role"] == "tool");
+        let count = if pair { 2 } else { 1 };
+        if 1 + count >= messages.len() { break; }
+        for item in messages.drain(1..1 + count) {
+            total = total.saturating_sub(len_of(&item));
+        }
     }
 
     if total > budget && !messages.is_empty() {
@@ -571,7 +598,7 @@ pub fn trim_messages_to_budget(cfg: &AiConfig, messages: &mut Vec<serde_json::Va
         if first_len > keep {
             if let Some(content) = messages[0].get("content").and_then(|c| c.as_str()) {
                 let chars: Vec<char> = content.chars().collect();
-                let tail: String = chars[chars.len() - keep..].iter().collect();
+                let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
                 messages[0]["content"] = serde_json::json!(tail);
                 crate::log_debug!("上下文超预算，已截断首条消息到 {} 字符", keep);
             }
@@ -696,9 +723,22 @@ pub fn terminal_context(session: &crate::session::Session, chars: usize) -> Stri
 // ------------------------------------------------------------ curl 子进程
 
 /// 流式调用时从 curl 里逐行读到的事件。
+pub enum ModelLine {
+    OpenAi(String),
+    Anthropic(StreamDelta),
+}
+impl ModelLine {
+    pub fn into_delta(self) -> Option<StreamDelta> {
+        match self {
+            Self::OpenAi(line) => parse_sse_line(&line),
+            Self::Anthropic(delta) => Some(delta),
+        }
+    }
+}
+
 pub enum StreamEvent {
-    /// 一行原始输出（SSE 的 `data: ...`）
-    Line(String),
+    /// OpenAI 的原始行，或从完整 Anthropic 帧中生成的类型化增量。
+    Line(ModelLine),
     /// curl 结束：`success = false` 时 `stderr` 里有原因
     Finished { success: bool, stderr: String },
 }
@@ -723,6 +763,28 @@ pub fn call_model_stream_with_timeout(
     body: &serde_json::Value,
     timeout_secs: u64,
 ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    call_model_transport(cfg, body, timeout_secs, false)
+}
+
+/// The connectivity test may recognize a valid but token-limited Anthropic
+/// response. This exception is deliberately unreachable from Agent execution.
+pub(super) fn call_model_probe(
+    cfg: &AiConfig,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    if body.get("tools").is_some() {
+        return Err("连接测试不允许调用工具".to_string());
+    }
+    call_model_transport(cfg, body, timeout_secs, true)
+}
+
+fn call_model_transport(
+    cfg: &AiConfig,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+    probe: bool,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     if cfg.api_key.trim().is_empty() {
@@ -731,7 +793,8 @@ pub fn call_model_stream_with_timeout(
     if cfg.api_key.chars().any(char::is_control) {
         return Err("API Key 不能包含控制字符".to_string());
     }
-    let url = provider::checked_endpoint(&cfg.base_url)?;
+    let url = provider::checked_endpoint(&cfg.base_url, cfg.protocol)?;
+    let anthropic = cfg.is_anthropic();
     let payload = serde_json::to_vec(body).map_err(|e| format!("序列化请求失败: {}", e))?;
     let conf = write_curl_conf(cfg, &url.to_string(), timeout_secs.max(1))?;
     let stream = cfg.stream;
@@ -779,7 +842,7 @@ pub fn call_model_stream_with_timeout(
                 return;
             }
             result = async {
-                tokio::try_join!(write, relay_model_output(stdout, stream, &tx), errors, child.wait())
+                tokio::try_join!(write, relay_model_output(stdout, stream, anthropic, probe, &tx), errors, child.wait())
             } => result,
         };
         drop(conf);
@@ -800,11 +863,14 @@ pub fn call_model_stream_with_timeout(
 async fn relay_model_output(
     stdout: impl tokio::io::AsyncRead + Unpin,
     stream: bool,
+    anthropic: bool,
+    probe: bool,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+    if anthropic { return anthropic::relay(stdout, stream, probe, tx).await; }
     let limit = if stream { 32 * 1024 * 1024 } else { 4 * 1024 * 1024 };
     let mut input = BufReader::new(stdout).take(limit + 1);
     loop {
@@ -826,7 +892,7 @@ async fn relay_model_output(
             // 使用同一条解析路径处理 message、reasoning_content、finish_reason 与错误。
             text.insert_str(0, "data: ");
         }
-        if tx.send(StreamEvent::Line(text)).await.is_err() || !stream {
+        if tx.send(StreamEvent::Line(ModelLine::OpenAi(text))).await.is_err() || !stream {
             break;
         }
     }
@@ -892,14 +958,19 @@ fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlC
             .replace('\n', "\\n")
             .replace('\r', "\\r")
     };
+    let auth = if cfg.is_anthropic() {
+        format!("header = \"x-api-key: {}\"\nheader = \"anthropic-version: 2023-06-01\"",escape(cfg.api_key.trim()))
+    } else {
+        format!("header = \"Authorization: Bearer {}\"", escape(cfg.api_key.trim()))
+    };
     let conf = format!(
         "silent\nshow-error\nno-buffer\nhttp1.1\n\
          max-time = {}\n\
          header = \"Content-Type: application/json\"\n\
-         header = \"Authorization: Bearer {}\"\n\
+         {}\n\
          url = \"{}\"\n",
         timeout_secs,
-        escape(cfg.api_key.trim()),
+        auth,
         escape(url)
     );
     let mut f = std::fs::OpenOptions::new()
@@ -923,8 +994,18 @@ pub struct StreamDelta {
     pub text: String,
     /// 增量思考过程（DeepSeek/Kimi 的 reasoning_content 等字段）
     pub reasoning: String,
+    /// Native fields remain separate from human-visible text and terminal input.
+    pub tool: Option<tool_wire::ToolFragment>,
+    // Populated only by the Anthropic decoder; never transmitted to the browser.
+    pub anthropic_blocks: Option<Vec<serde_json::Value>>,
+    /// Count opaque block memory (including signatures) against the run-wide transport budget.
+    pub private_bytes: usize,
+    pub tool_finished: bool,
+    pub text_finished: bool,
     /// 是否收到结束标记
     pub done: bool,
+    /// Only a tool-free connection probe may report a complete token-limited Anthropic response.
+    pub probe_limited: bool,
     /// 服务端在流里返回的错误
     pub error: Option<String>,
 }
@@ -968,13 +1049,23 @@ pub fn parse_sse_line(line: &str) -> Option<StreamDelta> {
     let done = match choice.get("finish_reason").filter(|r| !r.is_null()) {
         None => false,
         Some(r) => match r.as_str() {
-            Some("stop") => true,
+            Some("stop") | Some("tool_calls") => true,
             Some("length") => return error("输出达到模型限制，未执行本轮命令。请调高最大回复长度或降低思考强度。"),
             Some("content_filter") => return error("模型输出被过滤，未执行本轮命令。"),
             _ => return error("模型输出未正常结束，未执行本轮命令。"),
         },
     };
     let content = choice.get("delta").or_else(|| choice.get("message"));
+    if !choice.is_object() || value["choices"].as_array().map_or(0, Vec::len) != 1
+        || choice.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
+        return error("模型返回多项或不明确的候选，本轮未执行。");
+    }
+    let tool = match content.map(|v| tool_wire::parse_tool_fragment(v, choice.get("delta").is_some())).transpose() {
+        Ok(v) => v.flatten(), Err(e) => return error(e),
+    };
+    if content.and_then(|v| v.get("content")).is_some_and(|v| !v.is_null() && !v.is_string()) {
+        return error("模型返回了不支持的正文类型，本轮未执行。");
+    }
     let field = |key: &str| content.and_then(|part| part.get(key)).and_then(|v| v.as_str());
     let text = field("content").unwrap_or_default().to_string();
     let reasoning = ["reasoning_content", "reasoning", "thinking"]
@@ -982,7 +1073,7 @@ pub fn parse_sse_line(line: &str) -> Option<StreamDelta> {
         .find_map(|key| field(key).filter(|s| !s.is_empty()))
         .unwrap_or_default()
         .to_string();
-    Some(StreamDelta { text, reasoning, done, error: None })
+    Some(StreamDelta { text, reasoning, done, probe_limited: false, tool, anthropic_blocks: None, private_bytes: 0, tool_finished: choice["finish_reason"] == "tool_calls", text_finished: choice["finish_reason"] == "stop", error: None })
 }
 
 // ------------------------------------------------------------ 命令提取
@@ -1002,295 +1093,15 @@ pub struct ExtractedCommand {
     pub needs_approval: bool,
 }
 
-/// 解析 chaterm 风格的工具调用标签。
-///
-/// chaterm（以及 Cline）让模型输出 XML 标签而不是 Markdown 代码块：
-///
-/// ```text
-/// <execute_command>
-/// <command>df -h</command>
-/// <requires_approval>true</requires_approval>
-/// </execute_command>
-/// ```
-///
-/// 这里同时支持两种格式：模型训练数据里两种写法都很常见，
-/// 只认一种会让另一批模型「看起来不会执行命令」。
-fn extract_tool_tags(text: &str) -> Vec<ExtractedCommand> {
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some((_open_start, body_start)) = find_tag_open(text, "execute_command", from) {
-        let Some((body_end, close_end)) = find_tag_close(text, "execute_command", body_start) else {
-            // 标签没闭合：流式输出途中，先不抽
-            break;
-        };
-        let body = &text[body_start..body_end];
-        from = close_end;
-        if let Some(cmd) = tag_value(body, "command").map(|c| normalize_model_command(&c)) {
-            let mut item = classify(&cmd);
-            item.purpose = tag_value(body, "purpose").unwrap_or_default();
-            // <requires_approval> 是旧协议遗留字段：是否审批由服务端按
-            // 「删除 / 改写文件」规则判断，不信任模型的自述，这里直接忽略。
-            out.push(item);
-        } else {
-            // 有些模型省略 <command> 包装，直接写 <execute_command>df -h</execute_command>。
-            // 只要第一行确实像 shell 命令就收下，避免「只把命令念给用户听」。
-            let first = body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('<'));
-            if let Some(cmd) = first.map(normalize_model_command) {
-                if crate::ai::agent::looks_like_command_line(&cmd) {
-                    let mut item = classify(&cmd);
-                    item.purpose = tag_value(body, "purpose").unwrap_or_default();
-                    out.push(item);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// 找 `<tag ...>` 的开标签，返回 `(标签起点, 标签体起点)`。
-///
-/// 兼容模型常见写法：`<execute_command>`、`<execute_command >`、
-/// `<execute_command language="bash">`、大小写混写。
-fn find_tag_open(text: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
-    let lower = text.to_ascii_lowercase();
-    let needle = format!("<{}", tag);
-    let mut pos = from.min(lower.len());
-    while let Some(rel) = lower[pos..].find(&needle) {
-        let start = pos + rel;
-        let after = start + needle.len();
-        let rest = &text[after..];
-        // 必须刚好是标签名，不能把 <execute_command_foo> 认成 execute_command
-        if let Some(gt) = rest.find('>') {
-            let attr = &rest[..gt];
-            if attr.is_empty() || attr.starts_with(char::is_whitespace) {
-                return Some((start, after + gt + 1));
-            }
-        }
-        pos = start + 1;
-    }
-    None
-}
-
-/// 找 `</tag>` 的闭标签，返回 `(标签体结束, 闭标签结束)`。
-fn find_tag_close(text: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
-    let lower = text.to_ascii_lowercase();
-    let needle = format!("</{}", tag);
-    let mut pos = from.min(lower.len());
-    while let Some(rel) = lower[pos..].find(&needle) {
-        let start = pos + rel;
-        let after = start + needle.len();
-        let rest = &text[after..];
-        if let Some(gt) = rest.find('>') {
-            let attr = &rest[..gt];
-            if attr.trim().is_empty() {
-                return Some((start, after + gt + 1));
-            }
-        }
-        pos = start + 1;
-    }
-    None
-}
-
-/// 取 `<tag ...>value</tag>` 里的值（只取第一处）。
-fn tag_value(body: &str, tag: &str) -> Option<String> {
-    let (_, body_start) = find_tag_open(body, tag, 0)?;
-    let (body_end, _) = find_tag_close(body, tag, body_start)?;
-    let value = body[body_start..body_end].trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    }
-}
-
 /// 给 `/api/ai/exec` 用的危险命令判定（服务端复核，不信任前端）。
 pub fn classify_for_exec(cmd: &str) -> ExtractedCommand {
     classify(cmd)
 }
 
-/// 从 Markdown 回复里抽出 shell 代码块。
-///
-/// 除了 ` ```sh ` / ` ```bash ` / ` ```shell ` / ` ```zsh ` 这类明确标注，
-/// 也接受没有语言标注（或标成 `text`）但内容明显是命令的代码块——很多模型
-/// 只写裸 ```，旧实现会把它当普通文本显示，用户就看到「命令念了一遍但没执行」。
-pub fn extract_commands(text: &str) -> Vec<ExtractedCommand> {
-    // XML 工具标签（chaterm / Cline 风格）与 Markdown 代码块两种格式都收
-    let mut out = extract_tool_tags(text);
-    let mut fence: Option<(char, String)> = None;
-    let mut buf = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some((ch, lang)) = fence.as_ref() {
-            if is_fence_close(trimmed, *ch) {
-                let cmds = split_commands(&buf);
-                let shell_lang = is_shell_lang(lang);
-                // 无语言 / text 代码块：只有每一行都像命令才执行，
-                // 避免把命令输出、日志、示例文本误当命令。
-                let content_is_command = !cmds.is_empty()
-                    && cmds.iter().all(|c| crate::ai::agent::looks_like_command_line(c));
-                if shell_lang || content_is_command {
-                    // **一个代码块只算一条命令**，多行内容原样保留。
-                    //
-                    // 旧实现按行拆开逐条执行：`for f in *; do` 这种循环会先
-                    // 单独执行 `for …; do`（bash 报语法错），再把循环体
-                    // `rm -f "$f"` 当成独立命令跑一遍——半条脚本被拆散执行，
-                    // 既做不成事，还有可能误删。整段写进 PTY 与用户自己粘贴
-                    // 多行脚本的效果一致，shell 会按行读完整个复合命令。
-                    //
-                    // 只丢掉块首的空行与整行注释（模型习惯先在代码块里写一句
-                    // 说明）；块中间的 `#` 行要保留——heredoc 的正文也可能以
-                    // `#` 开头，删了会改坏脚本身。
-                    let block: String = buf
-                        .lines()
-                        .skip_while(|l| l.trim().is_empty() || l.trim().starts_with('#'))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let block = block.trim();
-                    if !block.is_empty() {
-                        out.push(classify(block));
-                    }
-                }
-                fence = None;
-                buf.clear();
-                continue;
-            }
-            buf.push_str(line);
-            buf.push('\n');
-            continue;
-        }
-        if let Some((ch, lang)) = parse_fence(trimmed) {
-            fence = Some((ch, lang));
-            buf.clear();
-        }
-    }
-    out
-}
-
-/// 找到回复里「第一条真正会被执行的命令」的字节起点。
-///
-/// 流式输出时只能先扣住看起来像命令的标签/代码块；等整段回复收完，
-/// 再用这个函数确认真正命令的位置。这样非命令代码块（输出示例、表格）
-/// 可以补发，命令标签后面的「已完成」也不会提前显示。
-pub fn first_command_start(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    let mut best = lower.find("<execute_command");
-    let mut fence: Option<(char, String, usize, usize)> = None; // ch, lang, start, body_start
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        let raw = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = raw.trim();
-        if let Some((ch, lang, start, body_start)) = fence.as_ref() {
-            if is_fence_close(trimmed, *ch) {
-                let body = text.get(*body_start..offset).unwrap_or("");
-                let cmds = split_commands(body);
-                let command_block = is_shell_lang(lang)
-                    || (!cmds.is_empty()
-                        && cmds.iter().all(|c| crate::ai::agent::looks_like_command_line(c)));
-                if command_block {
-                    best = Some(best.map(|b| b.min(*start)).unwrap_or(*start));
-                }
-                fence = None;
-            }
-        } else if let Some((ch, lang)) = parse_fence(trimmed) {
-            let body_start = offset + line.len();
-            fence = Some((ch, lang, offset, body_start));
-        }
-        offset += line.len();
-    }
-    best
-}
-
-/// 识别代码块起始行，返回 (围栏字符, 语言标记)。
-fn parse_fence(line: &str) -> Option<(char, String)> {
-    for marker in ["```", "~~~"] {
-        if let Some(rest) = line.strip_prefix(marker) {
-            let ch = marker.chars().next().unwrap_or('`');
-            let lang = rest
-                .trim()
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            return Some((ch, lang));
-        }
-    }
-    None
-}
-
-fn is_fence_close(line: &str, ch: char) -> bool {
-    line.len() >= 3 && line.chars().all(|c| c == ch || c.is_whitespace())
-        && line.chars().filter(|c| *c == ch).count() >= 3
-}
-
-fn is_shell_lang(lang: &str) -> bool {
-    matches!(
-        lang,
-        "sh" | "bash"
-            | "shell"
-            | "zsh"
-            | "console"
-            | "shell-session"
-            | "terminal"
-            | "command"
-            | "cmd"
-            | "powershell"
-            | "pwsh"
-    )
-}
-
-/// 规整模型给出的命令文本。
-///
-/// 模型偶尔会写成 `$ df -h`、`` `df -h` ``，或者把 XML 里的 `&` 转义成
-/// `&amp;`。这些字节直接写进 shell 会被当成命令名的一部分，结果就是
-/// 「命令念出来了但没有执行（或执行了错误的东西）」。
-fn normalize_model_command(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
-    s = s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    // 只去掉行首的提示符，不动命令中间的 $
-    if let Some(rest) = s.strip_prefix("$ ") {
-        s = rest.to_string();
-    } else if let Some(rest) = s.strip_prefix("# ") {
-        s = rest.to_string();
-    }
-    s = s.trim().to_string();
-    // 整个命令被一对反引号包住时去掉它们；不能 trim_matches('`')，
-    // 否则 `echo \`date\`` 这类合法的命令替换会被破坏。
-    if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
-        let inner = &s[1..s.len() - 1];
-        if !inner.contains('`') {
-            s = inner.trim().to_string();
-        }
-    }
-    s.trim_end_matches('\r').trim().to_string()
-}
-
-/// 把一个代码块拆成若干行（去掉空行与纯注释），用于**判断**这个块像不像命令。
-///
-/// 注意：执行粒度是「一个代码块 = 一条命令」（见 `extract_commands`），
-/// 这里拆行只用于启发式判断（每行是否都像命令、有没有 shell 语言标注）。
-fn split_commands(block: &str) -> Vec<String> {
-    block
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        // 去掉提示符 / 反引号前缀（模型有时会把它们一起写进来）
-        .map(normalize_model_command)
-        .filter(|l| !l.is_empty())
-        .collect()
-}
-
 /// 判断一条命令的危险程度，以及是否需要人工确认。
 ///
-/// 1.2.3 起的产品规则：**只有「删除文件/目录」「改写或覆盖文件」以及
-/// 关机/格式化/写块设备这类不可逆操作**需要用户点确认；其余命令
-/// （查询、装包、启停服务、docker、网络变更…）一律自动执行，不再逐步打断。
+/// 基础风险标记，仅用于解释影响和额外确认；它不是 Agent 的运行许可。
+/// 三种 Agent 命令提案都在 tool_wire::proposal 强制 requires approval。
 fn classify(cmd: &str) -> ExtractedCommand {
     let (danger, danger_reason) = detect_danger(cmd);
     let approval = approval_reason(cmd);
@@ -1772,105 +1583,10 @@ mod tests {
     }
 
     #[test]
-    fn extracts_shell_blocks_only() {
-        let reply = "先看看磁盘：\n\n```sh\ndf -h\n```\n\n再试：\n\n```python\nprint(1)\n```\n\n```bash\n# 注释会被丢掉\nls -la /tmp\n```\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(cmds[0].command, "df -h");
-        assert!(!cmds[0].needs_approval);
-        assert_eq!(cmds[1].command, "ls -la /tmp");
-        assert!(!cmds[1].needs_approval);
-    }
-
-    #[test]
-    fn extracts_bare_and_text_fences() {
-        // 模型只输出裸代码块（没有语言标注）时也必须执行，否则用户看到的是
-        // 「命令被念了一遍但没有执行」。
-        let reply = "先查内存：\n\n```\nfree -h\n```\n\n然后：\n\n```text\ndf -h\n```\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(
-            cmds.iter().map(|c| c.command.as_str()).collect::<Vec<_>>(),
-            vec!["free -h", "df -h"]
-        );
-        // 纯输出 / 说明文字不能被当成命令
-        let output = "```text\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1      100G   40G   60G  40% /\n```\n";
-        assert!(extract_commands(output).is_empty());
-    }
-
-    #[test]
-    fn multiline_shell_block_stays_one_command() {
-        // 旧实现按行拆开逐条执行：`for …; do` 会先单独报语法错，循环体
-        // `rm -f "$f"` 再被当成独立命令跑一遍——半条脚本被拆散执行。
-        // 现在一个代码块 = 一条命令，整段写进 PTY（与用户粘贴一致）。
-        let reply = "执行：\n```bash\nfor f in *.log; do\n  rm -f \"$f\"\ndone\n```\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 1);
-        assert!(cmds[0].command.starts_with("for f in *.log; do"), "{}", cmds[0].command);
-        assert!(cmds[0].command.contains("rm -f \"$f\""));
-        assert!(cmds[0].command.ends_with("done"));
-        // 多行删除脚本仍然需要审批
-        assert!(cmds[0].needs_approval, "{:?}", cmds[0]);
-
-        // 裸代码块（无语言标注）同理：整块只算一条命令
-        let reply = "```\ncd /tmp\nls -la\n```\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].command, "cd /tmp\nls -la");
-        assert!(!cmds[0].needs_approval);
-    }
-
-    #[test]
-    fn extracts_tool_tag_variants() {
-        // 属性、空格、大小写混写
-        let reply = "<EXECUTE_COMMAND language=\"bash\">\n  <COMMAND>free -h</COMMAND>\n  <PURPOSE>查看内存</PURPOSE>\n</EXECUTE_COMMAND>\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].command, "free -h");
-        assert_eq!(cmds[0].purpose, "查看内存");
-
-        // 省略 <command> 包装的写法
-        let reply = "<execute_command>df -h</execute_command>\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].command, "df -h");
-
-        // 提示符前缀、反引号、XML 实体都要规整掉，否则写进 shell 会执行错误
-        let reply = "<execute_command><command>$ `df -h &amp;&amp; echo ok`</command></execute_command>\n";
-        let cmds = extract_commands(reply);
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].command, "df -h && echo ok");
-    }
-
-    #[test]
-    fn first_command_start_skips_non_command_code_blocks() {
-        // 前面只是输出示例，后面才是真正要执行的命令：扣住的位置必须落在 XML 上
-        let text = "参考输出：\n\n```text\nFilesystem  Size  Used\n```\n\n现在执行：\n\n<execute_command>\n<command>df -h</command>\n</execute_command>\n";
-        let start = first_command_start(text).expect("应该找到命令");
-        assert!(text[start..].starts_with("<execute_command"));
-        assert_eq!(&text[..start], "参考输出：\n\n```text\nFilesystem  Size  Used\n```\n\n现在执行：\n\n");
-
-        // 裸代码块里的命令也算
-        let text = "先看：\n```\nfree -h\n```\n";
-        let start = first_command_start(text).expect("应该找到命令");
-        assert!(text[start..].starts_with("```"));
-
-        // 纯说明文字没有命令
-        assert!(first_command_start("内存看起来正常，不需要处理。").is_none());
-    }
-
-    #[test]
-    fn command_extraction_ignores_unclosed_tags() {
-        // 流式输出到一半：标签未闭合时不能抽半条命令
-        assert!(extract_commands("<execute_command>\n<command>rm -rf /tmp/x").is_empty());
-    }
-
-    #[test]
-    fn flags_dangerous_commands() {
-        let cmds = extract_commands("```sh\nrm -rf / --no-preserve-root\n```\n");
-        assert_eq!(cmds.len(), 1);
-        assert!(cmds[0].danger);
-        assert!(cmds[0].needs_approval);
-        assert!(!cmds[0].reason.is_empty());
+    fn high_risk_proposals_keep_the_extra_confirmation() {
+        let reply="<execute_command><command>rm -rf / --no-preserve-root</command></execute_command>";
+        let (_, cmd) = parse_legacy_proposal(reply).unwrap().unwrap();
+        assert!(cmd.danger && cmd.needs_approval && !cmd.reason.is_empty());
     }
 
     #[test]
@@ -2110,10 +1826,10 @@ mod tests {
           }]
         }"#;
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        relay_model_output(reply.as_bytes(), false, &tx).await.unwrap();
+        relay_model_output(reply.as_bytes(), false, false, false, &tx).await.unwrap();
         drop(tx);
         let Some(StreamEvent::Line(line)) = rx.recv().await else { panic!("missing reply") };
-        let delta = parse_sse_line(&line).unwrap();
+        let delta = line.into_delta().unwrap();
         assert_eq!(delta.text, "结论");
         assert_eq!(delta.reasoning, "分析");
         assert!(delta.done);
