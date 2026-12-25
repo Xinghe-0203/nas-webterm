@@ -7,13 +7,24 @@ THINKING = "Fixture deliberation."
 TOOL_ID = "toolu_local_42"
 CASES = ("anthropic-stream", "anthropic-json", "anthropic-skip", "anthropic-bad-json",
          "anthropic-cut", "anthropic-refusal", "anthropic-error", "anthropic-parallel", "anthropic-probe",
-         "anthropic-reused-id")
-INVALID = {"anthropic-bad-json", "anthropic-cut", "anthropic-error", "anthropic-parallel"}
+         "anthropic-reused-id", "anthropic-limited-probe", "anthropic-empty-probe",
+         "anthropic-truncated-probe", "anthropic-auth-probe", "anthropic-limited-agent",
+         "anthropic-tool-probe", "anthropic-unframed-probe")
+INVALID = {"anthropic-bad-json", "anthropic-cut", "anthropic-error", "anthropic-parallel", "anthropic-limited-agent"}
 
 
 def respond(handler, case, body, turn, command, summary):
     """Stream protocol-faithful named events, including split input + signature."""
     stream = bool(body.get("stream"))
+    if case == "anthropic-auth-probe":
+        handler.send_response(401)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        # Deliberately echo the fixture credential to validate error redaction.
+        handler.wfile.write(json.dumps({"type": "error", "error": {
+            "type": "authentication_error", "message": "Invalid key fixture-claude"
+        }}).encode())
+        return
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream" if stream else "application/json")
     handler.end_headers()
@@ -30,8 +41,14 @@ def respond(handler, case, body, turn, command, summary):
     if repeat_id:
         # Distinct command, so this checks ID reuse and not the command loop guard.
         command = "printf x >> reused-id-second.count"
-    if (turn > 1 and not repeat_id) or case == "anthropic-probe":
+    if (turn > 1 and not repeat_id and not case.endswith("-probe")) or case == "anthropic-probe":
         blocks = [{"type": "text", "text": summary}]
+    elif case in {"anthropic-limited-probe", "anthropic-truncated-probe",
+                 "anthropic-unframed-probe", "anthropic-limited-agent"}:
+        blocks = [{"type": "thinking", "thinking": THINKING, "signature": SIGNATURE}]
+        stop = "max_tokens"
+    elif case == "anthropic-empty-probe":
+        blocks = []
     elif case == "anthropic-refusal":
         blocks = [{"type": "text", "text": "Cannot perform that fixture action."}]
         stop = "refusal"
@@ -72,7 +89,10 @@ def respond(handler, case, body, turn, command, summary):
         event("content_block_stop", index=index)
     event("message_delta", delta={"stop_reason": stop, "stop_sequence": None},
           usage={"output_tokens": 3})
-    if case != "anthropic-cut":
+    if case == "anthropic-unframed-probe":
+        # Complete JSON alone is not a complete SSE frame.
+        handler.wfile.write(b'event: message_stop\ndata: {"type":"message_stop"}\n')
+    elif case not in {"anthropic-cut", "anthropic-truncated-probe"}:
         event("message_stop")
 
 

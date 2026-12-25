@@ -13,12 +13,15 @@ export async function verifyProviderForm(): Promise<void> {
     contextWindow:100000,memoryEnabled:false,reasoningEffort:'high'};
   let cfg: Record<string,unknown> = {...old};
   const calls:{path:string;body:Record<string,unknown>}[]=[];
+  let limitedProbe = false;
   globalThis.fetch=async(url,opts)=>{
     const path=String(url);
     if(opts?.method==='POST'){
       const body=JSON.parse(String(opts.body)); calls.push({path,body});
       if(path.endsWith('/config')){const {apiKey:_, ...fields}=body;cfg={...cfg,...fields};}
-      return Response.json({ok:true,data:{model:body.model,latencyMs:1}});
+      const probe = path.endsWith('/test') && limitedProbe;
+      return Response.json({ok:true,data:{model:body.model,latencyMs:1,limited:probe,
+        warning:probe?'未返回可见正文；尚未验证完整正文或工具调用。':''}});
     }
     return Response.json({ok:true,data:path.endsWith('/config')?cfg:{text:''}});
   };
@@ -36,8 +39,13 @@ export async function verifyProviderForm(): Promise<void> {
   input('base').value='https://gateway.invalid/team/v1/messages'; input('key').value='native-fixture-key';
   $('test').click(); await wait(()=>calls.length===1 && $('status').textContent!.includes('连接成功'));
   assert(calls[0].body.protocol==='anthropic' && calls[0].body.baseUrl===input('base').value,'test protocol or custom endpoint incorrect');
-  $('save').click(); await wait(()=>calls.length===2);
-  const native=calls[1].body;
+  limitedProbe = true;
+  $('test').click(); await wait(()=>calls.length===2 && $('status').classList.contains('warn'));
+  assert($('status').textContent?.includes('接口已响应') && $('status').textContent?.includes('尚未验证完整正文或工具调用')
+    && !$('status').textContent?.includes('连接成功') && !$('status').classList.contains('ok'),'limited probe incorrectly claimed full connection success');
+  limitedProbe = false;
+  $('save').click(); await wait(()=>calls.length===3);
+  const native=calls[2].body;
   assert(native.protocol==='anthropic' && native.model==='fixture-arbitrary-model' && native.apiKey==='native-fixture-key'
     && !('temperature' in native) && !('reasoningEffort' in native),'native save sent wrong fields');
   await wait(()=>!(document.getElementById('ai-settings-dialog') as HTMLDialogElement).open);

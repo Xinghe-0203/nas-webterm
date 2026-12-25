@@ -763,6 +763,28 @@ pub fn call_model_stream_with_timeout(
     body: &serde_json::Value,
     timeout_secs: u64,
 ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    call_model_transport(cfg, body, timeout_secs, false)
+}
+
+/// The connectivity test may recognize a valid but token-limited Anthropic
+/// response. This exception is deliberately unreachable from Agent execution.
+pub(super) fn call_model_probe(
+    cfg: &AiConfig,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+    if body.get("tools").is_some() {
+        return Err("连接测试不允许调用工具".to_string());
+    }
+    call_model_transport(cfg, body, timeout_secs, true)
+}
+
+fn call_model_transport(
+    cfg: &AiConfig,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+    probe: bool,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     if cfg.api_key.trim().is_empty() {
@@ -820,7 +842,7 @@ pub fn call_model_stream_with_timeout(
                 return;
             }
             result = async {
-                tokio::try_join!(write, relay_model_output(stdout, stream, anthropic, &tx), errors, child.wait())
+                tokio::try_join!(write, relay_model_output(stdout, stream, anthropic, probe, &tx), errors, child.wait())
             } => result,
         };
         drop(conf);
@@ -842,12 +864,13 @@ async fn relay_model_output(
     stdout: impl tokio::io::AsyncRead + Unpin,
     stream: bool,
     anthropic: bool,
+    probe: bool,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    if anthropic { return anthropic::relay(stdout, stream, tx).await; }
+    if anthropic { return anthropic::relay(stdout, stream, probe, tx).await; }
     let limit = if stream { 32 * 1024 * 1024 } else { 4 * 1024 * 1024 };
     let mut input = BufReader::new(stdout).take(limit + 1);
     loop {
@@ -981,6 +1004,8 @@ pub struct StreamDelta {
     pub text_finished: bool,
     /// 是否收到结束标记
     pub done: bool,
+    /// Only a tool-free connection probe may report a complete token-limited Anthropic response.
+    pub probe_limited: bool,
     /// 服务端在流里返回的错误
     pub error: Option<String>,
 }
@@ -1048,7 +1073,7 @@ pub fn parse_sse_line(line: &str) -> Option<StreamDelta> {
         .find_map(|key| field(key).filter(|s| !s.is_empty()))
         .unwrap_or_default()
         .to_string();
-    Some(StreamDelta { text, reasoning, done, tool, anthropic_blocks: None, private_bytes: 0, tool_finished: choice["finish_reason"] == "tool_calls", text_finished: choice["finish_reason"] == "stop", error: None })
+    Some(StreamDelta { text, reasoning, done, probe_limited: false, tool, anthropic_blocks: None, private_bytes: 0, tool_finished: choice["finish_reason"] == "tool_calls", text_finished: choice["finish_reason"] == "stop", error: None })
 }
 
 // ------------------------------------------------------------ 命令提取
@@ -1801,7 +1826,7 @@ mod tests {
           }]
         }"#;
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        relay_model_output(reply.as_bytes(), false, false, &tx).await.unwrap();
+        relay_model_output(reply.as_bytes(), false, false, false, &tx).await.unwrap();
         drop(tx);
         let Some(StreamEvent::Line(line)) = rx.recv().await else { panic!("missing reply") };
         let delta = line.into_delta().unwrap();

@@ -163,6 +163,7 @@ fn unique(s: &str) -> ResultS<Value> {
 
 #[derive(Default)]
 struct Decoder {
+    probe: bool,
     started: bool,
     ended: bool,
     reason: Option<String>,
@@ -202,6 +203,9 @@ impl Decoder {
                 None
             }
             "tool_use" => {
+                if self.probe {
+                    return Err("Anthropic 连接测试返回了意外的工具调用，未验证连接。");
+                }
                 if self.tool
                     || str_field(b, "name")? != "execute_command"
                     || str_field(b, "id")?.is_empty()
@@ -290,6 +294,10 @@ impl Decoder {
             }
             "end_turn" | "stop_sequence" if !self.tool => None,
             "refusal" => return Err("模型拒绝了请求；本轮未执行任何命令。"),
+            // This is reached only after fully validated content and a
+            // complete message_stop (or non-streaming Message). Never accept it
+            // on a command round, or when any tool was proposed.
+            "max_tokens" if self.probe && !self.tool => None,
             "max_tokens" => {
                 return Err("模型达到最大回复长度；本轮未执行。请提高最大回复长度后重试。")
             }
@@ -299,6 +307,7 @@ impl Decoder {
         Ok(StreamDelta {
             tool,
             done: true,
+            probe_limited: reason == "max_tokens",
             tool_finished: self.tool,
             text_finished: !self.tool,
             anthropic_blocks: Some(std::mem::take(&mut self.blocks)),
@@ -386,11 +395,12 @@ impl Decoder {
 pub(super) async fn relay(
     stdout: impl AsyncRead + Unpin,
     stream: bool,
+    probe: bool,
     tx: &Sender<StreamEvent>,
 ) -> io::Result<()> {
     let invalid = |s: &str| io::Error::new(io::ErrorKind::InvalidData, s.to_owned());
     let send = |d| tx.send(StreamEvent::Line(ModelLine::Anthropic(d)));
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder { probe, ..Default::default() };
     let mut input = BufReader::new(stdout).take(if stream {
         32 * 1024 * 1024 + 1
     } else {
@@ -658,6 +668,41 @@ mod tests {
             .is_err());
     }
     #[tokio::test]
+    async fn token_limited_probe_is_not_an_agent_completion() {
+        let events = [
+            start(),
+            open(0, json!({"type":"thinking","thinking":"","signature":""})),
+            delta(0, json!({"type":"thinking_delta","thinking":"all probe tokens spent here"})),
+            delta(0, json!({"type":"signature_delta","signature":"fixture-sig"})),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+            json!({"type":"message_stop"}),
+        ];
+        let wire: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n",e["type"].as_str().unwrap())).collect();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        relay(wire.as_bytes(), true, true, &tx).await.unwrap();
+        drop(tx);
+        let mut limited = false;
+        while let Some(StreamEvent::Line(l)) = rx.recv().await {
+            let d = l.into_delta().unwrap();
+            assert!(d.text.is_empty() && d.tool.is_none() && d.error.is_none());
+            if d.done {
+                assert!(d.probe_limited);
+                limited = true;
+            }
+        }
+        assert!(limited);
+        for (raw, probe) in [(wire.as_str(), false), (wire.trim_end(), true)] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            assert!(relay(raw.as_bytes(), true, probe, &tx).await.is_err());
+        }
+        // The probe-only exception cannot admit action-bearing responses.
+        let mut d = Decoder { probe: true, ..Default::default() };
+        assert!(d.full(&block_msg(json!([{"type":"tool_use","id":"toolu-x",
+            "name":"execute_command","input":{"command":"printf fixture"}}]), "max_tokens")).is_err());
+    }
+
+    #[tokio::test]
     async fn sse_requires_final_blank_line_as_well_as_stop() {
         let events = [
             start(),
@@ -685,11 +730,11 @@ mod tests {
             let mut d = Decoder::default();
             assert!(d.event(&json!({"type":"message_stop"})).is_err());
             let (tx, rx) = tokio::sync::mpsc::channel(16);
-            assert!(relay(bad.as_bytes(), true, &tx).await.is_err());
+            assert!(relay(bad.as_bytes(), true, false, &tx).await.is_err());
             drop(rx);
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        relay(wire.as_bytes(), true, &tx).await.unwrap();
+        relay(wire.as_bytes(), true, false, &tx).await.unwrap();
         drop(tx);
         let mut done = false;
         while let Some(StreamEvent::Line(l)) = rx.recv().await {

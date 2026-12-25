@@ -128,9 +128,10 @@ async fn ai_test_config(
         )
             .into_response();
     }
-    // 最小请求：8 个 token，支持时显式关掉思考，避免仅返回推理而没有正文。
+    // 保持 OpenAI 的最小探测预算。Anthropic 不猜测不同模型的
+    // 思考参数，适当增加预算且区分「接口响应」与「确认完整正文」。
     cfg.stream = true;
-    cfg.max_tokens = 8;
+    cfg.max_tokens = if cfg.is_anthropic() { 256 } else { 8 };
     cfg.temperature = 0.0;
     cfg.use_probe_reasoning();
     let messages = vec![
@@ -140,7 +141,7 @@ async fn ai_test_config(
     let request = crate::ai::request_body(&cfg, &messages);
     let started = std::time::Instant::now();
     // 配置错误应当在几秒内就暴露，而不是让用户等满 120 秒
-    let mut rx = match crate::ai::call_model_stream_with_timeout(&cfg, &request, 20) {
+    let mut rx = match crate::ai::call_model_probe(&cfg, &request, 20) {
         Ok(rx) => rx,
         Err(e) => {
             return (
@@ -152,6 +153,7 @@ async fn ai_test_config(
     };
     let mut text = String::new();
     let mut done = false;
+    let mut probe_limited = false;
     let mut upstream_error = None;
     let mut finished: Option<(bool, String)> = None;
     while let Some(event) = rx.recv().await {
@@ -162,7 +164,12 @@ async fn ai_test_config(
                         upstream_error = Some(err);
                         break;
                     }
+                    if d.tool.is_some() || d.tool_finished {
+                        upstream_error = Some("连接测试未声明工具，但模型返回了工具调用".to_string());
+                        break;
+                    }
                     done |= d.done;
+                    probe_limited |= d.probe_limited;
                     if text.len() < 512 {
                         text.extend(d.text.chars().take(80));
                     }
@@ -176,7 +183,8 @@ async fn ai_test_config(
     }
     let latency_ms = started.elapsed().as_millis();
     let (success, stderr) = finished.unwrap_or((false, "请求未返回结果".to_string()));
-    if success && (!done || text.trim().is_empty()) {
+    let empty_reply = text.trim().is_empty();
+    if success && (!done || (!cfg.is_anthropic() && empty_reply)) {
         upstream_error.get_or_insert_with(|| "模型未返回完整正文，请检查接口和模型名".to_string());
     }
     if let Some(err) = upstream_error {
@@ -201,7 +209,16 @@ async fn ai_test_config(
         )
             .into_response();
     }
-    let reply: String = text.trim().chars().take(80).collect();
+    let limited = cfg.is_anthropic() && (probe_limited || empty_reply);
+    let warning = if probe_limited {
+        "探测达到回复长度限制；尚未验证完整正文或工具调用。"
+    } else if limited {
+        "未返回可见正文；尚未验证完整正文或工具调用。"
+    } else {
+        ""
+    };
+    // Upstreams may echo authentication data into their answer too.
+    let reply: String = text.replace(cfg.api_key.trim(), "[已隐藏]").trim().chars().take(80).collect();
     axum::Json(serde_json::json!({
         "ok": true,
         "data": {
@@ -209,6 +226,8 @@ async fn ai_test_config(
             "baseUrl": cfg.base_url,
             "latencyMs": latency_ms,
             "reply": reply,
+            "limited": limited,
+            "warning": warning,
         },
     }))
     .into_response()

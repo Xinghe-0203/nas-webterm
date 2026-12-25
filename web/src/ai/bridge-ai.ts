@@ -450,9 +450,15 @@ export class AiBridgeImpl implements AiBridge {
       });
       const json = await res.json().catch(() => null);
       if (!json?.ok) throw new Error(String(json?.error ?? `HTTP ${res.status}`));
-      const data = json.data as { latencyMs?: number; model?: string } | undefined;
-      status.textContent = `连接成功（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
-      status.className = 'ai-cfg-status ok';
+      const data = json.data as { latencyMs?: number; model?: string; limited?: boolean; warning?: string } | undefined;
+      const detail = `（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
+      if (data?.limited) {
+        status.textContent = `接口已响应${detail}，${data.warning || '尚未确认完整回复或工具调用'}`;
+        status.className = 'ai-cfg-status warn';
+      } else {
+        status.textContent = `连接成功${detail}`;
+        status.className = 'ai-cfg-status ok';
+      }
     } catch (e) {
       status.textContent = `连接失败：${(e as Error).message}`;
       status.className = 'ai-cfg-status err';

@@ -986,6 +986,10 @@ html[data-theme="light"] .ai-step-editor {
   color: var(--mint);
 }
 
+.ai-cfg-status.warn {
+  color: var(--amber);
+}
+
 .ai-cfg-status.err {
   color: var(--rose);
 }

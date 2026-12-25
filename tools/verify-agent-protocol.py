@@ -193,14 +193,29 @@ def run_case(port, provider, case, home):
         # The unsaved connectivity test must not install tools or change the saved settings.
         paths = ("", "/v1/messages") if is_claude else ("/v1", "/v1/chat/completions")
         saved = api(port, "/ai/config")["data"]
+        failed = case in {"anthropic-truncated-probe", "anthropic-auth-probe",
+                          "anthropic-tool-probe", "anthropic-unframed-probe"}
+        limited = case in {"anthropic-limited-probe", "anthropic-empty-probe"}
         for path in paths:
-            reply = api(port, "/ai/test", {"baseUrl": origin + path,
+            conn, response = request(port, "/ai/test", {"baseUrl": origin + path,
                         "protocol": "anthropic" if is_claude else "openai",
                         "apiKey": "fixture-claude" if is_claude else "fixture-openai"})
-            check(reply["ok"], "connectivity probe failed")
+            try:
+                reply = json.loads(response.read())
+                if failed:
+                    check(response.status == 502 and not reply["ok"], "incomplete/error probe falsely succeeded")
+                    check("fixture-claude" not in reply["error"], "probe error exposed API key")
+                else:
+                    check(response.status == 200 and reply["ok"], "connectivity probe failed")
+                    check(reply["data"].get("limited") == limited, "incorrect probe completeness")
+                    if limited:
+                        check(not reply["data"]["reply"].strip() and reply["data"]["warning"],
+                              "response without visible text should warn rather than claim tool support")
+            finally:
+                conn.close()
         check(len(provider.bodies) == len(paths) and all(provider.auth_ok), "incorrect probe transport")
-        check(all(not b.get("tools") and b.get("max_tokens") == 8 for b in provider.bodies),
-              "connectivity test unexpectedly enabled tools or a large token budget")
+        check(all(not b.get("tools") and b.get("max_tokens") == (256 if is_claude else 8) for b in provider.bodies),
+              "connectivity test unexpectedly enabled tools or changed its protocol-specific budget")
         check(api(port, "/ai/config")["data"] == saved, "unsaved test mutated saved settings")
         return
     sid = api(port, "/sessions", {})["data"]["id"]
