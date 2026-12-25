@@ -39,21 +39,23 @@ const REASONING = Boolean(args.reasoning);
 
 const INTRO = SLOW
   ? '先跑一条会中途停顿的命令，验证 agent 会等它真正结束。\n\n'
-  : '磁盘可能有压力，先看整体使用率。\n\n';
+  : args['root-only'] ? '先查看根文件系统的磁盘空间。\n\n' : '磁盘可能有压力，先看整体使用率。\n\n';
 
 const CMD = SLOW
   ? 'printf "slow-start\\n"; sleep 2; printf "slow-end\\n"'
-  : 'df -h';
+  : args['root-only'] ? 'df -h /' : 'df -h';
 
 const SLOW_CONCLUSION =
   '命令已完整执行：先输出了 `slow-start`，停顿 2 秒后输出了 `slow-end`，退出码 0。\n';
 
+const PURPOSE = args['root-only'] ? '查看根分区的磁盘使用率' : '查看各分区使用率';
+
 const TAG_MULTILINE =
-  `<execute_command>\n<command>${CMD}</command>\n<purpose>查看各分区使用率</purpose>\n` +
+  `<execute_command>\n<command>${CMD}</command>\n<purpose>${PURPOSE}</purpose>\n` +
   '<requires_approval>false</requires_approval>\n</execute_command>\n';
 
 const TAG_SINGLE_LINE =
-  `<execute_command> <command>${CMD}</command> <purpose>查看各分区使用率</purpose>` +
+  `<execute_command> <command>${CMD}</command> <purpose>${PURPOSE}</purpose>` +
   ' <requires_approval>false</requires_approval> </execute_command>\n';
 
 const FILLER = Array.from(
@@ -68,7 +70,11 @@ const CONCLUSION =
   '如果要清理，`/vol2` 上的旧备份最占空间。\n';
 
 /** 第 2 轮的正文：--long 时在前面塞一大段，制造「后面的输出盖住卡片」的场景 */
-const SECOND_BODY = LONG ? `${FILLER}\n${CONCLUSION}` : CONCLUSION;
+const ROOT_CONCLUSION =
+  '## 根分区检查完成\n\n' +
+  '容量、已用、可用和使用率见左侧终端的实际命令输出。\n\n' +
+  '| 检查范围 | 数据来源 |\n| --- | --- |\n| 根文件系统 `/` | `df -h /` |\n';
+const SECOND_BODY = args['root-only'] ? ROOT_CONCLUSION : LONG ? `${FILLER}\n${CONCLUSION}` : CONCLUSION;
 
 /** 按固定大小切片，模拟模型逐片吐字（包括把标签切成「单个 `<`」这种极端情况） */
 function slices(text, size) {

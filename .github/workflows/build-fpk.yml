@@ -72,7 +72,7 @@ jobs:
             --shell /bin/bash --cwd "$demo/home" --ai-config "$demo/var/ai.json" \
             >"$demo/server.log" 2>&1 &
           server=$!
-          node tools/mock-ai.mjs --port 18121 --reasoning >"$demo/mock.log" 2>&1 &
+          node tools/mock-ai.mjs --port 18121 --reasoning --root-only >"$demo/mock.log" 2>&1 &
           mock=$!
           trap 'kill "$server" "$mock" 2>/dev/null || true; wait || true' EXIT
           base=http://127.0.0.1:18120/app/nas-webterm-ai
@@ -81,7 +81,7 @@ jobs:
             -d '{"enabled":true,"baseUrl":"http://127.0.0.1:18121/v1","model":"mock","apiKey":"local-demo-not-a-secret"}' >/dev/null
           export CHROME_BIN=$(command -v google-chrome)
           node tools/screenshot-ui.mjs --url "$base/" --out "$shots" --ai-demo yes
-          node tools/verify-ai-panel.mjs --url "$base/"
+          node tools/verify-ai-panel.mjs --url "$base/" --root-only yes
           for f in ui-dark ui-light ui-help ai-settings ai-settings-anthropic ai-panel ai-approval-current; do test -s "$shots/$f.png"; done
       - name: Upload README screenshots (synthetic model, real UI and terminal)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

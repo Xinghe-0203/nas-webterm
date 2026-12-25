@@ -217,13 +217,13 @@ class Cdp {
       await cdp.eval("if (!window.__webterm__.aiVisible) document.getElementById('ai-launcher').click()");
       await waitFor(cdp, "window.__webterm__.aiVisible && document.querySelector('.ai-input')?.placeholder?.includes('Enter')");
       await cdp.eval("document.querySelector('.ai-input').focus()");
-      await cdp.send('Input.insertText',{text:'帮我查看磁盘使用率，按分区整理。'});
+      await cdp.send('Input.insertText',{text:'帮我查看根分区的磁盘使用率。'});
       await cdp.eval("document.querySelector('.ai-input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
       await waitFor(cdp, "Boolean(document.querySelector('.ai-step[data-state=pending]'))", 20000);
       await shot('ai-approval-current.png');
-      // The shared test helper verifies loopback, one pending step, and exact df -h.
+      // The shared test helper verifies loopback, one pending step, and exact df -h /.
       // Never approve arbitrary model commands in a documentation capture.
-      await approveDiskFixture(cdp, waitFor);
+      await approveDiskFixture(cdp, waitFor, true);
       await waitFor(cdp, "Boolean(document.querySelector('.ai-step-output:not([hidden])')?.textContent?.length)", 30000);
       await waitFor(cdp, "Boolean(document.querySelector('.ai-md .md-table'))", 30000);
       await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 30000);

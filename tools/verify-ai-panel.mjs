@@ -250,7 +250,9 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
 
     const md = await waitFor(
       cdp,
-      "Array.from(document.querySelectorAll('.ai-md')).some((el) => el.textContent.includes('先看整体使用率'))",
+      args['root-only'] === 'yes'
+        ? "Array.from(document.querySelectorAll('.ai-md')).some((el) => el.textContent.includes('先查看根文件系统'))"
+        : "Array.from(document.querySelectorAll('.ai-md')).some((el) => el.textContent.includes('先看整体使用率'))",
       8000,
     );
     check('AI 说明文字渲染在聊天框里', Boolean(md));
@@ -265,7 +267,7 @@ async function waitFor(cdp, expr, timeout = 8000, step = 120) {
     check('标题显示命令执行状态', label.includes('执行') || label.includes('请求'), `label=${label}`);
     const collapsed = await cdp.eval("document.querySelector('.ai-step-body')?.hidden === true");
     check('等待审批的命令默认展开，可看到完整命令', collapsed === false);
-    await approveDiskFixture(cdp, waitFor);
+    await approveDiskFixture(cdp, waitFor, args['root-only'] === 'yes');
 
     // 展开并等输出。headless 下点击可能赶上卡片刚被创建、还在切换状态，
     // 这里点一次、确认展开，没展开就再点，避免测试自身的时序问题。
