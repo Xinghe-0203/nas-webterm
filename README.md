@@ -1,220 +1,124 @@
-<p align="center">
-  <img src="ICON_256.PNG" width="80" height="80" alt="">
-</p>
+<img src="ICON_256.PNG" alt="" width="48" height="48">
 
-<h1 align="center">Web 终端 · fnOS</h1>
+# Web 终端 · fnOS
 
-<p align="center">
-  在飞牛桌面打开多标签终端，切换设备后接回会话。AI 版还可以在当前终端运行命令、分析输出。
-</p>
+在飞牛桌面里打开 Bash：一个标签页查看磁盘，另一个跟踪日志，刷新网页还能接回原来的 Shell。不需要在客户端安装 SSH 工具，也不必给终端单独开放 TCP 端口。
 
-<p align="center">
-  <a href="#安装与升级"><strong>下载安装</strong></a> ·
-  <a href="#终端使用">终端使用</a> ·
-  <a href="#ai-助手">AI 助手</a> ·
-  <a href="#常见问题">常见问题</a> ·
-  <a href="#开发与构建">开发与构建</a>
-</p>
+**只想敲命令，装普通版；希望模型帮忙读输出、提议下一步，装 AI 版。** AI 版不会把聊天框里的代码直接送进终端：你先看到命令，确认之后它才执行。
 
-![Web 终端 AI 版在左侧运行 df -h，右侧按分区汇总磁盘使用率](docs/screenshots/ai-panel.png)
+[下载已发布的 FPK](https://github.com/Xinghe-0203/nas-webterm/releases/latest) · [使用教程](docs/使用教程.md) · [报告问题](https://github.com/Xinghe-0203/nas-webterm/issues)
 
-<p align="center"><sub>v1.3.2 · AI 版演示 · 磁盘数据和模型回复均为示例</sub></p>
+[![左侧是终端，右侧是 AI 对话和命令卡](docs/screenshots/ai-panel.png)](docs/screenshots/ai-panel.png)
 
-## 安装与升级
+*实际运行截图：Linux 浏览器中的终端与 AI 面板，左侧是真实 Bash 的只读命令输出，右侧为本地模拟模型回复。并非飞牛实机或真实模型 API 验收。点击可放大。*
 
-适用于 **fnOS 1.1.3100 及以上版本**。每个安装包都包含 x86_64 和 ARM64 两种架构，按功能选一个即可。
+## 选包与安装
 
-源码版本以 `manifest` 为准；可安装的版本请以 [GitHub 最新发行版](https://github.com/Xinghe-0203/nas-webterm/releases/latest) 的附件为准。合并源码不会自动发布安装包。
+需要 **fnOS 1.1.3100 或更新版本**及飞牛管理员账号。默认构建是双架构包，同一个 FPK 适用于 x86_64 和 ARM64；自行指定单架构构建时除外。
 
-| 版本 | 适合的场景 | 在发行版附件中查找 |
+| 你需要什么 | 安装包 | 安装后的桌面图标 |
 | --- | --- | --- |
-| **普通版** | 只用终端。安装包不包含 AI 模块 | `nas-webterm-<版本>.fpk` |
-| **AI 版** | 在终端旁提问、执行命令、查看历史对话 | `nas-webterm-ai-<版本>.fpk` |
+| 多标签终端、搜索输出、断线接回；不需要模型服务 | `nas-webterm-<版本>.fpk` | Web 终端 |
+| 全部终端功能，另加模型设置、逐条命令审批、聊天历史 | `nas-webterm-ai-<版本>.fpk` | Web 终端 AI |
+
+1. 在 [Releases](https://github.com/Xinghe-0203/nas-webterm/releases) 展开 **Assets**，下载所选 FPK 和对应的 `.sha256`，不要下载 *Source code*。核对 SHA-256 后，以管理员身份进入飞牛桌面。
+2. 打开 **应用中心 → 我的应用 → 手动安装**，选择 FPK。第一次安装可保留默认 Bash 和工作目录。
+3. 打开桌面图标，在终端输入 `pwd` 确认会话可用。点左上角的 **＋** 打开另一个独立的 Shell。
+
+普通版和 AI 版可以并存，各自保存设置。要升级原应用，请选**相同版本类型**的包，先结束重要任务再安装。本文介绍的是当前源码；发行版以附件及其版本说明为准，工作流构建包不等于已发布的正式版。
 
 > [!IMPORTANT]
-> 终端以 **root** 身份运行。请用 fnOS 管理员账号登录，并保持「严格校验管理员身份」开启。应用通过飞牛统一网关访问，安装版无需额外开放 TCP 端口。
+> 飞牛安装版提供的是 **root Shell**，不是普通用户的隔离沙箱。请保持「严格校验管理员身份」开启，从飞牛桌面进入；不要把开发服务通过反向代理暴露到公网。
 
-1. 从发行版下载对应的 `.fpk` 和同名 `.sha256` 文件，校验后在飞牛桌面打开 **应用中心 → 我的应用 → 手动安装**。
-2. 选择安装包，按向导完成安装。首次使用可保留默认设置。
-3. 点击桌面的 **Web 终端** 或 **Web 终端 AI**，输入 `pwd` 查看当前工作目录。
+## 日常使用：怎样离开而不结束任务？
 
-**升级时**，先保存工作并等待重要任务结束，再用同一版本类型的安装包覆盖安装。普通版和 AI 版可以同时安装，安装另一个版本会新增应用。
+| 你的操作 | 会发生什么 |
+| --- | --- |
+| 刷新网页、关闭浏览器页面，或暂时断网 | 只要后台服务和 Shell 还在运行，重新打开应用即可接回原会话。浏览器会回放近期输出，不会重发掉线时按过的键。 |
+| 关闭**应用内的终端标签页** | 结束对应会话及其进程，不是隐藏窗口。标签页会在其他连接到同一应用的管理员之间同步。 |
+| 重启应用、升级或重启 NAS | 不要指望恢复原 Shell。终端会话在内存中，回放也不是永久日志。 |
 
-[查看最新发布](https://github.com/Xinghe-0203/nas-webterm/releases/latest) · [版本记录](https://github.com/Xinghe-0203/nas-webterm/releases) · [使用教程](docs/使用教程.md)
+默认最多 32 个会话，不按时间回收无人连接的会话。可在应用设置中调整上限、空闲回收时间和新标签页的起始目录。
 
-## 终端使用
+[![深色主题的终端窗口](docs/screenshots/ui-dark.png)](docs/screenshots/ui-dark.png)
 
-| 深色主题 | 浅色主题 |
-| :---: | :---: |
-| [![深色终端中的彩色目录列表](docs/screenshots/ui-dark.png)](docs/screenshots/ui-dark.png) | [![浅色终端中的彩色目录列表](docs/screenshots/ui-light.png)](docs/screenshots/ui-light.png) |
-
-- **新建会话**　点击左上角的 `+`，每个标签页都有独立的 Shell。点击底栏的 Shell 名称和终端尺寸可查看会话详情。
-- **查找输出**　点击放大镜或按 `Ctrl+Shift+F`。用 `Enter` 和 `Shift+Enter` 跳转，按 `Esc` 退出。终端里的 HTTP 和 HTTPS 链接可直接打开。
-- **调整显示**　右上角可切换深浅主题，支持全屏的浏览器还会显示全屏按钮。终端支持真彩色、Nerd Font 图标和 Vim、htop 等全屏程序。
-
-### 怎样让任务在后台继续运行？
-
-直接关闭浏览器页面即可。默认设置下，只要应用仍在运行，重新打开就能接回会话并回看近期输出。启用空闲回收后，无人连接的会话会在设定时间后结束。
-
-**点击终端标签页的关闭按钮会结束该会话及其进程。** 标签栏会同步同一应用的其他设备和管理员会话，关闭前请核对目标。
+**查输出**：点放大镜或按 `Ctrl+Shift+F`，用 `Enter` / `Shift+Enter` 找下一处 / 上一处。**看全屏程序**：Vim、htop 等使用独立的备用屏幕；如果程序接管了鼠标，翻页由该程序控制，并非浏览器滚动历史。Pi、OpenCode 等 CLI 需自行安装，**不是** FPK 内置的 AI 助手。
 
 <details>
-<summary><strong>常用快捷键与帮助截图</strong></summary>
+<summary>查看浅色主题和常用快捷键</summary>
+
+[![同一终端的浅色主题](docs/screenshots/ui-light.png)](docs/screenshots/ui-light.png)
 
 | 操作 | 快捷键 |
 | --- | --- |
-| 新建 / 关闭当前标签页 | `Ctrl+Shift+T` / `Ctrl+Shift+W` |
-| 下一个 / 上一个标签页 | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| 跳到第 1 至 9 个标签页 | `Alt+Shift+1` 至 `Alt+Shift+9` |
-| 复制选中内容 / 粘贴 | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
-| 放大 / 缩小 / 重置字号 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
-| 展开或收起 AI 面板 / 打开 AI 设置 | `Ctrl+Alt+K` / `Ctrl+Alt+A` |
+| 新建 / 结束会话 | `Ctrl+Shift+T` / `Ctrl+Shift+W` |
+| 切换到下一 / 上一标签 | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| 复制已选文字 / 粘贴 | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| 展开 AI 面板 / 打开 AI 设置 | `Ctrl+Alt+K` / `Ctrl+Alt+A`（仅 AI 版） |
 
-部分组合键会被浏览器拦截。可以使用工具栏按钮，或点击右下角的「快捷键」查看帮助。
-
-![终端快捷键与帮助窗口](docs/screenshots/ui-help.png)
+浏览器拦截组合键时，请用对应的工具栏或标签页按钮。右下角「快捷键」可查看完整列表。
 
 </details>
 
-## AI 助手
+## AI 助手：从接入模型到第一条命令
 
-仅 AI 版提供。需要 NAS 可以访问的模型服务，支持 OpenAI Chat Completions 和 Anthropic Messages 两种接口协议。
+**1. 配置。** 打开 **Web 终端 AI**，按 `Ctrl+Alt+A`，打开「启用 AI 助手」。填写 NAS 能访问的接口地址、该接口的 API Key，以及服务商给出的模型 ID。**按接口类型选协议，不按模型名字猜。**
 
-> [!WARNING]
-> AI 可以操作当前终端，而 fnOS 安装版终端默认以 root 身份运行。每条 AI 命令必须经用户确认后才执行；请核对完整命令、目标会话及实际工作目录。模型的普通文本、Markdown 代码示例或不完整工具调用不能直接当作已授权命令。
-
-1. 点击底栏右侧的黑白圆点，选择 **打开设置**，或按 `Ctrl+Alt+A`。
-2. 开启 **启用 AI 助手**，按服务商提供的 API 选择接口协议，填写接口地址、API Key 和模型名。已有设置默认保留 OpenAI Chat Completions；切换协议或接口地址时重新填写该接口的 Key，避免把旧密钥交给不同接口。除本机隔离测试外，推荐使用 HTTPS 接口。
-
-   | 协议 | 官方地址示例 | 模型与工具调用 |
-   | --- | --- | --- |
-   | OpenAI Chat Completions | `https://api.deepseek.com` | 如 `deepseek-flash`；使用 `tools`、`tool_calls`、`tool_call_id` |
-   | Anthropic Messages | `https://api.anthropic.com` | 填写服务商实际提供的 Claude 模型 ID；原生 `tool_use`、`tool_result` |
-3. 点击 **测试连接**，成功后保存。想更换模型时，点击输入框下方的模型名即可回到设置。
-
-<details>
-<summary><strong>查看 AI 设置截图与数据说明</strong></summary>
-
-![AI 设置中的接口地址、API Key、模型、生成参数和上下文选项](docs/screenshots/ai-settings.png)
-
-截图使用本地演示服务，请填写自己的接口地址和模型名。
-
-- **终端上下文**　默认会把最近的终端输出作为上下文。可在「上下文与记忆」中关闭。助手执行命令后，仍会将命令输出发给模型分析。
-- **长期记忆**　可在同一位置查看、编辑或关闭。聊天记录和长期记忆保存在 NAS 上。
-- **API Key**　服务端将密钥保存在权限为 `0600` 的 `ai.json` 中。设置页只回显脱敏值，留空保存会保留已有密钥。
-
-</details>
-
-### 试一次磁盘检查
-
-在 **AI 面板**里输入「帮我查看磁盘使用率，按分区列出剩余空间」。按 `Enter` 发送，`Shift+Enter` 换行。直接在终端里输入的文字会交给 Shell。
-
-先核对命令卡并选择执行或跳过，等待实际命令回执。只有收到本次命令的完成信号，才能确认执行结束并继续分析；输出暂时静默不代表命令完成。点击命令卡可查看完整命令和输出。模型提供思考过程时，也可以展开查看。查看之前的内容时，面板不会强行跳回最新输出。DeepSeek Flash 可关闭思考，或使用低、高、最大挡；具体接口行为见 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。Anthropic Messages 采用服务商默认的思考设置，并保留接口实际返回的可显示思考及多轮所需内容；不将 DeepSeek 的思考挡位发送给 Anthropic。参见 [Anthropic 流式接口](https://platform.claude.com/docs/en/build-with-claude/streaming) 与 [Anthropic 工具调用](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)。点击面板顶部的时钟图标可继续历史对话。AI 任务断线后的重连宽限期为 120 秒。
-
-## 设置与数据
-
-在 **应用中心 → 我的应用 → 对应应用 → 设置** 中调整终端参数。保存设置会重启服务，请先处理正在运行的任务。
-
-<details>
-<summary><strong>默认设置、数据目录与日志</strong></summary>
-
-| 设置 | 默认值 | 说明 |
+| 服务商给你的接口 | 设置里选什么 | 地址示例 |
 | --- | --- | --- |
-| 默认 Shell | `/bin/bash` | 可改为已安装的 Shell 的绝对路径 |
-| 默认工作目录 | `/root` | 新会话的起始位置 |
-| 启动后自动执行的命令 | 空 | 填写后，每个新会话都会执行 |
-| 会话空闲回收 | `0` 分钟 | 默认不按时间回收无人连接的会话 |
-| 最大同时会话数 | `32` | 可设为 1 至 64，达到上限后暂停新建 |
-| 严格校验管理员身份 | 开启 | 服务端校验网关注入的管理员标记 |
+| OpenAI 兼容的 Chat Completions | OpenAI Chat Completions | `https://api.deepseek.com` |
+| 原生 Anthropic Messages | Anthropic Messages | `https://api.anthropic.com` |
 
-安装版通过 `/var/apps/nas-webterm/var/` 或 `/var/apps/nas-webterm-ai/var/` 访问各自的数据目录。
+[![AI 设置：已选择 Anthropic Messages 原生接口](docs/screenshots/ai-settings-anthropic.png)](docs/screenshots/ai-settings-anthropic.png)
 
-| 文件 | 用途 |
+DeepSeek Flash 支持关闭思考或选低、高、最大档。Anthropic Messages 则使用服务商默认思考设置，不会发送 DeepSeek 专用参数。
+
+**2. 测试并保存。** 点击「测试连接」。这会发出一次模型请求，**不等于工具调用已经验证**。若 Anthropic 返回「达到回复长度限制」或「未返回可见正文」，说明收到了完整响应，但还没拿到可用正文；不要据此认定密钥错了。切换协议或服务地址时需重新填写 API Key。
+
+**3. 在面板里试一次只读操作。** 先让当前 Bash 回到空闲提示符，点右下角圆点，在 **AI 输入框**问「当前目录下哪个文件系统挂载在这里？请用 `df -h .` 查看」。核对命令卡里的完整命令与当前目录，再选择**执行**或**跳过**。执行后展开命令卡看实际输出，再看模型解释；如果没有出现命令卡，它可能只是给出了文字建议。
+
+[![执行前的命令审批卡，可查看具体命令再决定是否执行](docs/screenshots/ai-approval-current.png)](docs/screenshots/ai-approval-current.png)
+
+- 普通 Markdown 代码示例、损坏或歧义的工具调用不会执行。原生工具调用也需要确认，助手不会为了执行下一步而抢占前台程序。
+- 不要把断流、网页断线或几秒没有新输出当成「命令已经结束」。短暂断线后先回到原任务查看回执，不要重复提交。AI 任务的重连宽限期为 120 秒，与终端的空闲回收设置不同。
+- **历史与记忆：**点面板顶部的时钟可打开过往对话、继续提问或删除记录。「上下文与记忆」里的长期记忆可单独查看、编辑或关闭；它不同于聊天记录。
+- **数据去向：**提问、助手执行命令后的输出会发给所选模型服务。最近的终端上下文可在设置中关闭；关闭它不等于隐藏助手所执行命令的输出。API Key 保存在 NAS 的 `ai.json`（权限 `0600`，不是加密保险库），设置页只回显脱敏值。不要在公开日志或 Issue 中贴出密钥、聊天记录或敏感命令。
+
+## 遇到问题
+
+| 现象 | 先检查什么 |
 | --- | --- |
-| `settings.env`、`info.log` | 启动设置、运行日志 |
-| `webterm.pid`、`webterm.sup.pid` | 服务和守护进程的进程号 |
-| `ai.json`、`ai-memory.md` | AI 配置及密钥、长期记忆 |
-| `ai-history.json` | 最多保留 50 个对话，每个对话最多 200 轮 |
+| 入口提示 403，或桌面没有图标 | 确认用管理员账号从飞牛桌面进入；不要先关闭管理员校验。 |
+| 升级后打开是 404 | 在应用中心停止再启动该应用，随后从桌面图标重新进入。 |
+| 可以聊天却不运行命令 | 确认服务商和模型支持所选协议的原生工具调用，且目标是空闲的 Bash。看到裸露的 DSML 标签时不要直接复制运行。 |
+| 标签页过多，或无法新建 | 检查有哪些已完成工作的会话，核对后关闭。停止应用会影响所有会话。 |
 
-查看 AI 版的运行日志。普通版请将路径中的 `nas-webterm-ai` 换为 `nas-webterm`。
-
-```bash
-sudo tail -n 80 /var/apps/nas-webterm-ai/var/info.log
-```
-
-</details>
-
-## 常见问题
-
-| 现象 | 处理方式 |
-| --- | --- |
-| 桌面没有图标或页面返回 403 | 确认当前账号是 fnOS 管理员，并从飞牛桌面进入应用 |
-| 安装后打开返回 404 | 在应用中心停止并重新启动应用，让网关重新注册入口 |
-| 终端空白或提示会话已满 | 检查 Shell 路径和运行日志，确认是否有不再使用的会话 |
-| `Ctrl+Shift+V` 无法粘贴 | HTTP 下可用 `Ctrl+V`。通过 HTTPS 访问时检查浏览器的剪贴板权限 |
-| 找不到 AI 入口 | 确认打开的是 **Web 终端 AI**，尝试按 `Ctrl+Alt+K` |
-| AI 连接失败 | 使用「测试连接」查看错误，检查 NAS 到模型接口的网络、模型名和密钥 |
-| DeepSeek 返回 DSML 等内部工具标记，命令未执行 | 确认网关支持 Chat Completions 原生工具调用；不完整的工具调用不会执行。保存正确设置后重新发起任务，不要手工复制未经审核的命令 |
-| AI 命令未能启动或完成 | 确认当前终端已回到空闲 Bash 提示符；若正在使用全屏程序或前台任务，先按自己的需要正常退出，再重新请求 |
-
-仍有问题？[提交 Issue](https://github.com/Xinghe-0203/nas-webterm/issues/new) 时请附上 fnOS 版本、应用版本、处理器架构和复现步骤。分享截图或日志前请遮盖密钥、主机名及敏感命令参数。
+更详细的操作见[使用教程](docs/使用教程.md)。报告问题时请注明 fnOS 版本、CPU 架构、普通版或 AI 版、安装包来源，并附上脱敏后的复现步骤。
 
 ## 开发与构建
 
-在 Linux 或 WSL 中准备 Rust stable、Node.js 22+、npm、Python 3、C 编译器和 binutils。构建脚本会按需下载 `fnpack`。在 x86_64 主机上构建 ARM64 版本还需 `gcc-aarch64-linux-gnu` 和对应的 Rust 目标。
+<details>
+<summary>架构、构建 FPK、运行回归和上游项目</summary>
+
+浏览器端用 [TypeScript](https://www.typescriptlang.org/) 和 [xterm.js](https://xtermjs.org/) 渲染终端；键盘输入通过 WebSocket 交给 Rust 服务管理的 Linux PTY。安装版由飞牛网关通过 Unix socket 访问后端。AI 版额外处理模型事件、命令审批和工具回执。普通版在构建时移除 AI 前端，并以 `--no-default-features` 编译后端。
+
+在 Linux / WSL 上准备 Rust stable、Node.js 22+（回归推荐 24）、npm、Python 3、C 工具链和 binutils。x86_64 上生成双架构包还需要 ARM64 交叉链接器和对应 Rust 目标。构建器会检查二进制的最高 glibc 依赖不超过 **2.34**。
 
 ```bash
 git clone https://github.com/Xinghe-0203/nas-webterm.git
 cd nas-webterm
-bash build.sh
+bash build.sh                       # 普通版 + AI 版，各包含两个架构
+(cd dist && sha256sum -c *.fpk.sha256)
 ```
 
-默认构建两个版本的双架构安装包，输出到 `dist/`。脚本会检查二进制所需的 glibc 版本，最高允许 2.34。
+仅构建单个变体可用 `bash build.sh --variant ai`。验证某个双架构包时，运行 `bash tools/verify-fpk.sh dist/<实际文件名>.fpk both`。构建工具使用飞牛的 `fnpack`；FPK 面向飞牛应用中心，不是通用 Linux 安装包。
 
-<details>
-<summary><strong>单独构建、测试与本地预览</strong></summary>
+引入模型适配或终端改动时，按[终端和 AI 稳定性回归](docs/terminal-ai-regression.md)运行浏览器、真实 Bash PTY 和本地模拟模型测试。[回归工作流](.github/workflows/ai-regression.yml)与[双架构 FPK 构建工作流](.github/workflows/build-fpk.yml)用于自动测试和生成候选安装包，绿灯不替代飞牛实机安装或真实模型验收。候选构建可到 [Actions](https://github.com/Xinghe-0203/nas-webterm/actions/workflows/build-fpk.yml) 查看，正式发布仍以 Releases 为准。
 
-以下命令均从仓库根目录执行，按需选择。
+**代码入口：**[Rust 服务](rust/src/) · [终端与面板](web/src/) · [生命周期](cmd/) · [安装向导](wizard/) · [构建脚本](build.sh)
 
-```bash
-# 仅构建 x86_64 普通版
-bash build.sh --variant plain --arch x86_64
-
-# 构建 AI 版并运行浏览器回归测试，需要 Chromium
-bash build.sh --variant ai --with-browser
-
-# 分别测试启用和关闭 AI 功能的 Rust 后端
-cargo test --locked --manifest-path rust/Cargo.toml
-cargo test --locked --manifest-path rust/Cargo.toml --no-default-features
-
-# 校验默认构建生成的双架构安装包
-bash tools/verify-fpk.sh dist/nas-webterm-1.3.2.fpk
-bash tools/verify-fpk.sh dist/nas-webterm-ai-1.3.2.fpk
-```
-
-不打安装包也能本地联调：
-
-```bash
-cargo build --locked --manifest-path rust/Cargo.toml
-npm --prefix web ci
-npm --prefix web run build -- --mode ai
-bash tools/dev.sh
-```
-
-打开 `http://127.0.0.1:18086/app/nas-webterm/`。普通版分别使用 Rust 的 `--no-default-features` 和前端的 `--mode plain`。开发服务口仅绑定回环，因为它不经过飞牛管理员校验。AI 联调建议使用 `tools/mock-ai.mjs` 在本机模拟模型，不需要真实密钥。Chromium 可用时，运行 `bash tools/verify-local-reliability.sh` 可用临时目录、本地模拟模型和独立回环端口测试全屏终端重连、慢命令等待及 AI 流重试，不需要 OpenCode 或真实 API Key。
-
-应用源文件及页面构建逻辑使用 TypeScript；浏览器运行的 JS 是构建产物，不需要修改。保留的 `.mjs` 主要是独立测试和维护命令。
-
-| 路径 | 内容 |
-| --- | --- |
-| [manifest](manifest) | 应用信息、版本和更新记录 |
-| [cmd/](cmd/) · [wizard/](wizard/) | 应用生命周期脚本和安装向导 |
-| [rust/src/](rust/src/) | 终端会话、网关接口及 AI 后端 |
-| [web/src/](web/src/) | 终端、标签栏和 AI 面板 |
-| [tools/](tools/) | 本地开发、截图及回归测试工具 |
+**上游与协议：**[axum](https://github.com/tokio-rs/axum) · [Tokio](https://tokio.rs/) · [xterm.js](https://github.com/xtermjs/xterm.js) · [Vite](https://vite.dev/) · [DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/) · [Anthropic 工具调用](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)
 
 </details>
 
-## 许可证
-
-本项目采用 [MIT License](LICENSE)。
+[MIT 许可证](LICENSE) · [Xinghe-0203](https://github.com/Xinghe-0203)

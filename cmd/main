@@ -27,7 +27,7 @@ set -u
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.3.2"
+APP_VERSION="1.3.3"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -97,7 +97,7 @@ STOP_FLAG="${PKG_VAR}/webterm.stopping"
 LOCK_DIR="${PKG_VAR}/.start.lock"
 LOG_FILE="${PKG_VAR}/info.log"
 TEMP_LOG="${TRIM_TEMP_LOGFILE:-}"
-SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
 # 安装/设置回调写入的是逐行 KEY=VALUE 数据，不是 Shell 脚本。
 # 仅识别配置项，原样保留第一个等号后的值（包括空值和带空格的命令）。
