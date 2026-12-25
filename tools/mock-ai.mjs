@@ -122,6 +122,7 @@ const server = http.createServer((req, res) => {
       if (paused) return;
       if (i >= script.length) {
         clearInterval(timer);
+        res.write('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n');
         res.write('data: [DONE]\n\n');
         res.end();
         return;

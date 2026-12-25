@@ -34,11 +34,24 @@ pub(super) fn normalize_effort(model: &str, raw: &str) -> Result<&'static str, &
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderProtocol {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
 impl AiConfig {
+    pub fn is_anthropic(&self) -> bool {
+        self.protocol == ProviderProtocol::Anthropic
+    }
+
     /// 保存与「测试连接」必须走同一套规则。密码框留空只授权沿用原来的完整端点，
     /// 不能把已保存的密钥带去另一个供应商（也包括同一网关下的不同服务）。
     pub(super) fn apply_provider(
         &mut self,
+        protocol: Option<ProviderProtocol>,
         base_url: Option<&str>,
         api_key: Option<&str>,
     ) -> Result<(), &'static str> {
@@ -46,16 +59,15 @@ impl AiConfig {
         if key.chars().any(char::is_control) {
             return Err("API Key 不能包含控制字符");
         }
-        if let Some(base) = base_url {
-            let base = base.trim().trim_end_matches('/');
-            let endpoint = checked_endpoint(base)?;
-            if key.is_empty() && !self.api_key.is_empty()
-                && checked_endpoint(&self.base_url).ok().as_ref() != Some(&endpoint)
-            {
-                return Err("接口地址已更改，请重新填写 API Key 或先清除原密钥");
-            }
-            self.base_url = base.to_owned();
+        let protocol = protocol.unwrap_or(self.protocol);
+        let base = base_url.unwrap_or(&self.base_url).trim().trim_end_matches('/');
+        let endpoint = checked_endpoint(base, protocol)?;
+        if key.is_empty() && !self.api_key.is_empty()
+            && (self.protocol != protocol || checked_endpoint(&self.base_url, self.protocol).ok().as_ref() != Some(&endpoint)) {
+            return Err("接口地址或协议已更改，请重新填写 API Key 或先清除原密钥");
         }
+        self.base_url = base.to_owned();
+        self.protocol = protocol;
         match key {
             "" => {}
             "-" => self.api_key.clear(),
@@ -65,6 +77,7 @@ impl AiConfig {
     }
 
     pub(super) fn effective_effort(&self) -> &'static str {
+        if self.is_anthropic() { return ""; }
         normalize_effort(&self.model, &self.reasoning_effort).unwrap_or_default()
     }
 
@@ -79,6 +92,7 @@ impl AiConfig {
 }
 
 pub fn request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_json::Value {
+    if cfg.is_anthropic() { return super::anthropic::request(cfg, messages, false); }
     let mut body = serde_json::json!({
         "model": cfg.model,
         "messages": messages,
@@ -101,6 +115,27 @@ pub fn request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_jso
     body
 }
 
+/// Only interactive agent rounds declare tools. Configuration probes and
+/// memory extraction remain ordinary chat and can never propose a terminal action.
+pub fn agent_request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_json::Value {
+    if cfg.is_anthropic() { return super::anthropic::request(cfg, messages, true); }
+    let mut body = request_body(cfg, messages);
+    body["tools"] = serde_json::json!([{"type":"function","function":{
+        "name":"execute_command",
+        "description":"提交当前终端的一条命令，等待用户确认和实际结果。每步至多调用一次。",
+        "parameters":{"type":"object","properties":{
+            "command":{"type":"string","description":"完整的 shell 命令，不含提示符或代码围栏"},
+            "purpose":{"type":"string","description":"向用户说明此命令的实际用途"}
+        },"required":["command"],"additionalProperties":false}
+    }}]);
+    if let Some(prompt) = body.pointer_mut("/messages/0/content") {
+        if let Some(text) = prompt.as_str() {
+            *prompt = serde_json::Value::String(format!("{text}\n\n当前接口已提供原生 execute_command 函数。需要操作时优先使用该函数，一步仅提议一条；不要把工具标记、DSML 或调用参数作为正文打印。收到真实工具结果后再描述执行情况。"));
+        }
+    }
+    body
+}
+
 /// 把 base_url 拼成 chat/completions 的完整地址。
 ///
 /// 用户可能填 `https://api.deepseek.com`、`.../v1`、甚至直接填完整端点，
@@ -114,11 +149,14 @@ pub fn completions_url(base: &str) -> String {
     }
 }
 
-pub(super) fn checked_endpoint(base: &str) -> Result<Uri, &'static str> {
+pub(super) fn checked_endpoint(base: &str, protocol: ProviderProtocol) -> Result<Uri, &'static str> {
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("接口地址必须以 http:// 或 https:// 开头");
     }
-    let endpoint = completions_url(base);
+    let endpoint = match protocol {
+        ProviderProtocol::Openai => completions_url(base),
+        ProviderProtocol::Anthropic => super::anthropic::url(base),
+    };
     let uri = endpoint.parse::<Uri>().map_err(|_| "接口地址格式不正确")?;
     if base.contains(['?', '#', '\\'])
         || uri.host().unwrap_or_default().is_empty()
@@ -206,7 +244,7 @@ mod tests {
         store.update(&json!({"baseUrl":"https://EXAMPLE.org/v1/chat/completions/"})).unwrap();
         for target in ["http://example.org/v1", "https://other.example/v1", "https://example.org/v2"] {
             let mut probe = store.get();
-            assert!(probe.apply_provider(Some(target), Some("")).is_err());
+            assert!(probe.apply_provider(None, Some(target), Some("")).is_err());
             assert!(store.update(&json!({"baseUrl":target})).is_err());
         }
         assert_eq!(store.get().api_key, "fixture");

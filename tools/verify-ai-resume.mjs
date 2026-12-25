@@ -23,6 +23,8 @@
  * 需要一个会下发命令的 mock 模型（tools/mock-ai.mjs）。
  */
 
+import { approveFixtureDiskCheck, requireFixture } from './verify-ai-fixture-approval.mjs';
+
 const args = {};
 for (let i = 2; i < process.argv.length; i += 1) {
   if (!process.argv[i].startsWith('--')) continue;
@@ -33,6 +35,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
   i += 1;
 }
 const BASE = `${(args.url || 'http://127.0.0.1:18086/app/nas-webterm-ai/').replace(/\/+$/, '')}/`;
+requireFixture(BASE);
 
 const checks = [];
 function check(name, ok, detail = '') {
@@ -75,11 +78,9 @@ async function readStream(res, stopAfter = Infinity) {
           if (line.startsWith('data:')) payload = line.slice(5).trim();
         }
         if (payload) {
-          try {
-            events.push(JSON.parse(payload));
-          } catch {
-            /* 忽略 */
-          }
+          const event = JSON.parse(payload);
+          await approveFixtureDiskCheck(BASE, event);
+          events.push(event);
         }
         if (id !== null) ids.push(id);
         idx = buf.indexOf('\n\n');
@@ -90,8 +91,8 @@ async function readStream(res, stopAfter = Infinity) {
         }
       }
     }
-  } catch {
-    /* 连接被掐断 */
+  } finally {
+    reader.releaseLock();
   }
   return { events, ids };
 }
@@ -267,7 +268,7 @@ const again1 = await fetch(`${BASE}api/ai/agent`, {
 });
 const againRun1 = again1.headers.get('x-run-id') || '';
 check('重发测试任务拿到 runId', Boolean(againRun1), againRun1.slice(0, 16));
-await readStream(again1);
+const completed = await readStream(again1);
 await sleep(1200);
 // 任务已 done（前端也是这样：收到 done 就允许下一条）；带同一个 runId 重发
 const again2 = await fetch(`${BASE}api/ai/agent`, {
@@ -278,7 +279,7 @@ const again2 = await fetch(`${BASE}api/ai/agent`, {
     text: '重发测试',
     conversationId: '',
     resumeRunId: againRun1,
-    afterSeq: 9999,
+    afterSeq: completed.ids.at(-1) ?? 0,
   }),
 });
 const againRun2 = again2.headers.get('x-run-id') || '';
@@ -288,6 +289,11 @@ check(
   `${againRun1.slice(0, 16)} vs ${againRun2.slice(0, 16)}`,
 );
 if (again2.body) await again2.body.cancel().catch(() => {});
+const impossible = await json('api/ai/agent/resume', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ runId: againRun1, afterSeq: (completed.ids.at(-1) ?? 0) + 999 }),
+});
+check('超前游标被拒绝且不启动任务', impossible.status === 410, `status=${impossible.status}`);
 await sleep(500);
 const after = (await json('api/ai/history')).body?.data?.items?.length ?? 0;
 check('重发同一条请求没有多写一条聊天记录', after === before + 1, `before=${before} after=${after}`);

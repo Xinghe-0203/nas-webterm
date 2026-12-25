@@ -69,7 +69,10 @@ test('an old fetch settling after stop cannot finish the new task', async t => {
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   const { runner, notices } = fixture();
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', () => ++calls === 1 ? first.promise : second.promise);
+  t.mock.method(globalThis, 'fetch', (url) => {
+    if (String(url).endsWith('/decide')) return Promise.resolve(Response.json({ ok: true }));
+    return ++calls === 1 ? first.promise : second.promise;
+  });
   const old = runner.run('old');
   runner.stop();
   const current = runner.run('current');

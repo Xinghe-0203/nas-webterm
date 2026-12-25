@@ -70,6 +70,7 @@ class Cdp {
 /** 代码里读取的字段 id → HTML 里必须存在 */
 const FIELD_IDS = [
   'ai-cfg-enabled',
+  'ai-cfg-protocol',
   'ai-cfg-base',
   'ai-cfg-key',
   'ai-cfg-model',
@@ -148,6 +149,22 @@ const FIELD_IDS = [
     // 2) 打开设置窗 → 回填
     await cdp.eval('window.__webterm__.openAiSettings && window.__webterm__.openAiSettings()');
     await sleep(2500);
+    const choices = await cdp.eval("Array.from(document.querySelector('#ai-cfg-protocol').options, o => [o.value,o.text])");
+    check('明确列出 OpenAI 与原生 Anthropic 协议',
+      JSON.stringify(choices.map(o=>o[0])) === JSON.stringify(['openai','anthropic']) &&
+      choices[1][1].includes('Anthropic Messages'));
+    const nativeView = await cdp.eval(`(() => {
+      const p = document.querySelector('#ai-cfg-protocol');
+      const orig=p.value, change=to=>{p.value=to;p.dispatchEvent(new Event('change',{bubbles:true}));};
+      const base=document.querySelector('#ai-cfg-base'), model=document.querySelector('#ai-cfg-model');
+      const prevBase=base.value, prevModel=model.value;
+      change('anthropic');
+      const pass = document.querySelector('#ai-cfg-base-hint').textContent.includes('/v1/messages') &&
+        document.querySelector('#ai-cfg-effort').disabled && document.querySelector('#ai-cfg-temp').disabled;
+      change(orig); base.value=prevBase; model.value=prevModel; model.dispatchEvent(new Event('input'));
+      return pass;
+    })()`);
+    check('Messages 显示原生端点并禁用 OpenAI 参数', nativeView === true);
     const filled = JSON.parse(
       await cdp.eval(`(() => {
         const v = (id) => {

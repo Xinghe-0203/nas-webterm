@@ -29,3 +29,7 @@ tools/fnpack
 # 临时探测页（clipboard 诊断用，不进包）
 app/ui/iframe-clipboard-probe.html
 tools/iframe-clipboard-probe.html
+
+# Python 回归脚本缓存
+__pycache__/
+*.pyc

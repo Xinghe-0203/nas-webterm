@@ -94,6 +94,8 @@ pub async fn ai_set_config(
 /// `ping`，几秒内返回成功/失败与上游错误原文，不用先保存再试。
 #[derive(serde::Deserialize)]
 struct AiTestBody {
+    #[serde(default)]
+    protocol: Option<super::provider::ProviderProtocol>,
     #[serde(default, alias = "baseUrl")]
     base_url: Option<String>,
     #[serde(default, alias = "apiKey")]
@@ -108,7 +110,7 @@ async fn ai_test_config(
 ) -> Response {
     let mut cfg = state.ai.get();
     if let Some(axum::Json(patch)) = body {
-        if let Err(error) = cfg.apply_provider(patch.base_url.as_deref(), patch.api_key.as_deref()) {
+        if let Err(error) = cfg.apply_provider(patch.protocol, patch.base_url.as_deref(), patch.api_key.as_deref()) {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({"ok": false, "error": error})),
@@ -155,7 +157,7 @@ async fn ai_test_config(
     while let Some(event) = rx.recv().await {
         match event {
             crate::ai::StreamEvent::Line(line) => {
-                if let Some(d) = crate::ai::parse_sse_line(&line) {
+                if let Some(d) = line.into_delta() {
                     if let Some(err) = d.error {
                         upstream_error = Some(err);
                         break;

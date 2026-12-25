@@ -15,6 +15,7 @@
  *   node tools/verify-ai-thinking.mjs --url http://127.0.0.1:18086/app/nas-webterm-ai/
  */
 
+import { approveDiskFixture } from './fixture-approval-ui.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -181,6 +182,7 @@ async function sendFromPanel(cdp, text) {
       10000,
     );
     check('思考过程正文实时追加', Boolean(thinking));
+    await approveDiskFixture(cdp, waitFor);
 
     await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 30000);
     await sleep(500);

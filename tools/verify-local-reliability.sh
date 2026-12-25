@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Linux integration: loopback only, no real provider credentials or open NAS terminal.
 # Prerequisites: npm --prefix web ci; cargo build --locked --manifest-path rust/Cargo.toml
+# Also requires Python 3.9+ for the scripted provider/PTY protocol matrix.
 # Set CHROME_BIN if Chromium is not on PATH.
 set -euo pipefail
 
@@ -74,6 +75,7 @@ timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/"
 timeout 25s node tools/verify-terminal-exit.mjs "$base/"
 timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
 timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
+timeout 100s python3 tools/verify-agent-protocol.py "$BIN"
 
 web/node_modules/.bin/esbuild web/tests/agent-transport.test.ts \
     --bundle --platform=node --format=esm --outfile="$LAB/agent-transport.test.mjs"

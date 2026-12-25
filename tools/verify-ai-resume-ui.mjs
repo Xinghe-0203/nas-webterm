@@ -16,6 +16,7 @@
  *   node tools/verify-ai-resume-ui.mjs --url http://127.0.0.1:18086/app/nas-webterm-ai/
  */
 
+import { approveDiskFixture } from './fixture-approval-ui.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -154,7 +155,8 @@ async function connectTarget(port, url) {
       return true;
     })()`);
     const gotCmd = await waitFor(cdp, "document.querySelector('.ai-step')", 20000);
-    check('AI 任务正常执行并出现命令卡片', Boolean(gotCmd));
+    check('AI 任务出现待审批命令卡片', Boolean(gotCmd));
+    await approveDiskFixture(cdp, waitFor);
 
     const done = await waitFor(cdp, "document.querySelector('.ai-step-badge') && !document.querySelector('.ai-send')?.hidden", 20000);
     check('任务跑完', Boolean(done));
@@ -169,8 +171,11 @@ async function connectTarget(port, url) {
       const orig = window.fetch;
       window.__origFetch = orig;
       let failNext = true;
+      window.__lookupPaths = [];
       window.fetch = function (input, init) {
-        if (failNext && String(input).includes('api/ai/agent')) {
+        const path = new URL(String(input), location.href).pathname;
+        if (path.endsWith('/api/ai/agent') || path.endsWith('/api/ai/agent/resume')) window.__lookupPaths.push(path);
+        if (failNext && path.endsWith('/api/ai/agent')) {
           failNext = false;
           // 这一次请求直接失败；之后的请求恢复成正常（模拟网络恢复）
           return Promise.reject(new TypeError('Failed to fetch'));
@@ -192,40 +197,15 @@ async function connectTarget(port, url) {
       return true;
     })()`);
 
-    // 前端要么自动重试成功，要么提示任务已结束——但**不能**停在「请求失败」
-    const settled = await waitFor(
-      cdp,
-      `(() => {
-        const notices = Array.from(document.querySelectorAll('.ai-notice, .ai-msg-notice')).map((e) => e.textContent).join('|');
-        if (notices.includes('AI 请求失败')) return 'failed';
-        const sending = document.querySelector('.ai-send');
-        if (!sending || sending.hidden) return 'done';
-        return '';
-      })()`,
-      30000,
-    );
-    check(
-      '断线后没有直接报「AI 请求失败」',
-      settled !== 'failed',
-      String(settled || '(仍在进行)'),
-    );
-
-    // 恢复网络后，面板应该能收到内容（重试成功）或明确提示任务已结束
-    const recovered = await waitFor(
-      cdp,
-      `(() => {
-        const notices = Array.from(document.querySelectorAll('.ai-notice, .ai-msg-notice')).map((e) => e.textContent).join('|');
-        if (notices.includes('任务已结束')) return 'ended';
-        const steps = document.querySelectorAll('.ai-step').length;
-        return steps >= 2 ? 'resumed' : '';
-      })()`,
-      30000,
-    );
-    check(
-      '断线后任务能恢复或给出明确结束提示',
-      Boolean(recovered),
-      String(recovered || '(未恢复)'),
-    );
+    const missing = await waitFor(cdp,
+      "Array.from(document.querySelectorAll('.ai-notice')).some(e => e.textContent.includes('任务已结束或不存在'))",
+      10000);
+    check('首个请求未送达，明确报告找不到原任务', Boolean(missing));
+    const paths = await cdp.eval('window.__lookupPaths');
+    check('只用 resume 查原任务，不重提命令', paths.length === 2 &&
+      paths[0].endsWith('/api/ai/agent') && paths[1].endsWith('/api/ai/agent/resume'), JSON.stringify(paths));
+    check('没有第二张命令卡片，界面恢复可发送',
+      await cdp.eval("document.querySelectorAll('.ai-step').length === 1 && document.querySelector('.ai-send')?.hidden === false"));
 
     // ---- 4) 同一段话在同一条回复里没有出现两遍 ----
     // 注意：不能跨消息比较——mock 模型每轮返回同样的内容，

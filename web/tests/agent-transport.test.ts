@@ -50,7 +50,7 @@ test('stop is bound to the pending request before the initial headers arrive', a
   } finally { restore(); }
 });
 
-test('lost initial headers retry the same request ID, then a lost stream resumes only', async () => {
+test('lost initial headers look up the same request ID; a lost stream resumes from its last complete event', async () => {
   const calls: Request[] = [];
   const restore = wire(async (call) => {
     calls.push(call);
@@ -62,7 +62,7 @@ test('lost initial headers retry the same request ID, then a lost stream resumes
     const runner = make();
     await runner.run('local fixture');
     assert.deepEqual(calls.map((call) => call.path), [
-      '/app/api/ai/agent', '/app/api/ai/agent', '/app/api/ai/agent/resume',
+      '/app/api/ai/agent', '/app/api/ai/agent/resume', '/app/api/ai/agent/resume',
     ]);
     const requestId = calls[0].payload.requestId;
     assert.ok(requestId);
@@ -127,4 +127,94 @@ test('a failed resume closes pending approval UI without sending a decision', as
     assert.equal(runner.isBusy, false);
     assert.deepEqual(calls.map(c => c.path), ['/app/api/ai/agent', '/app/api/ai/agent/resume']);
   } finally { restore(); }
+});
+
+test('fragmented CRLF stream: data before id, multiline JSON, duplicate replay and error then done', async () => {
+  const seen: string[] = [], notices: string[] = [], finals: string[] = [];
+  const panel = new Proxy(fakePanel(), { get(obj, key) {
+    if (key === 'appendMarkdown') return (s: string) => seen.push(s);
+    if (key === 'addNotice') return (s: string) => notices.push(s);
+    if (key === 'finish') return (s: string) => finals.push(s);
+    return Reflect.get(obj, key);
+  }});
+  const raw = ': heartbeat\r\n\r\ndata: {\r\ndata: "type":"md","text":"开始"}\r\nid: 1\r\n\r\n'
+    + 'data: {"type":"md","text":"重复"}\r\nid: 1\r\n\r\n'
+    + 'data: {"type":"error","error":"上游拒绝了请求"}\r\nid: 2\r\n\r\n'
+    + 'id: 3\r\ndata: {"type":"done"}\r\n\r\n';
+  let calls = 0;
+  const restore = wire(async () => {
+    calls++;
+    return new Response(new ReadableStream({start(c) {
+      for (const byte of new TextEncoder().encode(raw)) c.enqueue(Uint8Array.of(byte));
+      c.close();
+    }}), {headers: {'Content-Type': 'text/event-stream', 'x-run-id': 'r'}});
+  });
+  try {
+    await new AgentRunner({base: 'http://127.0.0.1/', getSid: () => 's', panel}).run('test');
+    assert.equal(calls, 1); assert.deepEqual(seen, ['开始']); assert.deepEqual(finals, ['error']);
+    assert.deepEqual(notices, ['上游拒绝了请求']);
+  } finally { restore(); }
+});
+
+test('DeepSeek raw fallback is not a command, successful reply or subsequent assistant context', async () => {
+  const seen: string[] = [], notices: string[] = [], finals: string[] = [], calls: Request[] = [];
+  let cards = 0;
+  const panel = new Proxy(fakePanel(), { get(obj, key) {
+    if (key === 'appendMarkdown') return (s: string) => seen.push(s);
+    if (key === 'addNotice') return (s: string) => notices.push(s);
+    if (key === 'finish') return (s: string) => finals.push(s);
+    if (key === 'addCommand') return () => { cards++; };
+    return Reflect.get(obj, key);
+  }});
+  const markup = '< | DSML | calls>< | DSML | invoke name="execute_command">'
+    + '< | DSML | parameter name="command" string="true">printf example</ | DSML | parameter>'
+    + '</ | DSML | invoke></ | DSML | calls>';
+  const restore = wire(async req => {
+    calls.push(req);
+    const events = (calls.length === 1 ? [...markup].map(text => ({type:'md',text})) : [])
+      .concat({type: 'done', text: ''});
+    return sse('run', events.map((ev,i) => 'id: '+(i+1)+'\ndata: '+JSON.stringify(ev)+'\n\n').join(''));
+  });
+  try {
+    const runner = new AgentRunner({base:'http://127.0.0.1/', getSid: () => 's', panel});
+    await runner.run('first'); await runner.run('second');
+    assert.equal(cards, 0); assert.equal(seen.join(''), ''); assert.deepEqual(finals, ['error','idle']);
+    assert.equal(notices.length, 1); assert.match(notices[0], /工具调用文本/);
+    assert.deepEqual(calls[1].payload.messages, [{role:'user',content:'first'}]);
+    assert.ok(calls.every(call => !call.path.endsWith('/decide')));
+  } finally { restore(); }
+});
+
+test('replayed skipped event clears a pending approval without creating a decision', async () => {
+  const calls: Request[] = [];
+  let skipped = 0;
+  const panel = new Proxy(fakePanel(), {get(obj,key) {
+    if (key === 'addCommand') return () => ({answer:new Promise(() => {}),view:{markDone(){},markSkipped(){skipped++;}}});
+    return Reflect.get(obj,key);
+  }});
+  const restore = wire(async req => {
+    calls.push(req);
+    if (calls.length === 1) return sse('r', 'id: 1\ndata: {"type":"command","command":"df -h","step":1,"runId":"r","needsApproval":true}\n\n');
+    return sse('r','id: 2\ndata: {"type":"skipped","runId":"r","step":1}\n\nid: 3\ndata: {"type":"done"}\n\n');
+  });
+  try {
+    await new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel}).run('test');
+    assert.equal(skipped,1); assert.deepEqual(calls.map(c=>c.path),['/api/ai/agent','/api/ai/agent/resume']);
+  } finally { restore(); }
+});
+
+test('missing sequence numbers resume without applying later output or moving the cursor', async () => {
+  const calls: Request[] = [], seen: string[] = [];
+  const panel = new Proxy(fakePanel(), {get(obj,key) {
+    return key === 'appendMarkdown' ? (s:string) => seen.push(s) : Reflect.get(obj,key);
+  }});
+  const frame=(id:number,text:string)=>'id: '+id+'\ndata: '+JSON.stringify({type:'md',text})+'\n\n';
+  const restore=wire(async req=>{
+    calls.push(req);
+    return sse('r',calls.length===1?frame(1,'a')+frame(3,'c'):frame(2,'b')+frame(3,'c')+'id: 4\ndata: {"type":"done"}\n\n');
+  });
+  try{
+    await new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel}).run('test');
+    assert.deepEqual(seen,['a','b','c']); assert.equal(calls[1].payload.afterSeq,1);
+  }finally{restore();}
 });

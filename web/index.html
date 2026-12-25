@@ -169,7 +169,7 @@
           </p>
           <!-- AI-ONLY-BEGIN -->
           <div class="modal-foot" data-ai-only>
-            AI 面板里的每条命令默认折叠，点标题展开。只有「删除文件 / 改写或覆盖文件」以及关机、格式化这类不可逆命令需要你确认，其它命令会自动执行。
+            命令会先以展开的审批卡显示。核对完整命令后可执行、编辑、跳过或停止；等待审批的命令不会写入终端。点标题可查看或收起命令与执行回执。
           </div>
           <!-- AI-ONLY-END -->
         </div>
@@ -181,7 +181,7 @@
           <div class="modal-head">
             <div>
               <h2>AI 设置</h2>
-              <p class="modal-sub">支持兼容 OpenAI 的接口，如 DeepSeek、通义千问和 Ollama。</p>
+              <p class="modal-sub">选择服务商实际提供的 API 协议；模型名称不会自动切换协议。</p>
             </div>
             <button type="button" class="wt-btn square" value="close" id="ai-cfg-close" title="关闭" aria-label="关闭">
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -197,9 +197,18 @@
             </label>
 
             <label class="ai-field">
+              <span class="ai-label">接口协议</span>
+              <select id="ai-cfg-protocol" aria-describedby="ai-cfg-protocol-help">
+                <option value="openai">OpenAI Chat Completions（含兼容接口）</option>
+                <option value="anthropic">Anthropic Messages（原生接口）</option>
+              </select>
+              <small id="ai-cfg-protocol-help">DeepSeek、通义、Ollama 等 OpenAI 兼容接口选第一项。使用原生 Messages 接口才选第二项。</small>
+            </label>
+
+            <label class="ai-field">
               <span class="ai-label">接口地址</span>
-              <input type="text" id="ai-cfg-base" placeholder="https://api.deepseek.com" spellcheck="false" />
-              <small>末尾的 <code>/chat/completions</code> 会自动补上</small>
+              <input type="text" id="ai-cfg-base" required placeholder="https://api.deepseek.com" spellcheck="false" />
+              <small id="ai-cfg-base-hint">末尾的 /chat/completions 会自动补上。</small>
             </label>
 
             <label class="ai-field">
@@ -210,7 +219,7 @@
 
             <label class="ai-field">
               <span class="ai-label">模型</span>
-              <input type="text" id="ai-cfg-model" list="ai-cfg-models" placeholder="deepseek-flash" spellcheck="false" aria-describedby="ai-cfg-model-hint" />
+              <input type="text" id="ai-cfg-model" required list="ai-cfg-models" placeholder="deepseek-flash" spellcheck="false" aria-describedby="ai-cfg-model-hint" />
               <datalist id="ai-cfg-models">
                 <option value="deepseek-flash"></option>
                 <option value="deepseek-v4-pro"></option>
@@ -221,7 +230,8 @@
             <details class="ai-advanced">
               <summary>生成参数</summary>
               <div class="ai-advanced-body">
-                <div class="ai-field-row">
+                <p id="ai-cfg-native-params" hidden>原生 Messages 使用服务商的温度和思考默认值。</p>
+                <div class="ai-field-row" id="ai-cfg-openai-params">
                   <label class="ai-field">
                     <span class="ai-label">温度</span>
                     <input type="number" id="ai-cfg-temp" min="0" max="2" step="0.01" aria-describedby="ai-cfg-temp-hint" />

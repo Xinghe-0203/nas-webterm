@@ -1,0 +1,50 @@
+name: AI and terminal regression
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'fix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+      - name: Build both frontend variants
+        run: |
+          npm --prefix web run build -- --mode plain
+          npm --prefix web run build -- --mode ai
+      - name: Rust unit tests and AI service build
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml
+          cargo test --locked --manifest-path rust/Cargo.toml --no-default-features
+          cargo build --locked --manifest-path rust/Cargo.toml
+      - name: Native provider and Agent tool execution
+        run: |
+          node --test tools/verify-ai-provider.ts
+          python3 tools/verify-agent-protocol.py rust/target/debug/nas-webterm
+      - name: Stream and protocol display tests
+        run: |
+          node --test tools/verify-agent-stream.mjs tools/verify-tool-filter.mjs
+          for test in agent-transport tool-filter; do
+            web/node_modules/.bin/esbuild "web/tests/$test.test.ts" --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/$test.test.mjs"
+            node --test "$RUNNER_TEMP/$test.test.mjs"
+          done
+      - name: Browser and real terminal regression
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          node tools/verify-agent-panel-fixture.mjs
+          bash tools/verify-local-reliability.sh

@@ -13,7 +13,11 @@ export interface AiDerivedBudget {
   maxSteps: number;
 }
 
+export type ApiProtocol = 'openai' | 'anthropic';
+
 export interface AiPublicConfig {
+  /** Missing in configs saved before native Anthropic support. */
+  protocol?: ApiProtocol;
   enabled: boolean;
   baseUrl: string;
   model: string;

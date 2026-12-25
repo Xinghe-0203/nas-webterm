@@ -8,7 +8,7 @@
  */
 
 import { AiPanel, type PendingCommand, type StepView } from './panel';
-import { ToolFilter } from './tool-filter';
+import { ToolFilter, stripProtocolTags } from './tool-filter';
 import { getConversation, type Conversation } from './history';
 
 export interface AgentHooks {
@@ -63,8 +63,7 @@ export class AgentRunner {
   private lastSeq = 0;
   /** 已经渲染过的事件序号：重连补发时跳过，避免同一段话出现两遍 */
   private renderedSeq = 0;
-  /** 本轮累积的原始回复（含工具标签，只用于历史，不显示） */
-  private acc = '';
+  private serverError = false;
   /** 本轮实际显示在面板上的文字（已过滤协议标签）→ 本地历史用它 */
   private shown = '';
   private historyRevision = 0;
@@ -112,7 +111,8 @@ export class AgentRunner {
     this.turns = [];
     for (const turn of conv.turns) {
       if (turn.user) this.turns.push({ role: 'user', content: turn.user });
-      if (turn.assistant) this.turns.push({ role: 'assistant', content: turn.assistant });
+      const assistant = stripProtocolTags(turn.assistant ?? '');
+      if (assistant.trim()) this.turns.push({ role: 'assistant', content: assistant });
     }
     this.steps.clear();
     this.convId = conv.id;
@@ -169,7 +169,7 @@ export class AgentRunner {
     this.runId = '';
     if (this.busy) {
       this.busy = false;
-      for (const view of this.steps.values()) view.markStopped();
+      for (const view of this.steps.values()) view.markDone();
       this.steps.clear();
       this.hooks.panel.finish();
       this.hooks.panel.addNotice('已请求停止。');
@@ -192,7 +192,7 @@ export class AgentRunner {
     this.busy = true;
     this.activeSid = sid;
     this.historyRevision += 1;
-    this.acc = '';
+    this.serverError = false;
     this.shown = '';
     this.filter = new ToolFilter();
     this.sawDone = false;
@@ -239,11 +239,10 @@ export class AgentRunner {
       this.abort = null;
       this.activeSid = '';
       this.runId = '';
-      this.acc = '';
       this.shown = '';
       for (const view of this.steps.values()) view.markDone();
       this.steps.clear();
-      panel.finish(finishStatus);
+      panel.finish(this.serverError ? 'error' : finishStatus);
       this.hooks.onState?.('idle');
     }
   }
@@ -281,7 +280,18 @@ export class AgentRunner {
       err.name = res.status >= 400 && res.status < 500 ? 'HttpClientError' : 'HttpServerError';
       throw err;
     }
-    this.runId = res.headers.get('x-run-id') || this.runId;
+    if (res.headers.get('content-type')?.toLowerCase().includes('text/html')) {
+      await res.body.cancel().catch(() => {});
+      const err = new Error('网关返回了网页而非 AI 事件流，请检查登录状态和网关转发。');
+      err.name = 'HttpClientError';
+      throw err;
+    }
+    const returnedRun = res.headers.get('x-run-id');
+    if (returnedRun && this.runId && returnedRun !== this.runId) {
+      await res.body.cancel().catch(() => {});
+      throw new Error('重连返回了不同的任务，已拒绝处理。');
+    }
+    this.runId = returnedRun || this.runId;
     // 新会话由服务端分配 id，记下来供下一轮和「聊天记录」使用
     const conv = res.headers.get('x-conversation-id') ?? '';
     if (conv) {
@@ -297,6 +307,7 @@ export class AgentRunner {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
+    const separator = /\r?\n\r?\n/g;
 
     try {
       for (;;) {
@@ -304,48 +315,36 @@ export class AgentRunner {
         signal.throwIfAborted();
         if (done) throw new Error('事件流提前结束');
         buf += decoder.decode(value, { stream: true });
-        let idx = buf.indexOf('\n\n');
-        while (idx >= 0) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          let blockSeq = 0;
-          for (const line of block.split('\n')) {
-            // `id: 12` 是事件序号：记住它，断线后能接着收
+        for (;;) {
+          // SSE allows CRLF and multiline data; id may appear after data. Wait
+          // for a complete event before applying it or advancing the replay cursor.
+          const sep = separator.exec(buf);
+          if (!sep) {
+            // CRLF delimiters can straddle two reads; scan only the new tail.
+            separator.lastIndex = Math.max(0, buf.length - 3);
+            break;
+          }
+          separator.lastIndex = 0;
+          const lines = buf.slice(0, sep.index).split(/\r?\n/);
+          buf = buf.slice(sep.index + sep[0].length);
+          let seq = 0;
+          const data: string[] = [];
+          for (const line of lines) {
             if (line.startsWith('id:')) {
               const n = Number(line.slice(3).trim());
-              if (Number.isSafeInteger(n) && n > 0) blockSeq = n;
-              continue;
-            }
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (!payload || payload === '[DONE]') continue;
-            let ev: Record<string, unknown>;
-            try {
-              ev = JSON.parse(payload) as Record<string, unknown>;
-            } catch {
-              continue;
-            }
-            // 重连补发的事件里，可能有我们已经渲染过的（断线瞬间刚好收到）：
-            // 序号小于等于已渲染位置的就跳过，否则同一段话会出现两遍。
-            if (blockSeq > 0 && blockSeq <= this.renderedSeq) continue;
-            if (blockSeq > 0) {
-              this.renderedSeq = blockSeq;
-              this.lastSeq = blockSeq;
-            }
-            // 已经收到 done 说明服务端已经收尾；后续再补发的 md（如果
-            // 兜底记忆提取阶段又产生事件）不能再渲染，否则重连时会把
-            // 整条回复再叠一遍。
-            if (this.sawDone && ev.type === 'md') continue;
-            await this.handleEvent(ev);
-            signal.throwIfAborted();
-            if (this.sawDone) {
-              // 任务已经真正结束：不用再挂在这个连接上等服务端收尾
-              // （done 之后还有几秒的兜底记忆提取，会让「发送」按钮
-              //  看起来一直转圈）。主动断开，界面立刻回到空闲。
-              return;
-            }
+              if (Number.isSafeInteger(n) && n > 0) seq = n;
+            } else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
           }
-          idx = buf.indexOf('\n\n');
+          if (!data.length || (seq > 0 && seq <= this.renderedSeq)) continue;
+          const payload = data.join('\n');
+          if (!payload || payload === '[DONE]') continue;
+          if (seq !== this.renderedSeq + 1) throw new Error('AI 事件序号不连续，正在查找缺失的事件');
+          const ev: unknown = JSON.parse(payload);
+          if (!ev || typeof ev !== 'object' || !('type' in ev)) throw new Error('AI 事件格式无效');
+          await this.handleEvent(ev as Record<string, unknown>);
+          signal.throwIfAborted();
+          if (seq > 0) this.lastSeq = this.renderedSeq = seq;
+          if (this.sawDone) return;
         }
       }
     } finally {
@@ -374,9 +373,9 @@ export class AgentRunner {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         signal.throwIfAborted();
-        // 响应头还没收到时，用同一个 requestId 重发原请求，服务端负责幂等；
-        // 已拿到 runId 后一律只重连，过期也不能悄悄重新执行。
-        await this.stream_(sid, text, history, signal, !!this.runId);
+        // 请求是否送达未知时只用 sid/requestId 查找原任务。即使中途服务重启，
+        // 也不能把用户的一次发送变为第二次执行。找不到则明确报错。
+        await this.stream_(sid, text, history, signal, attempt > 0);
         return;
       } catch (e) {
         const err = e as Error;
@@ -395,13 +394,24 @@ export class AgentRunner {
     const type = String(ev.type ?? '');
     const { panel } = this.hooks;
 
+    if (type === 'start' || type === 'command' || type === 'skipped') {
+      if (typeof ev.runId === 'string' && ev.runId) {
+        if (this.runId && this.runId !== ev.runId) throw new Error('AI 事件不属于当前任务');
+        this.runId = ev.runId;
+      }
+      if (type === 'start') return;
+    }
+    if (type === 'skipped') {
+      if (Number.isSafeInteger(ev.step)) this.steps.get(Number(ev.step))?.markSkipped();
+      return;
+    }
+
     if (type === 'md') {
       const delta = String(ev.text ?? '');
       if (!delta) return;
       // 思考结束、正文开始流式输出：顶部状态从「思考中」切到「回复中」，
       // 用户一眼能分清模型是在想还是在作答。
       panel.setStatus('thinking', '回复中');
-      this.acc += delta;
       // 工具标签（<execute_command>…</execute_command>）是协议，不显示给用户
       const safe = this.filter.push(delta);
       if (safe) {
@@ -435,19 +445,16 @@ export class AgentRunner {
         reason: String(ev.reason ?? ''),
         needsApproval: Boolean(ev.needsApproval ?? !ev.auto),
       };
-      // auto = 服务端判定「不涉及删除/改写文件」，会直接写进 PTY，不需要用户点确认
+      // 新服务端会逐步审批。保留 auto 标记用于显示旧服务端的已排队步骤。
       const auto = Boolean(ev.auto);
       const step = Number(ev.step ?? 0);
-      if (ev.runId) this.runId = String(ev.runId);
+      if (!this.runId || !Number.isSafeInteger(ev.step) || step < 0) throw new Error('命令缺少任务或步骤标识');
 
       // 断线重连补发时，同一条命令可能出现两次（旧卡片还挂在面板上）：
       // 这一步已经有卡片就直接复用，别叠出第二张——否则用户会看到两个
       // 「待确认」，点哪个都只对一半。旧卡片上的按钮仍然有效（它的
       // answer 回调还在等用户点击）。
-      if (this.steps.has(step)) {
-        if (auto) this.steps.get(step)?.markRunning();
-        return;
-      }
+      if (this.steps.has(step)) return;
 
       // 命令卡片之前的说明文字先收尾
       const tail = this.filter.finish();
@@ -462,10 +469,7 @@ export class AgentRunner {
       const { view, answer } = panel.addCommand(cmd, step, auto);
       this.steps.set(step, view);
 
-      if (auto) {
-        view.markRunning();
-        return;
-      }
+      if (auto) return;
       const owner = this.abort;
       const runId = this.runId;
       void answer.then(async (decided) => {
@@ -476,7 +480,7 @@ export class AgentRunner {
           view.markError('审批未确认，请查看当前任务状态。');
         } else if (decided.decision === 'skip') view.markSkipped();
         else if (decided.decision === 'stop') view.markStopped();
-        else view.markRunning();
+        // A successful approval response is not evidence that PTY write succeeded.
       });
       return;
     }
@@ -484,7 +488,7 @@ export class AgentRunner {
     if (type === 'exec') {
       // PTY 自己会回显命令，终端里不重复打印；面板卡片标题已经显示命令。
       const step = Number(ev.step ?? 0);
-      this.steps.get(step)?.markRunning();
+      this.steps.get(step)?.markRunning(typeof ev.command === 'string' ? ev.command : undefined);
       return;
     }
 
@@ -503,6 +507,7 @@ export class AgentRunner {
     }
 
     if (type === 'error') {
+      this.serverError = true;
       panel.endAssistant();
       panel.endAllThinking();
       panel.addNotice(String(ev.error ?? '未知错误'), 'error');
@@ -524,7 +529,11 @@ export class AgentRunner {
         panel.startAssistant();
         panel.appendMarkdown(tail);
       }
-      const raw = this.shown || this.acc;
+      if (this.filter.sawToolMarkup && !this.serverError) {
+        this.serverError = true;
+        panel.addNotice('模型返回了工具调用文本，但没有对应的服务端命令事件。请检查模型接口是否支持工具调用；面板不会执行正文里的命令。', 'error');
+      }
+      const raw = this.shown;
       panel.endAssistant();
       // 出错 / 被停止时可能一个字都没显示：不要往本地历史塞空回复
       if (raw.trim()) this.turns.push({ role: 'assistant', content: raw });
@@ -545,7 +554,10 @@ export class AgentRunner {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      return response.ok;
+      if (!response.ok) return false;
+      // A login redirect can end at a 200 HTML page; that's not a server ACK.
+      if (response.status === 204) return true;
+      return (await response.json()).ok === true;
     } catch {
       return false;
     }

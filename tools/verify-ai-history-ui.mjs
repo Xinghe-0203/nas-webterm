@@ -15,6 +15,7 @@
  * 用法：node tools/verify-ai-history-ui.mjs --url http://127.0.0.1:18120/app/nas-webterm-ai/
  */
 
+import { approveDiskFixture } from './fixture-approval-ui.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -181,6 +182,7 @@ async function connectTarget(port, url) {
 
     // ---- 跑一轮对话 ----
     check('面板输入框能发送消息', (await sendFromPanel(cdp, '帮我看看磁盘')) === true);
+    await approveDiskFixture(cdp, waitFor);
     await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 20000);
     await sleep(400);
 
@@ -308,6 +310,7 @@ async function connectTarget(port, url) {
       6000,
     );
     await sendFromPanel(cdp, '那内存呢');
+    await approveDiskFixture(cdp, waitFor);
     await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 20000);
     await sleep(400);
 
