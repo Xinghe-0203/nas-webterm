@@ -11,6 +11,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { approveDiskFixture } from './fixture-approval-ui.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,6 +28,19 @@ const BASE = (args.url || 'http://127.0.0.1:18120/app/nas-webterm/').replace(/\/
 const OUT = args.out || path.resolve('docs', 'screenshots');
 const CHROME = args.chrome || process.env.CHROME_BIN || 'chromium';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DEMO = args['ai-demo'] === 'yes';
+if (DEMO && !['127.0.0.1','localhost','[::1]'].includes(new URL(BASE).hostname)) {
+  throw new Error('AI screenshots must use a dedicated loopback demo service');
+}
+async function waitFor(cdp, expression, timeout = 15000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const result = await cdp.eval(expression);
+    if (result) return result;
+    await sleep(150);
+  }
+  throw new Error('Screenshot state not reached: ' + expression.slice(0, 160));
+}
 
 class Cdp {
   constructor(ws) {
@@ -134,12 +148,14 @@ class Cdp {
       if (await cdp.eval('Boolean(window.__webterm__ && window.__webterm__.activeSid)')) break;
       await sleep(300);
     }
+    await waitFor(cdp, 'Boolean(window.__webterm__ && window.__webterm__.activeSid)', 20000);
     await sleep(1200);
     await cdp.eval('window.__webterm__.focusActive()');
     await cdp.send('Input.insertText', { text: 'ls --color=always /usr/bin | head -12' });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await sleep(1800);
+    await waitFor(cdp, "window.__webterm__.activeBufferText().includes('ls --color=always /usr/bin | head -12')");
+    await sleep(800);
 
     const shot = async (name) => {
       const png = await cdp.send('Page.captureScreenshot', { format: 'png' });
@@ -182,8 +198,38 @@ class Cdp {
     await cdp.eval(
       "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, altKey: true, bubbles: true }))",
     );
+    await waitFor(cdp, "document.getElementById('ai-settings-dialog').open");
     await sleep(700);
     await shot('ai-settings.png');
+    if (DEMO) {
+      // Show the native protocol's actual form without saving or sending credentials.
+      await cdp.eval(`(() => {
+        const p=document.getElementById('ai-cfg-protocol');
+        p.value='anthropic';
+        p.dispatchEvent(new Event('change',{bubbles:true}));
+        document.getElementById('ai-cfg-base').value='https://api.anthropic.com';
+        document.getElementById('ai-cfg-model').value='claude-model-id';
+        document.getElementById('ai-cfg-key').value='';
+      })()`);
+      await waitFor(cdp, "document.getElementById('ai-cfg-base-hint').textContent.includes('/v1/messages')");
+      await shot('ai-settings-anthropic.png');
+      await cdp.eval("document.getElementById('ai-settings-dialog').close()");
+      await cdp.eval("if (!window.__webterm__.aiVisible) document.getElementById('ai-launcher').click()");
+      await waitFor(cdp, "window.__webterm__.aiVisible && document.querySelector('.ai-input')?.placeholder?.includes('Enter')");
+      await cdp.eval("document.querySelector('.ai-input').focus()");
+      await cdp.send('Input.insertText',{text:'帮我查看磁盘使用率，按分区整理。'});
+      await cdp.eval("document.querySelector('.ai-input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
+      await waitFor(cdp, "Boolean(document.querySelector('.ai-step[data-state=pending]'))", 20000);
+      await shot('ai-approval-current.png');
+      // The shared test helper verifies loopback, one pending step, and exact df -h.
+      // Never approve arbitrary model commands in a documentation capture.
+      await approveDiskFixture(cdp, waitFor);
+      await waitFor(cdp, "Boolean(document.querySelector('.ai-step-output:not([hidden])')?.textContent?.length)", 30000);
+      await waitFor(cdp, "Boolean(document.querySelector('.ai-md .md-table'))", 30000);
+      await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 30000);
+      await sleep(500);
+      await shot('ai-panel.png');
+    }
 
     console.log('完成');
   } catch (e) {
