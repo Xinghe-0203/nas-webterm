@@ -97,7 +97,7 @@ STOP_FLAG="${PKG_VAR}/webterm.stopping"
 LOCK_DIR="${PKG_VAR}/.start.lock"
 LOG_FILE="${PKG_VAR}/info.log"
 TEMP_LOG="${TRIM_TEMP_LOGFILE:-}"
-SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
 # 安装/设置回调写入的是逐行 KEY=VALUE 数据，不是 Shell 脚本。
 # 仅识别配置项，原样保留第一个等号后的值（包括空值和带空格的命令）。
