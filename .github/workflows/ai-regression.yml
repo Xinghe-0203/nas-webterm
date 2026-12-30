@@ -48,7 +48,7 @@ jobs:
           test -x "$CHROME_BIN"
           node tools/verify-agent-panel-fixture.mjs
           bash tools/verify-local-reliability.sh
-      - name: Touchscreen controls through real PTY (both editions)
+      - name: Touchscreen controls and iframe clipboard through real PTY (both editions)
         run: |
           set -euo pipefail
           export CHROME_BIN="$(command -v google-chrome)"
@@ -63,4 +63,5 @@ jobs:
             fi
             npm --prefix web run build -- --mode "$edition" --outDir "$RUNNER_TEMP/touch-ui-$edition"
             WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-mobile-keys.py
+            WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-clipboard-iframe.py
           done

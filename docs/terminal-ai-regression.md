@@ -27,6 +27,8 @@ node --test tools/verify-agent-stream.mjs tools/verify-tool-filter.mjs
 CHROME_BIN=chromium node tools/verify-agent-panel-fixture.mjs
 ```
 
+停止命令的回归先确认实际前台子进程已进入 PTY 并安装信号处理，再发送 Stop，要求真实 SIGINT、Bash 重新提示及后续命令未执行，避免旧测试短 sleep 的自然结束竞争。Stop 是 Ctrl+C 请求，不保证忽略 SIGINT 的程序退出。
+
 协议检查通过回环模拟接口、真实 Rust 服务、SSE、用户审批和独立 Bash PTY，分别覆盖 Chat Completions 和 Anthropic Messages 的原生工具事件及多轮回执。原生工具参数、调用 ID、退出状态和结果必须匹配；DeepSeek 的完整特殊文本封装可作为待审批提案，不完整或混杂的封装不会执行。普通代码块只作为文本展示；停止、跳过、网络重连或重复提案不应产生未授权的 PTY 写入。Anthropic 模式仅接受原生 `tool_use`，不执行正文中的伪工具标签。此测试的 fixture 不使用实际 API 账号或真实 NAS。CI 从提交中重跑这些检查，不承担打包或发布职责。
 
 ## Pi / OpenCode 真实终端界面
@@ -59,6 +61,7 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 ```bash
 # 已构建普通版或 AI 版前端和对应 Rust 二进制；Playwright 使用已有 Chromium。
 CHROME_BIN=chromium WT_UI="$PWD/app/ui" python3 tools/verify-mobile-keys.py
+CHROME_BIN=chromium WT_UI="$PWD/app/ui" python3 tools/verify-clipboard-iframe.py
 ```
 
 另可对已安装的真实 Codex CLI 执行独立的回环 Responses 流测试（不使用账号、真实 API 或工具调用），核对 UI 启动参数以及 85 行回复滚到首行、再回到底部。
