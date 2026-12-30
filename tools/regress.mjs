@@ -2,10 +2,10 @@
 /**
  * 1.0.3 回归测试：
  *   F2  终端里跑过后台进程时，退出 shell 能收到 S_EXIT（不再永远挂着）
- *   F1  名额满时，服务端会回收「没有客户端连接」的孤儿会话
+ *   F1  名额满时返回 429，断开的活会话可重新连接，显式关闭后才释放名额
  *   S2  前台程序不读输入时，写入超时会用 S_ERROR 帧告知客户端
  *
- * 用法：node /tmp/regress-103.mjs <二进制路径> [端口]
+ * 用法：node tools/regress.mjs <二进制路径> [端口]
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -37,6 +37,7 @@ const child = spawn(
   BIN,
   [
     '--host', '127.0.0.1',
+    '--app-name', `nas-webterm-regress-${process.pid}`,
     '--port', String(PORT),
     '--gateway-prefix', PREFIX,
     '--shell', '/bin/bash',
@@ -119,7 +120,7 @@ function openWs(sid, { autoClose = true } = {}) {
 async function waitFor(pred, timeoutMs = 8000, step = 100) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (pred()) return true;
+    if (await pred()) return true;
     await sleep(step);
   }
   return pred();
@@ -167,8 +168,8 @@ try {
   await api('DELETE', `/api/sessions/${encodeURIComponent(s1.json.data.id)}`);
   await sleep(300);
 
-  // ---------- F1：孤儿会话被回收，名额不会卡死 ----------
-  console.log('\n【F1】名额满时回收无主会话');
+  // ---------- F1：断开连接不能丢掉正在运行的任务 ----------
+  console.log('\n【F1】名额满时保护断开连接的会话');
   const a = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
   const b = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
   const d0 = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
@@ -178,36 +179,48 @@ try {
     `${a.json?.data?.id} / ${b.json?.data?.id} / ${d0.json?.data?.id}`,
   );
 
-  // a 保持有客户端连接（模拟用户还在用），b 断开且不 DELETE（模拟前端异常残留）
+  // a 保持有客户端连接（模拟用户还在用），b 断开且不 DELETE（模拟网络断线）
   const ca = openWs(a.json.data.id);
   await ca.ready;
   await sleep(200);
   const cb = openWs(b.json.data.id);
   await cb.ready;
   await sleep(200);
-  cb.close(); // 断开但不删除会话 → b 变成没有客户端的孤儿会话
+  cb.close(); // b 正在运行，只是暂时没有浏览器连接。
   // 等服务端真正察觉到断开（客户端数归零）
   const bGone = await waitFor(async () => {
     const l = await api('GET', '/api/sessions');
     const info = (l.json?.data || []).find((x) => x.id === b.json.data.id);
     return info && info.clients === 0;
   }, 5000);
-  check('b 的客户端已断开（变成孤儿会话）', bGone);
+  check('b 的客户端已断开，任务仍然存在', bGone);
 
-  const c = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
-  check(
-    '名额满时新会话仍能创建（回收孤儿会话）',
-    c.status === 200,
-    `status=${c.status} body=${JSON.stringify(c.json)}`,
-  );
+  const denied = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
+  check('名额满时新建返回 429 / session_limit',
+    denied.status === 429 && denied.json?.code === 'session_limit',
+    `status=${denied.status} body=${JSON.stringify(denied.json)}`);
   const list2 = await api('GET', '/api/sessions');
-  const ids = (list2.json?.data || []).map((x) => x.id);
-  check('最老的孤儿会话已被回收', !ids.includes(b.json.data.id), `存活=${ids.join(',')}`);
-  check('有客户端的会话未被回收', ids.includes(a.json.data.id), `存活=${ids.join(',')}`);
+  const sessions = list2.json?.data || [];
+  check('断线任务及其 PID 均被保留', sessions.some((s) =>
+    s.id === b.json.data.id && s.pid === b.json.data.pid && s.alive));
+  check('有客户端的会话和新建但尚未连接的会话也未被回收',
+    [a, d0].every((task) => sessions.some((s) => s.id === task.json.data.id && s.alive)));
+  const resumed = openWs(b.json.data.id);
+  await resumed.ready;
+  check('原会话可重新连接', await waitFor(() => resumed.frames.some((f) => f.kind === 0x03)));
+  // The expected marker does not occur in the command itself (terminal echo is not proof).
+  resumed.send(0x01, new TextEncoder().encode("printf 'QUOTA_%s_OK\\n' RECONNECT\n"));
+  check('重连的原 PTY 实际执行并返回命令结果', await waitFor(() =>
+    resumed.frames.filter((f) => f.kind === 0x01)
+      .map((f) => new TextDecoder().decode(f.payload)).join('').includes('QUOTA_RECONNECT_OK')));
+  resumed.close();
+  await api('DELETE', `/api/sessions/${encodeURIComponent(b.json.data.id)}`);
+  const c = await api('POST', '/api/sessions', { cols: 80, rows: 24 });
+  check('显式关闭后可新建会话', c.status === 200);
   ca.close();
-  await api('DELETE', `/api/sessions/${encodeURIComponent(a.json.data.id)}`).catch(() => {});
-  await api('DELETE', `/api/sessions/${encodeURIComponent(c.json?.data?.id || '')}`).catch(() => {});
-  await api('DELETE', `/api/sessions/${encodeURIComponent(d0.json?.data?.id || '')}`).catch(() => {});
+  for (const task of [a, c, d0]) {
+    if (task.json?.data?.id) await api('DELETE', `/api/sessions/${encodeURIComponent(task.json.data.id)}`);
+  }
   await sleep(300);
 
   // ---------- S2：大量输入时服务端不能卡死 ----------

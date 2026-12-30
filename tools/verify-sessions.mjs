@@ -168,7 +168,10 @@ async function tabCount(cdp) {
 
     const before = await apiSessions();
     const extra = await createSession();
-    await sleep(3600);
+    // syncSessions polls every 2.5s and intentionally ignores sessions younger
+    // than 2s. Depending on phase, a new external session takes two polls.
+    const until = Date.now() + 8000;
+    while ((await tabCount(cdp)) !== 4 && Date.now() < until) await sleep(100);
     const after = await apiSessions();
     check('页面打开后其他设备新建的会话自动出现', (await tabCount(cdp)) === 4,
       `tabs=${await tabCount(cdp)}, api=${after.length}, new=${extra.id.slice(0, 12)}`);

@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
 use crate::proto;
+use crate::replay_mouse::ReplayMouse;
 
 /// 断线重连回放缓冲区上限
 /// 回放缓冲区软上限（超出后尽量裁剪）
@@ -599,6 +600,8 @@ pub struct Session {
     /// 同时是回放与实时输出的交接锁：需要两把锁时先取 clients，再取 replay。
     clients: Mutex<Vec<ClientOutput>>,
     replay: Mutex<Vec<u8>>,
+    // Acquired only with the replay mutex already held: snapshot and checkpoint are atomic.
+    replay_mouse: Mutex<ReplayMouse>,
     exit: Mutex<Option<ExitInfo>>,
     /// 当前是否处于备用屏幕（全屏 TUI 会切到备用屏幕）
     alt_screen: AtomicBool,
@@ -736,6 +739,7 @@ impl Session {
             size: Mutex::new(size),
             clients: Mutex::new(Vec::new()),
             replay: Mutex::new(Vec::new()),
+            replay_mouse: Mutex::new(ReplayMouse::default()),
             exit: Mutex::new(None),
             alt_screen: AtomicBool::new(false),
             alt_enter_idx: AtomicUsize::new(usize::MAX),
@@ -906,7 +910,7 @@ impl Session {
             // 旧实现每读一块（16KB）就 drain 一次 16KB，等于每次都 memmove
             // 整个 1MB 缓冲区；大文件 cat / 编译输出时白烧几十倍 CPU。
             if replay.len() > REPLAY_CAP + REPLAY_TRIM_SLACK {
-                let excess = replay.len() - (REPLAY_CAP + REPLAY_TRIM_SLACK);
+                let excess = replay.len() - REPLAY_CAP;
                 let alt_idx = self.alt_enter_idx.load(Ordering::Relaxed);
                 // 裁掉就会丢掉「进入备用屏幕」那个起点：客户端就进不了备用屏幕，
                 // TUI 的重绘会画到主屏上，画面就乱了。
@@ -931,6 +935,7 @@ impl Session {
                         }
                     }
                     .min(max_cut);
+                    self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).discard(&replay[..cut]);
                     replay.drain(..cut);
                     let idx = self.alt_enter_idx.load(Ordering::Relaxed);
                     let new_idx = rebase_alt_entry(idx, cut);
@@ -1068,11 +1073,16 @@ impl Session {
             // 活会话的末尾可能是一个拆开的 UTF-8 字符或 ANSI 序列。
             // 下一片通过实时队列送给同一个解析器，必须保留它的前半片。
             let start = buf.iter().take_while(|b| (**b & 0xc0) == 0x80).count();
-            let replay = if self.is_alive() {
-                buf[start..].to_vec()
+            // Restore only modes set in discarded output, *before* retained bytes.
+            // A retained reset/set still wins. Never append escape sequences to an
+            // unfinished live UTF-8/CSI tail or inject them into the PTY/AI output.
+            let mut replay = Vec::with_capacity(buf.len() - start + 16);
+            self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).prefix(&mut replay);
+            if self.is_alive() {
+                replay.extend_from_slice(&buf[start..]);
             } else {
-                trim_to_safe(&buf[start..])
-            };
+                replay.extend_from_slice(&trim_to_safe(&buf[start..]));
+            }
             if let Some(info) = self.exit_info() {
                 let _ = exit_tx.send(info);
             } else if self.is_alive() {
@@ -1436,6 +1446,7 @@ impl Session {
         if cut == 0 {
             return;
         }
+        self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).discard(&replay[..cut]);
         replay.drain(..cut);
         // 只在无人连接的回收路径缩容量，给随后的后台输出留一点空间，避免热路径反复分配。
         replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
@@ -1860,9 +1871,19 @@ fn preview_bytes(data: &[u8], max_chars: usize) -> String {
     out
 }
 
+/// Created under the sessions lock before PTY spawn. A failed spawn releases
+/// its reservation on every return path without holding the map during I/O.
+struct PendingSessionSlot<'a>(&'a AtomicUsize);
+impl Drop for PendingSessionSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct SessionManager {
     cfg: Config,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    creating: AtomicUsize,
     seq: AtomicU64,
 }
 
@@ -1875,6 +1896,7 @@ impl SessionManager {
         Arc::new(SessionManager {
             cfg,
             sessions: Mutex::new(HashMap::new()),
+            creating: AtomicUsize::new(0),
             seq: AtomicU64::new(0),
         })
     }
@@ -1905,59 +1927,37 @@ impl SessionManager {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<Session>, String> {
-        // 容量检查与「腾名额」放在同一个临界区里。
-        //
-        // 名额满了的时候，优先回收**没有任何客户端连接**的孤儿会话
-        // （前端异常断开、页面刷新、重启标签页没删旧会话等都会留下这种残留）。
-        // 否则几次误操作就能占满 max_sessions，整个应用彻底不可用，
-        // 而用户只能去重启服务。
-        let evicted = {
+        // A disconnected shell/TUI is still the user's running job. At quota only
+        // reclaim an exited, detached session; reconnecting and newly-created
+        // sessions get the same protection as a currently attached tab.
+        let (exited, slot) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= self.cfg.max_sessions {
-                // 最老的孤儿会话优先淘汰。
-                // 注意方向：`created.elapsed()` 是「已经过去多久」，
-                // 越老的会话这个值越大，所以要取 max 才是最老的那个
-                // （用 min 会淘汰掉刚建的那个，用户反而丢不掉真正没人要的残留）。
-                let victim = guard
-                    .iter()
-                    .filter(|(_, s)| s.client_count() == 0)
-                    .max_by_key(|(_, s)| s.created.elapsed())
-                    .map(|(id, _)| id.clone());
-                match victim {
-                    Some(id) => guard.remove(&id),
-                    None => return Err(limit_error(self.cfg.max_sessions)),
-                }
+            let full = guard.len().saturating_add(self.creating.load(Ordering::Relaxed))
+                >= self.cfg.max_sessions;
+            let exited = if full {
+                let id = guard.iter()
+                    .find(|(_, s)| !s.is_alive() && s.client_count() == 0)
+                    .map(|(id, _)| id.clone())
+                    .ok_or_else(|| limit_error(self.cfg.max_sessions))?;
+                guard.remove(&id)
             } else {
                 None
-            }
+            };
+            // Reserve *before* spawning, not afterwards: rejected concurrent
+            // requests must not start a PTY or run its startup command.
+            self.creating.fetch_add(1, Ordering::Relaxed);
+            (exited, PendingSessionSlot(&self.creating))
         };
-        if let Some(s) = evicted {
-            crate::log_warn!(
-                "会话数已达上限（{} 个），回收无人连接的会话 {}",
-                self.cfg.max_sessions,
-                s.id
-            );
+        if let Some(s) = exited {
             s.kill();
         }
 
         let id = self.next_id();
         let session = Session::spawn(&self.cfg, id.clone(), cols, rows, startup)?;
-        // 权威判断：创建 PTY 需要时间，这期间可能有别的请求把名额占满，
-        // 所以「检查 + 插入」必须在同一个临界区里，否则并发下会突破上限。
         {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= self.cfg.max_sessions {
-                drop(guard);
-                // 名额没了：刚创建的进程不能留着白占资源
-                session.kill();
-                crate::log_warn!(
-                    "会话数已达上限（{} 个），拒绝创建新会话 {}",
-                    self.cfg.max_sessions,
-                    id
-                );
-                return Err(limit_error(self.cfg.max_sessions));
-            }
             guard.insert(id.clone(), session.clone());
+            drop(slot);
         }
         crate::log_info!(
             "会话已创建：{} (pid={}, shell={}, {}x{})",
@@ -2049,9 +2049,8 @@ impl SessionManager {
     /// 清理已退出且没有客户端连接的会话。
     ///
     /// **不按时间杀会话**：`idle_minutes = 0` 表示永不回收，用户可以把终端连开几天。
-    /// 只有程序自己退出、且没有页面还挂着它时才会被清掉（避免残留死会话）。
-    /// 容量达到上限时，会先回收没有任何客户端连接的孤儿会话（见 `create`），
-    /// 实在腾不出名额才拒绝新建，由前端提示用户关标签页。
+    /// 程序已退出且无人连接，或建立后超过宽限期仍从未连接，才会自动清理。
+    /// 满额本身绝不会导致仍在运行的会话被挤掉。
     pub fn reap(&self) {
         // 收集要回收的会话，**释放会话表锁之后再 kill**：
         // kill() 现在要扫 /proc 清整棵进程树（几毫秒），
@@ -2650,6 +2649,89 @@ fn detect_locale() -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn full_quota_protects_unattached_and_detached_running_jobs() {
+        struct Cleanup(Arc<SessionManager>);
+        impl Drop for Cleanup { fn drop(&mut self) { self.0.kill_all(); } }
+        let mgr = SessionManager::new(Config {
+            shell: "/bin/cat".into(), cwd: "/tmp".into(), max_sessions: 1,
+            ..Config::default()
+        });
+        let _cleanup = Cleanup(mgr.clone());
+        let job = mgr.create(None, 80, 24).unwrap();
+        assert_eq!(mgr.create(None, 80, 24).err(), Some(limit_error(1)));
+        let attached = job.attach();
+        job.detach(attached.cid);
+        mgr.reap();
+        assert_eq!(mgr.create(None, 80, 24).err(), Some(limit_error(1)));
+        assert!(Arc::ptr_eq(&job, &mgr.get(&job.id).unwrap()));
+        assert!(job.is_alive());
+        assert!(mgr.kill(&job.id));
+        assert!(mgr.create(None, 80, 24).is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_quota_reuses_a_dead_detached_slot() {
+        let mgr = SessionManager::new(Config {
+            shell: "/bin/true".into(), cwd: "/tmp".into(), max_sessions: 1,
+            ..Config::default()
+        });
+        let old = mgr.create(None, 80, 24).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old.is_alive() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("fixture did not exit");
+        let replacement = mgr.create(None, 80, 24).unwrap();
+        assert_ne!(replacement.id, old.id);
+        assert!(mgr.get(&old.id).is_none());
+        mgr.kill_all();
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_reserve_the_last_slot_before_spawning() {
+        struct Cleanup(Arc<SessionManager>);
+        impl Drop for Cleanup { fn drop(&mut self) { self.0.kill_all(); } }
+        const COUNT: usize = 8;
+        let mgr = SessionManager::new(Config {
+            shell: "/bin/cat".into(), cwd: "/tmp".into(), max_sessions: 1,
+            ..Config::default()
+        });
+        let _cleanup = Cleanup(mgr.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(COUNT));
+        let requests: Vec<_> = (0..COUNT).map(|_| {
+            let mgr = mgr.clone();
+            let barrier = barrier.clone();
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                mgr.create(None, 80, 24)
+            })
+        }).collect();
+        let mut accepted = 0;
+        for request in requests {
+            match request.await.unwrap() {
+                Ok(_) => accepted += 1,
+                Err(e) => assert_eq!(e, limit_error(1)),
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(mgr.seq.load(Ordering::Relaxed), 1, "only one request reached spawn");
+        assert_eq!(mgr.creating.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_spawn_releases_reserved_slot() {
+        let mgr = SessionManager::new(Config {
+            shell: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(), cwd: "/tmp".into(),
+            max_sessions: 1, ..Config::default()
+        });
+        for _ in 0..2 {
+            let error = mgr.create(None, 80, 24).err().expect("fixture must fail");
+            assert_ne!(error, limit_error(1));
+        }
+        assert_eq!(mgr.creating.load(Ordering::Relaxed), 0);
+    }
+
     // AI-ONLY-BEGIN test-agent-foreground
     #[cfg(feature = "ai")]
     #[tokio::test]
@@ -2802,6 +2884,48 @@ mod tests {
         assert!(!attached.alt_screen && !attached.need_alt_enter);
         session.detach(attached.cid);
         session.kill();
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_discarded_mouse_modes_before_retained_resets() {
+        struct Cleanup(Arc<Session>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { self.0.kill(); }
+        }
+        let cfg = Config { shell: "/bin/cat".into(), cwd: "/tmp".into(), ..Config::default() };
+        let session = Session::spawn(&cfg, format!("s-test-wheel-{}", std::process::id()), 80, 24, None).unwrap();
+        let _cleanup = Cleanup(session.clone());
+        let push = |data: &[u8]| session.push_output(Arc::new(data.to_vec()));
+        push(b"\x1b[?1000;1006h");
+        // No per-read 1 MiB memmove: after crossing cap+slack, return to cap,
+        // then retain the next PTY chunk without moving the truncation boundary.
+        let data = vec![b'x'; READ_BUF];
+        for _ in 0..((REPLAY_CAP + REPLAY_TRIM_SLACK) / READ_BUF) {
+            push(&data);
+        }
+        assert_eq!(session.replay_len(), REPLAY_CAP);
+        push(b"tail");
+        assert_eq!(session.replay_len(), REPLAY_CAP + 4);
+        let initial = session.attach();
+        assert!(initial.replay.starts_with(b"\x1b[?1000h\x1b[?1006hxxx"));
+        assert!(initial.replay.ends_with(b"tail"));
+        session.detach(initial.cid);
+
+        // A mode change *inside* the retained suffix must still win. The backend
+        // must never append the reconstruction after an incomplete live CSI.
+        let suffix = b"\x1b[?1000l\x1b[31";
+        push(suffix);
+        session.trim_replay(suffix.len());
+        let snapshot = session.attach();
+        assert_eq!(snapshot.replay, [b"\x1b[?1000h\x1b[?1006h".as_slice(), suffix].concat());
+        session.detach(snapshot.cid);
+        push(b"m");
+        session.trim_replay(1);
+        let snapshot = session.attach();
+        // Trimming through an already replayed disable must not resurrect tracking.
+        assert!(snapshot.replay.starts_with(b"\x1b[?1006h"));
+        assert!(!snapshot.replay.windows(6).any(|w| w == b"?1000h"));
+        session.detach(snapshot.cid);
     }
 
     #[tokio::test]

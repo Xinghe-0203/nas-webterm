@@ -15,6 +15,7 @@ mod ai;
 mod config;
 mod log;
 mod proto;
+mod replay_mouse;
 mod session;
 mod web;
 

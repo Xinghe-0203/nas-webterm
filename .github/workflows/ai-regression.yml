@@ -48,3 +48,20 @@ jobs:
           test -x "$CHROME_BIN"
           node tools/verify-agent-panel-fixture.mjs
           bash tools/verify-local-reliability.sh
+      - name: Touchscreen controls and iframe clipboard through real PTY (both editions)
+        run: |
+          set -euo pipefail
+          export CHROME_BIN="$(command -v google-chrome)"
+          python3 -m venv "$RUNNER_TEMP/touch-test-venv"
+          "$RUNNER_TEMP/touch-test-venv/bin/pip" install --disable-pip-version-check playwright==1.62.0
+          # Test each edition with its own Rust feature set and production bundle.
+          for edition in plain ai; do
+            if [[ "$edition" = plain ]]; then
+              cargo build --locked --manifest-path rust/Cargo.toml --no-default-features
+            else
+              cargo build --locked --manifest-path rust/Cargo.toml
+            fi
+            npm --prefix web run build -- --mode "$edition" --outDir "$RUNNER_TEMP/touch-ui-$edition"
+            WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-mobile-keys.py
+            WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-clipboard-iframe.py
+          done

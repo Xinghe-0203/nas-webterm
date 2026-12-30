@@ -44,11 +44,56 @@ def shell(case):
     # All effects are confined to the temporary working directory. The computed
     # output is deliberately absent from both user text and the command string.
     if case == "native-interrupt":
-        return "printf x >> native-interrupt.count; sleep 1; printf x >> native-interrupt.late"
+        return "python3 native-interrupt.py; printf x >> native-interrupt.late"
     if case == "native-python":
         return """printf 'x' >> native-python.count; python3 -c 'print("probe=" + str(6 * 7))'"""
     return ("printf 'x' >> " + case + ".count; printf 'probe=%d\\n' \"$((6*7))\""
             + ("; false" if case == "native-nonzero" else ""))
+
+
+def interrupt_fixture(home):
+    # Readiness comes from the actual foreground process, not an earlier Bash
+    # builtin. No race with a short sleep naturally finishing under CI load.
+    (home / "native-interrupt.py").write_text("""
+import os
+from pathlib import Path
+import signal
+import time
+
+def interrupted(signum, frame):
+    Path("native-interrupt.signal").write_text("SIGINT")
+    # Preserve a real signal exit status so interactive Bash discards the
+    # remaining semicolon-separated command, just as with a manual Ctrl+C.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+
+signal.signal(signal.SIGINT, interrupted)
+assert os.tcgetpgrp(0) == os.getpgrp()
+with Path("native-interrupt.count").open("a") as f:
+    f.write("x")
+Path("native-interrupt.ready").touch()
+# A lost cancellation must fail the test, not hang the suite indefinitely.
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    time.sleep(.05)
+Path("native-interrupt.child-late").touch()
+""")
+    # The backend appends this fixture hook after its normal prompt marker.
+    # A fresh Bash prompt proves the cancelled child exited and that the whole
+    # command line finished, including the decision not to execute its tail.
+    (home / ".bashrc").write_text(
+        "PROMPT_COMMAND='if [ -e native-interrupt.ready ]; then "
+        "printf x > native-interrupt.prompt; fi'\n"
+    )
+
+
+def wait_for_file(path, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(.01)
+    return path.exists()
 
 
 def dsml(case):
@@ -218,6 +263,8 @@ def run_case(port, provider, case, home):
               "connectivity test unexpectedly enabled tools or changed its protocol-specific budget")
         check(api(port, "/ai/config")["data"] == saved, "unsaved test mutated saved settings")
         return
+    if case == "native-interrupt":
+        interrupt_fixture(home)
     sid = api(port, "/sessions", {})["data"]["id"]
     c = None
     try:
@@ -254,13 +301,11 @@ def run_case(port, provider, case, home):
                     if case == "resume-once" and resumed:
                         break  # continue on the newly opened event stream
                 if case == "native-interrupt" and frame["type"] == "exec":
-                    # Wait until the first segment really ran. A cancellation sent
-                    # before PTY dispatch would be a false positive.
-                    deadline = time.monotonic() + .75
-                    while not counter.exists() and time.monotonic() < deadline:
-                        time.sleep(.01)
-                    check(counter.exists(), "command never entered PTY before cancel")
-                    api(port, "/ai/agent/decide", {**ident, "decision": "stop"})
+                    check(wait_for_file(home / "native-interrupt.ready"),
+                          "foreground process did not enter PTY before cancel")
+                    check(counter.read_text() == "x", "incorrect dispatch count before cancel")
+                    cancelled = api(port, "/ai/agent/decide", {**ident, "decision": "stop"})
+                    check(cancelled["data"]["cancelled"], "cancel request was not acknowledged")
                 if frame["type"] == "done":
                     done = True
                     break
@@ -289,9 +334,16 @@ def run_case(port, provider, case, home):
                 check(shell(case) in md, "display-only shell example disappeared")
         elif case == "native-interrupt":
             check(kinds.count("exec") == 1 and "observed" not in kinds, "cancelled command reported a finished result")
-            time.sleep(1.1)
-            check(counter.read_text() == "x" and not (home / "native-interrupt.late").exists(),
-                  "interrupted process continued after stop")
+            check(wait_for_file(home / "native-interrupt.signal"),
+                  "foreground process never received SIGINT")
+            check(wait_for_file(home / "native-interrupt.prompt"),
+                  "foreground process did not return control to Bash")
+            check((home / "native-interrupt.signal").read_text() == "SIGINT",
+                  "stop did not deliver the expected signal")
+            check(counter.read_text() == "x"
+                  and not (home / "native-interrupt.child-late").exists()
+                  and not (home / "native-interrupt.late").exists(),
+                  "interrupted process or remaining shell command continued after stop")
         else:
             check(kinds.count("command") == kinds.count("exec") == kinds.count("observed") == 1,
                   f"not exactly one execution/observation: {kinds}")
@@ -335,6 +387,8 @@ def run_case(port, provider, case, home):
         if c:
             c.close()
         api(port, "/sessions/" + sid, method="DELETE")
+        if case == "native-interrupt":
+            (home / ".bashrc").unlink()
 
 
 def main():

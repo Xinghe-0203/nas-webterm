@@ -6,7 +6,8 @@ import { verifyProviderForm } from './provider-form.browser';
 (async () => {
   const root = document.body.appendChild(document.createElement('section'));
   const panel = new AiPanel(root);
-  const runner = new AgentRunner({ panel, base: '/', getSid: () => 'fixture-sid' });
+  let activeSid = 'fixture-sid';
+  const runner = new AgentRunner({ panel, base: '/', getSid: () => activeSid });
   const assert = (ok: unknown, msg: string) => { if (!ok) throw new Error(msg); };
   const tick = () => new Promise<void>(r => setTimeout(r, 0));
   const wait = async (ok: () => boolean) => {
@@ -24,16 +25,41 @@ import { verifyProviderForm } from './provider-form.browser';
     if (String(url).endsWith('/decide')) {
       approvals++;
       const payload = JSON.parse(String(opts?.body));
-      assert(payload.runId === 'r' && payload.step === 1 && payload.decision === 'run', 'approval ownership');
+      assert(payload.runId === 'r' && payload.step === 1 && payload.decision === 'run' && payload.command === 'printf edited', 'approval ownership');
       return new Promise<Response>(resolve => { ack = resolve; });
     }
     seq = 0;
     return new Response(new ReadableStream({start(c){stream=c;}}), {headers:{'x-run-id':'r','Content-Type':'text/event-stream'}});
   };
-  const current = runner.run('fixture');
+  let current!: Promise<void>;
+  panel.bindComposer(text => { current = runner.run(text); }, () => runner.stop());
+  panel.setReady(true);
+  const input = selector('.ai-input') as HTMLTextAreaElement;
+  const send = selector('.ai-send') as HTMLButtonElement;
+  input.value = 'fixture draft'; activeSid = '';
+  send.click(); await current;
+  assert(input.value === 'fixture draft' && !runner.isBusy, 'missing PTY erased unsent draft');
+  activeSid = 'fixture-sid';
+  send.click();
+  assert(input.value === '', 'accepted live draft not cleared');
   emit('command', {runId:'r',command:'printf original',auto:false,needsApproval:true});
   await wait(() => cardState() === 'pending');
-  (selector('.ai-step-actions button') as HTMLButtonElement).click();
+  const card = selector('.ai-step')!;
+  const action = (label: string) => [...card.querySelectorAll<HTMLButtonElement>('button')]
+    .find(button => button.textContent === label)!;
+  // This is one shared panel above two different terminal tabs. Neither
+  // a normal click nor an edit started on A may approve while B is active.
+  activeSid = 'other-terminal';
+  action('执行').click();
+  await tick();
+  assert(approvals === 0 && cardState() === 'pending', 'wrong terminal tab approved a command');
+  assert(root.textContent?.includes('切回'), 'wrong terminal warning missing');
+  activeSid = 'fixture-sid'; action('编辑').click();
+  (selector('.ai-step-editor') as HTMLTextAreaElement).value = 'printf edited';
+  activeSid = 'other-terminal'; action('保存并执行').click();
+  await tick();
+  assert(approvals === 0 && cardState() === 'pending', 'edited approval lost its terminal binding');
+  activeSid = 'fixture-sid'; action('保存并执行').click();
   await wait(() => approvals === 1);
   assert(cardState() === 'submitting', 'button click cannot claim terminal execution');
   emit('exec',{command:'printf canonical'}); await wait(() => cardState() === 'running');

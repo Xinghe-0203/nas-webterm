@@ -27,6 +27,8 @@ node --test tools/verify-agent-stream.mjs tools/verify-tool-filter.mjs
 CHROME_BIN=chromium node tools/verify-agent-panel-fixture.mjs
 ```
 
+停止命令的回归先确认实际前台子进程已进入 PTY 并安装信号处理，再发送 Stop，要求真实 SIGINT、Bash 重新提示及后续命令未执行，避免旧测试短 sleep 的自然结束竞争。Stop 是 Ctrl+C 请求，不保证忽略 SIGINT 的程序退出。
+
 协议检查通过回环模拟接口、真实 Rust 服务、SSE、用户审批和独立 Bash PTY，分别覆盖 Chat Completions 和 Anthropic Messages 的原生工具事件及多轮回执。原生工具参数、调用 ID、退出状态和结果必须匹配；DeepSeek 的完整特殊文本封装可作为待审批提案，不完整或混杂的封装不会执行。普通代码块只作为文本展示；停止、跳过、网络重连或重复提案不应产生未授权的 PTY 写入。Anthropic 模式仅接受原生 `tool_use`，不执行正文中的伪工具标签。此测试的 fixture 不使用实际 API 账号或真实 NAS。CI 从提交中重跑这些检查，不承担打包或发布职责。
 
 ## Pi / OpenCode 真实终端界面
@@ -49,6 +51,28 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 检查启动画面、中文输入、长回复、出流时切换标签、全屏界面内滚轮上下翻阅、调整窗口、关掉网页后接回同一会话、退出 TUI 回到 shell，以及 Ctrl+C。全屏 Pi 和 OpenCode 的鼠标与滚动由 TUI 自己接管，与普通 shell 的滚屏历史是两回事。生产包曾在 OpenCode 查询终端模式（DECRQM）时触发 xterm.js 解析异常，表现为程序还在运行但网页画面不再更新。构建目标保留 ES2021 语法以避开该问题；日常回归脚本也会对生产包验证这组查询。参见 [xterm.js #5800](https://github.com/xtermjs/xterm.js/issues/5800)。
 
 如果 NAS 上提示 `command not found`，先在 Web 终端里执行 `command -v pi` / `command -v opencode`。FPK 终端一般使用服务账号（通常是 root）及其 PATH，和个人 SSH / nvm 环境可能不同。必要时使用确切的可执行文件路径或明确设置该 shell 环境；不要把个人账号的凭据复制给服务账号。
+
+## 滚轮、剪贴板与触屏回归（本分支）
+
+备用屏下，xterm.js 不应在无滚轮鼠标协议时偷偷合成方向键；有协议时保留 TUI 的原生鼠标报告。Codex 内联模式使用正常回滚区，适用于希望沿历史滚动的场景。重连需要在截断回放前恢复丢失的鼠标跟踪／编码设置，再播放实际保留输出；后续指令仍然可以重置模式。
+
+浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局；真实手机输入法及 fnOS 网关仍需单独验收。
+
+```bash
+# 已构建普通版或 AI 版前端和对应 Rust 二进制；Playwright 使用已有 Chromium。
+CHROME_BIN=chromium WT_UI="$PWD/app/ui" python3 tools/verify-mobile-keys.py
+CHROME_BIN=chromium WT_UI="$PWD/app/ui" python3 tools/verify-clipboard-iframe.py
+```
+
+另可对已安装的真实 Codex CLI 执行独立的回环 Responses 流测试（不使用账号、真实 API 或工具调用），核对 UI 启动参数以及 85 行回复滚到首行、再回到底部。
+
+```bash
+CODEX_CLI="$(command -v codex)" CHROME_BIN=chromium \
+WT_BIN="$PWD/rust/target/debug/nas-webterm" WT_UI="$PWD/app/ui" \
+python3 tools/verify-codex-scroll.py
+```
+
+对支持鼠标的备用屏，`verify-reconnect-browser.mjs --wheel-fixture 1` 还会用超过回放上限的真实 PTY 输出，确认重连后上下滚轮都到达原前台程序。
 
 ## 安装包校验
 

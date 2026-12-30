@@ -10,13 +10,14 @@
  *
  * 用法：
  *   node tools/verify-reconnect-browser.mjs --url http://127.0.0.1:18086/app/nas-webterm/ \
- *     [--cmd "自选 TUI 命令" | --alt 1047] [--settle 1200] [--screenshot /tmp/reconnect-tui.png]
+ *     [--cmd "自选 TUI 命令" | --alt 1047 | --wheel-fixture 1] [--settle 1200] [--screenshot /tmp/reconnect-tui.png]
  */
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Deterministic fallback that redraws the alternate screen without any installed TUI/LLM.
 const fixture = String.raw`printf '\033[?1049h'; for n in $(seq 1 90); do printf '\033[H\033[2J'; for row in $(seq 1 18); do printf 'WEBTERM-FIXTURE row %02d frame %03d - stable text after page reconnect\n' "$row" "$n"; done; sleep 1; done; printf '\033[?1049l'`;
@@ -32,9 +33,18 @@ if (!['1047', '1049'].includes(args.alt)) {
   process.exit(2);
 }
 const fixtureCommand = fixture.replaceAll('1049', args.alt);
-const cmd = args.cmd ?? fixtureCommand;
+const wheelFixture = args['wheel-fixture'] === '1';
+if (wheelFixture && args.cmd !== undefined) throw new Error('--cmd 不能和 --wheel-fixture 混用');
 const BASE = (args.url || 'http://127.0.0.1:18086/app/nas-webterm/').replace(/\/+$/, '');
 const HTTP = BASE.replace(/^ws/, 'http');
+// This mode deliberately drives a local throwaway PTY. Never inject the fixture into a remote NAS.
+if (wheelFixture && !['127.0.0.1', '[::1]', 'localhost'].includes(new URL(HTTP).hostname))
+  throw new Error('--wheel-fixture 仅用于本机的隔离测试服务');
+const fixturePath = fileURLToPath(new URL('./fixture-replay-wheel.py', import.meta.url));
+const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const cmd = wheelFixture
+  ? `python3 -I ${shellQuote(fixturePath)} ${args.alt}`
+  : args.cmd ?? fixtureCommand;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const checks = [];
@@ -166,6 +176,26 @@ async function newPage(port) {
 
     check('重连后实际画在 xterm 的备用屏幕',
       (await p2.cdp.eval("window.__webterm__.activeSession()?.term?.buffer.active.type")) === 'alternate');
+
+    if (wheelFixture) {
+      const mode = await p2.cdp.eval("window.__webterm__.activeSession()?.term?.modes.mouseTrackingMode");
+      check('4 MiB 回放被截断后仍恢复前台 TUI 的鼠标协议', mode === 'vt200', String(mode));
+      const point = await p2.cdp.eval(`(() => {
+        const box = window.__webterm__.activeSession().term.element.querySelector('.xterm-screen').getBoundingClientRect();
+        return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+      })()`);
+      for (const deltaY of [-160, 160]) {
+        await p2.cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaY, deltaX: 0 });
+        await sleep(300);
+      }
+      let both = false;
+      for (let i = 0; i < 25 && !both; i++) {
+        const visible = String(await p2.cdp.eval('window.__webterm__.activeBufferText()'));
+        both = visible.includes('PTY-WHEEL-UP') && visible.includes('PTY-WHEEL-DOWN');
+        if (!both) await sleep(150);
+      }
+      check('关页重连后真实 PTY 前台程序收到双向 SGR 滚轮报告', both);
+    }
 
     const csi = (after.match(/\x1b\[/g) || []).length;
     const done = (after.match(/\x1b\[[0-9;?]*[A-Za-z]/g) || []).length;

@@ -1,3 +1,5 @@
+import { ClipboardPanel, copyText } from './clipboard';
+import { TouchKeys } from './touch-keys';
 import { withRequestTimeout } from './requestTimeout';
 import { TerminalSession, type ConnState } from './terminal';
 import { AI_BRIDGE, createAiBridge } from './variant-bridge';
@@ -82,9 +84,11 @@ export class App {
   private ai: AiBridge = AI_BRIDGE;
   /** 状态栏临时提示的定时器 */
   private noticeTimer: number | null = null;
+  private clipboard = new ClipboardPanel(() => this.activeSession());
 
   private tabstrip = document.getElementById('tabstrip') as HTMLElement;
   private panes = document.getElementById('panes') as HTMLElement;
+  private touchKeys = new TouchKeys(this.panes);
   private connEl = document.getElementById('conn') as HTMLElement;
   private menuEl = document.getElementById('menu') as HTMLElement;
   private statEls = {
@@ -179,11 +183,6 @@ export class App {
     if (!note) return;
     const usable = !!(navigator.clipboard && navigator.clipboard.readText);
     (note as HTMLElement).hidden = usable;
-    const hint = document.getElementById('clipboard-hint');
-    if (!usable && hint) {
-      hint.textContent = 'HTTP 访问下请用 Ctrl+V 粘贴（Ctrl+Shift+V 需要 HTTPS）';
-      hint.hidden = false;
-    }
   }
 
   // ------------------------------------------------------------------ 布局
@@ -310,17 +309,16 @@ export class App {
   /**
    * 新建标签页前检查会话数是否已达上限，避免服务端拒绝后前端一直重连。
    *
-   * 注意别只数总数：服务端现在会优先回收「没有任何客户端连接」的残留会话
-   * （页面刷新、浏览器被关、重启标签页没删旧会话都会留下这种），
-   * 只有所有会话都还挂着客户端时，新会话才会真的被拒绝。
+   * 存活的断线会话也占名额，不能为了新建终端而结束旧任务；已退出且无人
+   * 连接的会话可由后端清理。并发创建、过期孤儿回收仍以服务端判定为准。
    */
   private async atSessionLimit(): Promise<boolean> {
     if (!this.maxSessions) return false;
     try {
       const list = await this.fetchSessions();
       if (list.length < this.maxSessions) return false;
-      const busy = list.filter((s) => Number(s?.clients ?? 0) > 0).length;
-      return busy >= this.maxSessions;
+      const occupied = list.filter((s) => s?.alive !== false || Number(s?.clients ?? 0) > 0).length;
+      return occupied >= this.maxSessions;
     } catch {
       return false;
     }
@@ -552,11 +550,14 @@ export class App {
         // 返回 false 表示「这次按键不该被吃掉」——让浏览器的原生粘贴照常发生。
         // 剪贴板 API 只在安全上下文（HTTPS / localhost）下存在，
         // HTTP 访问时返回 false，浏览器自己的粘贴就能用了。
-        if (!navigator.clipboard?.readText) return false;
+        if (!navigator.clipboard?.readText) {
+          this.clipboardNotice('请用 Ctrl+V、浏览器原生菜单或顶部「终端剪贴板」粘贴');
+          return false;
+        }
         void this.pasteFromClipboard();
         return true;
       },
-      onCopyRequest: () => this.copySelection(),
+      onCopyRequest: (openIfEmpty) => this.copySelection(openIfEmpty),
       onError: (message, code) => {
         this.dotElOf(id)?.classList.add('on');
         const idx = this.tabs.findIndex((t) => t.id === id);
@@ -707,6 +708,8 @@ export class App {
   }
 
   private updateConnIndicator(state: ConnState): void {
+    const session = this.tabs[this.activeIndex]?.session;
+    this.touchKeys.setTarget(state === 'online' && session && !session.isExited ? session : null, !!session);
     this.connEl.classList.remove('online', 'connecting', 'offline');
     let text = '未连接';
     if (state === 'online') {
@@ -1043,22 +1046,17 @@ export class App {
     }
   }
 
-  /** 复制当前终端里选中的文字；没有选中内容时返回 false（让快捷键落回浏览器）。 */
-  private copySelection(): boolean {
-    const tab = this.tabs[this.activeIndex];
-    const text = tab?.session.getSelection() ?? '';
-    if (!text) return false;
-    void this.copyText(text).then((ok) => {
-      if (!ok) {
-        const bar = document.getElementById('stat-session');
-        if (bar) {
-          bar.textContent = '复制失败：浏览器拒绝了剪贴板访问';
-          bar.classList.add('stat-warn');
-          window.setTimeout(() => {
-            bar.textContent = '';
-            bar.classList.remove('stat-warn');
-          }, 4000);
-        }
+  private copySelection(openIfEmpty = false): boolean {
+    const session = this.activeSession();
+    if (!session) return false;
+    const text = session.getSelection();
+    if (!text) {
+      if (openIfEmpty) this.clipboard.open('未选择文字。可在这里选取当前屏幕内容。');
+      return openIfEmpty;
+    }
+    void copyText(text).then(ok => {
+      if (session === this.activeSession()) {
+        this.clipboardNotice(ok ? '已复制终端选区' : '未能写入剪贴板，请点顶部「终端剪贴板」手动复制');
       }
     });
     return true;
@@ -1110,6 +1108,11 @@ export class App {
     this.addMenuItem('空白 Shell', '', () => {
       void this.newTab(null);
     });
+    // User-selected preset only: never rewrite what they typed or change an
+    // existing PTY. A missing CLI simply returns to the new shell's prompt.
+    this.addMenuItem('Codex（可滚动历史）', '需已安装 CLI', () => {
+      void this.newTab('codex --no-alt-screen');
+    });
     this.addMenuSeparator();
     if (this.ai.enabled) {
       this.addMenuItem('AI 助手', this.ai.isVisible() ? '已打开' : 'Ctrl+Alt+K', () => this.ai.toggle());
@@ -1129,108 +1132,36 @@ export class App {
     this.addMenuItem('重启会话', '重新申请 PTY', () => this.restartTab(index));
     this.addMenuItem('复制会话 ID', tab.session.sid ? '' : '尚未建立', () => {
       const sid = tab.session.sid;
-      if (sid) void this.copyText(sid);
+      if (sid) void copyText(sid);
     });
     this.addMenuSeparator();
     this.addMenuItem('关闭标签页（结束会话）', 'Ctrl+Shift+W', () => void this.closeTab(index), true);
     this.placeMenu(e.clientX, e.clientY);
   }
 
-  /**
-   * 复制文本到剪贴板。
-   *
-   * 浏览器只在**安全上下文**（HTTPS / localhost）下提供 navigator.clipboard；
-   * 通过 http://192.168.x.x 访问时 navigator.clipboard 整个不存在（fnOS 默认就是 HTTP），
-   * 只读 API 写不进去。但 document.execCommand('copy') 在任何环境下都还能用
-   * （Chrome 允许复制、只禁粘贴），所以用它兜底。
-   */
-  private async copyText(text: string): Promise<boolean> {
-    if (!text) return false;
-    // 1) 标准剪贴板 API（HTTPS / localhost）
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        /* 焦点/权限问题 → 继续降级 */
-      }
-    }
-    // 2) execCommand('copy')：把文本放进临时节点再选中复制
-    try {
-      const holder = document.createElement('textarea');
-      holder.value = text;
-      holder.setAttribute('readonly', '');
-      holder.style.position = 'fixed';
-      holder.style.top = '-1000px';
-      holder.style.opacity = '0';
-      document.body.appendChild(holder);
-      const previous = holder.style.display;
-      holder.style.display = '';
-      holder.select();
-      holder.setSelectionRange(0, text.length);
-      const ok = document.execCommand('copy');
-      holder.style.display = previous;
-      holder.remove();
-      if (ok) return true;
-    } catch {
-      /* 忽略 */
-    }
-    return false;
-  }
-
-  /**
-   * 把剪贴板内容粘进终端。
-   *
-   * 三级降级：
-   *   1. navigator.clipboard.readText() —— HTTPS / localhost 才可用；
-   *   2. document.execCommand('paste') —— 会触发 xterm 自己的 paste 处理器，
-   *      Firefox 与部分 WebView 允许；Chrome 在普通页面里禁掉；
-   *   3. 都不行就**明确告诉用户**改用 Ctrl+V（浏览器的原生粘贴，
-   *      走 textarea 的 paste 事件，不需要任何权限，HTTP 下照样能用）。
-   */
   private async pasteFromClipboard(): Promise<boolean> {
     this.pasteCallCount += 1;
-    // 1) 标准剪贴板 API（需要用户手势 + 安全上下文）
-    if (navigator.clipboard?.readText) {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          this.tabs[this.activeIndex]?.session.paste(text);
-          return true;
-        }
-      } catch {
-        /* 没有权限/不在安全上下文 → 继续降级 */
-      }
-    }
-    // 2) execCommand('paste')：由浏览器触发真实 paste 事件，xterm 会接管
+    // Clipboard permission prompts may outlive the originating tab or PTY.
+    const session = this.activeSession();
+    const sid = session?.sid;
+    const input = session?.textarea;
+    if (!session || !sid || session.connState !== 'online' || session.isExited) return false;
     try {
-      const textarea = this.activeTerminalTextarea();
-      textarea?.focus();
-      if (document.execCommand('paste')) return true;
+      const text = await navigator.clipboard.readText();
+      if (this.activeSession() !== session || session.sid !== sid || session.textarea !== input ||
+          session.isExited || session.connState !== 'online' || document.querySelector('dialog[open]')) return false;
+      if (text) session.paste(text);
+      return true;
     } catch {
-      /* 忽略 */
+      this.clipboardNotice('无法读取剪贴板，请用 Ctrl+V，或点顶部「终端剪贴板」手动粘贴');
+      return false;
     }
-    // 3) 都不行：提示改用 Ctrl+V（浏览器原生粘贴，不需要任何权限）
-    this.notifyClipboardUnavailable();
-    return false;
   }
 
-  /** 当前终端的隐藏输入框（浏览器原生粘贴靠它接收）。 */
-  private activeTerminalTextarea(): HTMLTextAreaElement | null {
-    const tab = this.tabs[this.activeIndex];
-    return (tab?.session.textarea ?? null) as HTMLTextAreaElement | null;
-  }
-
-  /**
-   * 剪贴板不可用提示。
-   *
-   * 用**独立元素**而不是状态栏的会话信息位——后者每秒都在刷新，
-   * 提示会被立刻冲掉。
-   */
-  private notifyClipboardUnavailable(): void {
+  private clipboardNotice(message: string): void {
     const hint = document.getElementById('clipboard-hint');
     if (!hint) return;
-    hint.textContent = 'HTTP 访问下请用 Ctrl+V 粘贴（Ctrl+Shift+V 需要 HTTPS）';
+    hint.textContent = message;
     hint.hidden = false;
     if (this.noticeTimer !== null) window.clearTimeout(this.noticeTimer);
     this.noticeTimer = window.setTimeout(() => {
