@@ -466,7 +466,11 @@ export class AgentRunner {
       this.filter = new ToolFilter();
       panel.endAssistant();
 
-      const { view, answer } = panel.addCommand(cmd, step, auto);
+      // The panel is shared across terminal tabs. A run remains bound to its
+      // original PTY even if another tab is now visible.
+      const targetSid = this.activeSid;
+      const { view, answer } = panel.addCommand(cmd, step, auto, () =>
+        !!targetSid && this.hooks.getSid() === targetSid);
       this.steps.set(step, view);
 
       if (auto) return;

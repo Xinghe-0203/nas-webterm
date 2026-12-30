@@ -94,6 +94,40 @@ export async function* terminalScrollChecks() {
     await drain();
     check('4 MiB 回放与实时输出相接时保留备用屏入口和完整 UTF-8',
       term.buffer.active.type === 'alternate' && session.bufferText().includes('已恢复'));
+    // These are real CDP wheel inputs on the rendered terminal. Observe both
+    // xterm input paths, not simulated app state: SGR uses onData and legacy
+    // reports can use onBinary. No PTY is attached to this isolated terminal.
+    const input: string[] = [];
+    term.onData(bytes => input.push(bytes));
+    term.onBinary(bytes => input.push(bytes));
+    yield wheel(-360);
+    yield wheel(360);
+    await render();
+    check('备用屏未订阅鼠标：双向滚动不注入方向键或其他输入',
+      input.length === 0);
+    check('没有应用滚动能力时显示内联启动提示', !!pane.querySelector('.term-wheel-hint'));
+    input.length = 0;
+    session.writeSystemLine('\x1b[?9h');
+    await drain();
+    yield wheel(-360);
+    await render();
+    check('X10 仅订阅点击，也不会把滚轮变成历史输入',
+      term.modes.mouseTrackingMode === 'x10' && input.length === 0);
+    input.length = 0;
+    session.writeSystemLine('\x1b[?9l');
+    await drain();
+    yield { ...wheel(-360), modifiers: 1 }; // CDP Alt
+    await render();
+    check('明确按住 Alt 的备用屏滚轮仍可发送方向键', input.join('') === '\x1b[A');
+    input.length = 0;
+    session.writeSystemLine('\x1b[?1000h\x1b[?1006h');
+    await drain();
+    yield wheel(-360);
+    yield wheel(360);
+    await render();
+    check('应用接管滚轮时保留 SGR 坐标和双向滚动报告',
+      input.length === 2 && /^\x1b\[<64;\d+;\d+M$/.test(input[0]) && /^\x1b\[<65;\d+;\d+M$/.test(input[1]));
+    session.writeSystemLine('\x1b[?1006l\x1b[?1000l');
     session.writeSystemLine('\x1b[?1049l');
     await drain();
     const normal = top();

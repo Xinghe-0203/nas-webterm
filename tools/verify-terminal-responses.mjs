@@ -144,10 +144,12 @@ print('DA1=' + d2.hex())
 print('OSC11_FRAG=' + d3.hex())
 print('DECRQM=' + d4.hex())
 `;
-  fs.writeFileSync('/tmp/term-query-test.py', py, 'utf8');
 
   const port = 9900 + Math.floor(Math.random() * 90);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-termresp-'));
+  // Both processes run in the same isolated test environment.
+  const queryScript = path.join(profile, 'query.py');
+  fs.writeFileSync(queryScript, py, { mode: 0o600 });
   const chrome = spawn(CHROME, [
     '--headless=new',
     '--no-sandbox',
@@ -213,7 +215,7 @@ print('DECRQM=' + d4.hex())
 
     // 4) 正常程序持续读取：应收到 OSC 10 / DA1 / 分片 OSC 11 的应答
     await cdp.eval('window.__webterm__.focusActive()');
-    await typeText(cdp, 'python3 /tmp/term-query-test.py');
+    await typeText(cdp, "python3 '" + queryScript.replaceAll("'", "'\\''") + "'");
     await sleep(5000);
     const afterNormal = await cdp.eval('window.__webterm__.activeBufferText()');
     check('正常程序收到 OSC 10 应答', /OSC10=[0-9a-f]*1b5d31303b7267623a/i.test(afterNormal),
@@ -224,12 +226,15 @@ print('DECRQM=' + d4.hex())
 
     // 5) vim 回归：正常启动/退出，不被应答路由卡住
     await cdp.eval('window.__webterm__.focusActive()');
-    await typeText(cdp, 'vim -u NONE -c q');
-    await sleep(1600);
-    const afterVim = await cdp.eval('window.__webterm__.activeBufferText()');
-    // 提示符因环境而异（NAS 上是 root@...#，开发机上是 user@host:~$），
-    // 这里只验证「vim 退出后 shell 提示符回来了」，不写死 root 前缀。
-    check('vim 正常启动并退出（回归）', /[A-Za-z0-9_.-]+@[^\n]*[#$]/.test(afterVim),
+    await typeText(cdp, `editor=$(command -v vim || command -v vim.tiny); "$editor" -Nu NONE -i NONE -c 'qa!'; printf 'WEBTERM_VIM_EXIT:%s\\n' "$?"`);
+    // A prompt alone also returns after "command not found"; require the real editor's exit status.
+    let afterVim = '';
+    for (let i = 0; i < 50; ++i) {
+      afterVim = await cdp.eval('window.__webterm__.activeBufferText()');
+      if (/WEBTERM_VIM_EXIT:\d+/.test(afterVim)) break;
+      await sleep(100);
+    }
+    check('vim 正常启动并退出（回归）', /WEBTERM_VIM_EXIT:0(?:\s|$)/.test(afterVim),
       JSON.stringify(afterVim.slice(-100)));
 
     const shotDir = args.screenshot || path.join(process.cwd(), 'docs', 'screenshots');

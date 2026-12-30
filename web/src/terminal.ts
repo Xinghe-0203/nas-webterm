@@ -1,4 +1,5 @@
 import { Terminal } from '@xterm/xterm';
+import { TerminalWheel } from './wheel';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -65,8 +66,8 @@ export interface TerminalSessionOpts {
   onError?: (message: string, code: string) => void;
   /** 右键粘贴（Windows Terminal 的默认行为）；返回 true 表示已处理 */
   onPasteRequest?: () => boolean;
-  /** Ctrl+Shift+C；返回 true 表示已处理（没有选中内容时返回 false） */
-  onCopyRequest?: () => boolean;
+  /** 有选区复制；Ctrl+Shift+C 无选区时允许打开手动复制面板。 */
+  onCopyRequest?: (openIfEmpty?: boolean) => boolean;
 }
 
 /** 容纳一次服务端完整回放（最大 4 MiB）及同时到达的实时输出。 */
@@ -195,6 +196,11 @@ export class TerminalSession {
     this.fontSizeValue = opts.fontSize ?? 14;
   }
 
+  /** DECCKM changes unmodified arrow/Home/End to SS3 in full-screen applications. */
+  get applicationCursorKeys(): boolean {
+    return this.term?.modes.applicationCursorKeysMode ?? false;
+  }
+
   get connState(): ConnState {
     return this.state;
   }
@@ -271,6 +277,7 @@ export class TerminalSession {
     );
 
     term.open(container);
+    term.loadAddon(new TerminalWheel());
     this.term = term;
     this.fitAddon = fitAddon;
 
@@ -295,14 +302,12 @@ export class TerminalSession {
       this.onVisible();
     }).catch(() => { /* 浏览器不支持 WebGL 时保留 DOM 渲染 */ });
 
-    // Ctrl+Shift+C / V：Windows Terminal 的复制粘贴快捷键，
-    // 但没有选中内容时要让浏览器自己处理（否则用户复制不了页面上的字）。
+    // Handle clipboard keys only in the terminal. Without a selection, ordinary
+    // Ctrl+C MUST still reach the foreground process as ETX.
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
-      // Ctrl+Shift+C：复制选中内容。终端焦点在这里，所以由这一层统一处理，
-      // 文档级的全局快捷键不要再管 C/V，否则一次按键会被处理两遍（粘贴两次）。
-      if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
-        if (this.opts.onCopyRequest?.()) {
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'c') {
+        if (this.opts.onCopyRequest?.(e.shiftKey)) {
           e.preventDefault();
           return false;
         }
@@ -338,19 +343,12 @@ export class TerminalSession {
     // 剪贴板 API 不可用时（HTTP 访问）**不能**吃掉右键菜单：
     // 浏览器的原生菜单里有「粘贴」，那是 HTTP 下唯一能粘贴的办法。
     term.element?.addEventListener('contextmenu', (e) => {
-      const selection = this.getSelection().trim();
-      const canUseApi = !!navigator.clipboard?.writeText;
-      if (!canUseApi) {
-        // 让浏览器弹出原生菜单（复制 / 粘贴）
-        return;
-      }
-      e.preventDefault();
-      if (selection) {
-        void navigator.clipboard.writeText(selection).catch(() => undefined);
-        this.clearSelection();
-        return;
-      }
-      this.opts.onPasteRequest?.();
+      if (this.getSelection()) {
+        // Keep whitespace and keep selection available if permission is denied.
+        if (this.opts.onCopyRequest?.()) e.preventDefault();
+      } else if (this.opts.onPasteRequest?.()) {
+        e.preventDefault();
+      } // HTTP/no read permission: browser's native context menu remains usable.
     });
 
     // xterm 会先同步触发 onKey，再触发对应的 onData。Shift+F3 等
@@ -833,6 +831,28 @@ export class TerminalSession {
    */
   get textarea(): HTMLTextAreaElement | null {
     return (this.term?.element?.querySelector('textarea') as HTMLTextAreaElement | null) ?? null;
+  }
+
+  /** Snapshot just the displayed rows; never reveal hidden scrollback by default. */
+  viewportText(): string {
+    if (!this.term) return '';
+    const buf = this.term.buffer.active;
+    const end = Math.min(buf.length, buf.viewportY + this.term.rows);
+    const cell = buf.getNullCell();
+    let text = '';
+    for (let i = buf.viewportY; i < end; i += 1) {
+      const line = buf.getLine(i);
+      if (!line) continue;
+      if (i > buf.viewportY && !line.isWrapped) text += '\n';
+      // Limit to *displayed* columns after a resize. Do not reveal ANSI-concealed cells.
+      let row = '';
+      for (let col = 0; col < this.term.cols && col < line.length; col++) {
+        const c = line.getCell(col, cell);
+        if (c && c.getWidth() > 0) row += c.isInvisible() ? ' '.repeat(c.getWidth()) : c.getChars() || ' ';
+      }
+      text += i + 1 < end && buf.getLine(i + 1)?.isWrapped ? row : row.trimEnd();
+    }
+    return text;
   }
 
   /** 当前可见区域的纯文本内容（供自动化验证使用）。 */

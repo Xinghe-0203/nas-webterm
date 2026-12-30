@@ -50,6 +50,27 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 
 如果 NAS 上提示 `command not found`，先在 Web 终端里执行 `command -v pi` / `command -v opencode`。FPK 终端一般使用服务账号（通常是 root）及其 PATH，和个人 SSH / nvm 环境可能不同。必要时使用确切的可执行文件路径或明确设置该 shell 环境；不要把个人账号的凭据复制给服务账号。
 
+## 滚轮、剪贴板与触屏回归（本分支）
+
+备用屏下，xterm.js 不应在无滚轮鼠标协议时偷偷合成方向键；有协议时保留 TUI 的原生鼠标报告。Codex 内联模式使用正常回滚区，适用于希望沿历史滚动的场景。重连需要在截断回放前恢复丢失的鼠标跟踪／编码设置，再播放实际保留输出；后续指令仍然可以重置模式。
+
+浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局；真实手机输入法及 fnOS 网关仍需单独验收。
+
+```bash
+# 已构建普通版或 AI 版前端和对应 Rust 二进制；Playwright 使用已有 Chromium。
+CHROME_BIN=chromium WT_UI="$PWD/app/ui" python3 tools/verify-mobile-keys.py
+```
+
+另可对已安装的真实 Codex CLI 执行独立的回环 Responses 流测试（不使用账号、真实 API 或工具调用），核对 UI 启动参数以及 85 行回复滚到首行、再回到底部。
+
+```bash
+CODEX_CLI="$(command -v codex)" CHROME_BIN=chromium \
+WT_BIN="$PWD/rust/target/debug/nas-webterm" WT_UI="$PWD/app/ui" \
+python3 tools/verify-codex-scroll.py
+```
+
+对支持鼠标的备用屏，`verify-reconnect-browser.mjs --wheel-fixture 1` 还会用超过回放上限的真实 PTY 输出，确认重连后上下滚轮都到达原前台程序。
+
 ## 安装包校验
 
 本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.3.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。

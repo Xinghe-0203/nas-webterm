@@ -543,6 +543,12 @@ export class AiPanel {
   }
 
   addUser(text: string): void {
+    // A click is not a submission: with no active PTY the runner rejects it.
+    // Clear only the accepted live draft, never a history render.
+    if (!this.restoring && this.input.value.trim() === text) {
+      this.input.value = '';
+      this.autoGrow();
+    }
     this.ensureThread();
     const el = document.createElement('article');
     el.className = 'ai-msg ai-msg-user';
@@ -589,7 +595,7 @@ export class AiPanel {
   }
 
   /** 新建一张命令卡片（可折叠）。 */
-  addCommand(cmd: PendingCommand, step: number, auto: boolean): StepResult {
+  addCommand(cmd: PendingCommand, step: number, auto: boolean, isTargetVisible = () => true): StepResult {
     this.ensureThread();
     this.endAssistant();
 
@@ -689,7 +695,19 @@ export class AiPanel {
       setState('submitting', '已提交', '等待服务端确认');
     };
 
+    // Checking when the card appears is not enough: the terminal underneath
+    // this floating panel may change while the approval or its editor is open.
+    const canRunHere = (): boolean => {
+      if (settled) return false;
+      if (isTargetVisible()) return true;
+      armed = false;
+      runBtn.textContent = '执行';
+      runBtn.classList.remove('armed');
+      stateEl.textContent = '请切回发起任务的终端标签页，再确认执行';
+      return false;
+    };
     runBtn.addEventListener('click', () => {
+      if (!canRunHere()) return;
       if (cmd.danger && !armed) {
         armed = true;
         runBtn.textContent = '再次确认执行';
@@ -725,6 +743,7 @@ export class AiPanel {
       actions.hidden = false;
     });
     saveBtn.addEventListener('click', () => {
+      if (!canRunHere()) return;
       const next = textarea.value.trim();
       if (!next) {
         textarea.focus();
@@ -870,8 +889,6 @@ export class AiPanel {
       this.onOpenSettings?.();
       return;
     }
-    this.input.value = '';
-    this.autoGrow();
     this.onSubmit?.(text);
   }
 

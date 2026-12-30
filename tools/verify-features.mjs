@@ -143,15 +143,19 @@ async function api(path, init) {
 
   // ---------------------------------------------------------------- C 粘贴
   const p = await openSession();
-  await sleep(600);
-  p.send('cat > /tmp/feature-paste.txt\n');
-  await sleep(600);
-  // 模拟括号粘贴：ESC [ 200~ ... ESC [ 201~
-  p.ws.send(frame(C_INPUT, Buffer.from('[200~pasted-text-123[201~\n')));
-  await sleep(900);
-  p.send('cat /tmp/feature-paste.txt\n');
-  await sleep(1000);
-  check('C1 括号粘贴内容送达程序', p.out.includes('pasted-text-123'), JSON.stringify(p.out.slice(-80)));
+  // Compare what a foreground program actually READ, not the PTY's line echo.
+  const payload = Buffer.from('\x1b[200~pasted-text-123\x1b[201~');
+  const reader = `import sys,termios,tty;old=termios.tcgetattr(0);tty.setraw(0);print("PASTE_"+"READY",flush=True);data=sys.stdin.buffer.read(${payload.length});termios.tcsetattr(0,termios.TCSANOW,old);print("PASTE_"+"HEX="+data.hex(),flush=True)`;
+  p.send(`python3 -c '${reader}'\n`);
+  const waitForOutput = async (token) => {
+    const deadline = Date.now() + 5000;
+    while (!p.out.includes(token) && Date.now() < deadline) await sleep(50);
+    return p.out.includes(token);
+  };
+  const ready = await waitForOutput('PASTE_READY');
+  if (ready) p.ws.send(frame(C_INPUT, payload));
+  check('C1 前台程序读到完整括号粘贴字节', ready && await waitForOutput('PASTE_HEX=' + payload.toString('hex')),
+    JSON.stringify(p.out.slice(-130)));
   await destroy(p);
 
   // ------------------------------------------------------------ D 中文宽度

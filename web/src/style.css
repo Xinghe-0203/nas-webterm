@@ -489,6 +489,21 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   line-height: 1.7;
 }
 
+/* Read-only, per-pane hint. Never intercept a selection or a TUI click. */
+.term-wheel-hint {
+  position: absolute;
+  z-index: 2;
+  inset: 8px 12px auto auto;
+  max-width: min(30rem, calc(100% - 24px));
+  padding: 8px 12px;
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--glass-line-strong);
+  border-radius: 8px;
+  font-size: 12px;
+  pointer-events: none;
+}
+
 .pane .xterm .xterm-viewport {
   /* xterm 6 由 scrollable-element 接管滚动，不再在空占位层上画第二条滚动条。 */
   overflow: hidden;
@@ -785,7 +800,7 @@ kbd {
   .conn { padding-right: 8px; }
   .modal-card { padding: 16px; }
   .shortcut-grid { grid-template-columns: minmax(95px, 40%) 1fr; gap: 12px; }
-  body .clip-hint { position: fixed; bottom: calc(var(--status-h) + var(--terminal-overlay-bottom, 48px)); max-width: 94vw; background: var(--surface); padding: 8px; white-space: normal; }
+  body .clip-hint { position: absolute; bottom: calc(var(--status-h) + var(--touch-keys-height, 0px) + var(--terminal-overlay-bottom, 48px)); max-width: 94vw; background: var(--surface); padding: 8px; white-space: normal; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -827,3 +842,11 @@ kbd {
   text-overflow: ellipsis;
   max-width: 42%;
 }
+
+.clip-card { display: grid; gap: 8px; max-height: 82dvh; overflow: auto; }
+.clip-card .modal-head { margin: 0; }
+.clip-card textarea { width: 100%; min-height: 2.8em; padding: 8px; border: 1px solid var(--glass-line-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--fg); font: 14px/1.4 var(--font-mono); resize: vertical; user-select: text; }
+.clip-card small, #clip-note { color: var(--muted); }
+.clip-card > button { justify-self: start; }
+.clip-card label { font-weight: 600; }
+#clip-note { margin: 0; font-size: 13px; }

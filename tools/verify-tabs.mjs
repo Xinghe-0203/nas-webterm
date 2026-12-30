@@ -138,7 +138,27 @@ async function openPage(port) {
     if (!ready) throw new Error('Chromium 未就绪');
 
     const { cdp } = await openPage(port);
-    await sleep(Number(args.wait));
+    // A loaded target is not necessarily a connected PTY (slow first font / WebGL).
+    const deadline = Date.now() + Math.max(15_000, Number(args.wait));
+    while (Date.now() < deadline) {
+      if (await cdp.eval('Boolean(window.__webterm__?.activeSid && /[$#]/.test(window.__webterm__.activeBufferText()))')) break;
+      await sleep(100);
+    }
+
+    // Inspect the preset without launching an installed CLI on the machine.
+    const preset = await cdp.eval(`(() => {
+      const app = window.__webterm__, original = app.newTab;
+      let received;
+      app.newTab = command => { received = command; };
+      try {
+        document.querySelector('#newtab-menu').click();
+        document.querySelectorAll('#menu button').forEach(button => {
+          if (button.textContent.includes('Codex（可滚动历史）')) button.click();
+        });
+        return received;
+      } finally { app.newTab = original; }
+    })()`);
+    check('Codex 菜单仅显式选择后请求可滚动历史模式', preset === 'codex --no-alt-screen');
 
     // 1) 初始状态
     const initial = JSON.parse(

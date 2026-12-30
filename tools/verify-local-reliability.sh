@@ -69,15 +69,40 @@ if [[ "$ready" -ne 1 ]]; then
     exit 1
 fi
 
+# Every browser case gets its own empty session table, on this script's disposable
+# loopback server only. Earlier cases may leave a shell/TUI or tabs open; otherwise
+# the next test will restore those tabs and accidentally type into a foreground app.
+reset_sessions() {
+    python3 - "$base" "$tag" <<'PY_RESET'
+import json, sys, urllib.request
+base, tag = sys.argv[1:]
+def request(path, method='GET'):
+    with urllib.request.urlopen(urllib.request.Request(base + path, method=method), timeout=5) as response:
+        return json.load(response)
+assert request('/api/healthz')['data']['app'] == tag, 'not the disposable test server'
+from urllib.parse import quote
+for session in request('/api/sessions')['data']:
+    request('/api/sessions/' + quote(session['id'], safe=''), 'DELETE')
+assert not request('/api/sessions')['data'], 'test session table was not cleared'
+PY_RESET
+}
+case_run() { reset_sessions; "$@"; }
+
+# Tabs, normal/alternate wheel routing and a fresh PTY after TAB close.
+case_run timeout 100s node tools/verify-tabs.mjs --url "$base/"
+# Verify both browser shortcuts and the explicit clipboard fallback.
+case_run timeout 90s node tools/verify-shortcuts.mjs --url "$base/"
+case_run timeout 90s node tools/verify-shortcuts.mjs --url "$base/" --without-clipboard-api 1
+
 # The production bundle must parse DEC/ANSI terminal mode queries before drawing.
-timeout 35s node tools/verify-vt.mjs --url "$base/" --screenshot "$LAB"
-timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/"
-timeout 25s node tools/verify-terminal-exit.mjs "$base/"
-timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
-timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
+case_run timeout 35s node tools/verify-vt.mjs --url "$base/" --screenshot "$LAB"
+case_run timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/" --wheel-fixture 1
+case_run timeout 25s node tools/verify-terminal-exit.mjs "$base/"
+case_run timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
+case_run timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 timeout 100s python3 tools/verify-agent-protocol.py "$BIN"
 
 web/node_modules/.bin/esbuild web/tests/agent-transport.test.ts \
     --bundle --platform=node --format=esm --outfile="$LAB/agent-transport.test.mjs"
 node --test "$LAB/agent-transport.test.mjs"
-timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai
+case_run timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai

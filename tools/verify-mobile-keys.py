@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Touch Chromium -> production UI -> WebSocket -> real PTY byte checks.
+Usage: WT_BIN=... WT_UI=... python3 tools/verify-mobile-keys.py
+Requires python3 with Playwright, Chromium, and a built local backend + UI.
+Isolated on loopback with an unprivileged raw-input fixture instead of a real shell.
+"""
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("WT_BIN", ROOT / "rust/target/debug/nas-webterm")).resolve()
+UI = Path(os.environ.get("WT_UI", ROOT / "app/ui")).resolve()
+RAW = """#!/usr/bin/python3
+import os, signal, termios, tty
+from pathlib import Path
+tty.setraw(0)
+signal.signal(signal.SIGINT, lambda _s, _f: Path('interrupted').touch())
+with Path('keys-' + str(os.getpid())).open('wb', buffering=0) as f:
+    os.write(1, b'\\x1b[?1hTOUCH READY')
+    while True:
+        b = os.read(0, 256)
+        if not b: break
+        f.write(b)
+        if b == b'#':
+            mode = termios.tcgetattr(0)
+            mode[3] |= termios.ISIG
+            termios.tcsetattr(0, termios.TCSANOW, mode)
+            Path('signals-ready').touch()
+        if b == b'!': os.write(1, b'\\x1b[?1l')
+"""
+
+
+def eventually(fn, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if fn():
+            return
+        time.sleep(.05)
+    raise AssertionError(message)
+
+
+def run(home, server, base):
+    def ready():
+        if server.poll() is not None:
+            raise RuntimeError('fixture server exited')
+        try:
+            with urlopen(base + 'api/healthz', timeout=.5) as r:
+                return r.status == 200
+        except OSError:
+            return False
+    eventually(ready, 'server ready')
+    with sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.environ.get('CHROME_BIN') or shutil.which('chromium'),
+                                    args=['--no-sandbox', '--disable-dev-shm-usage'])
+        page = browser.new_page(viewport={'width': 390, 'height': 740}, has_touch=True, is_mobile=True)
+        page.goto(base)
+        def wait_js(expression): eventually(lambda: page.evaluate(expression), expression)
+        wait_js("window.__webterm__?.activeSession()?.applicationCursorKeys === true")
+        f, = home.glob('keys-*')
+        b = lambda k: page.locator(f'[data-touch-key="{k}"]')
+        def tap(k): b(k).tap()
+        seen = b''
+        def received(seq):
+            nonlocal seen
+            seen += seq
+            eventually(lambda: f.read_bytes() == seen, f'expected exact PTY stream {seen!r}', 3)
+        def last_row_visible():
+            wait_js("""() => {
+              const screen = document.querySelector('.pane.active .xterm-screen').getBoundingClientRect();
+              const row = document.getElementById('touch-keys').getBoundingClientRect();
+              return row.width > 0 && screen.height > 0 && screen.bottom <= row.top + 1
+                && row.bottom <= innerHeight;
+            }""")
+        def check_hints():
+            # Keep the PTY itself unchanged: choose a VT buffer locally, then dispatch an actual wheel.
+            page.evaluate(r"""async () => {
+              const t=window.__webterm__.activeSession().term;
+              await new Promise(done => t.write('\x1b[?1049h\x1b[?1000l\x1b['+t.rows+';1HMOBILE LAST ROW',done));
+              const msg=document.querySelector('#clipboard-hint');msg.textContent="复制：请用剪贴板面板";msg.hidden=false;
+            }""")
+            box=page.locator('.pane.active .xterm-screen').bounding_box()
+            page.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
+            page.mouse.wheel(0,91)
+            page.locator('.term-wheel-hint').wait_for(state='visible',timeout=5000)
+            result=page.evaluate("""() => {
+               const t=window.__webterm__.activeSession().term;
+               const r=document.querySelector('.pane.active .xterm-screen').getBoundingClientRect();
+               const lastTop=r.bottom-r.height/t.rows;
+               const contacts=[...document.querySelectorAll('#clipboard-hint, .term-wheel-hint, #touch-keys,.statusbar')].map(e=>{
+                 const q=e.getBoundingClientRect();
+                 return [e.id||e.className,Math.round(q.top),Math.round(q.bottom),
+                   q.top<r.bottom-.25 && q.bottom>lastTop+.25 && q.left<r.right-.25 && q.right>r.left+.25];
+               });
+               return {width:innerWidth,height:innerHeight,rows:t.rows,lastTop:r.bottom-r.height/t.rows, contacts,
+                 painted:t.buffer.active.getLine(t.rows-1).translateToString(true).includes('MOBILE LAST ROW')};
+            }""")
+            print('layout', result, flush=True)
+            assert result['painted'] and not any(c[-1] for c in result['contacts']), result
+            page.evaluate(r"""async () => {
+               document.querySelector('#clipboard-hint').hidden=true;
+               const t=window.__webterm__.activeSession().term;
+               await new Promise(done=>t.write('\x1b[?1049l',done));
+            }""")
+        last_row_visible(); check_hints()
+        tap('Interrupt'); received(b'\x03')  # explicit interrupt, not copy
+        tap('Escape'); received(b'\x1b')
+        tap('Tab'); received(b'\t')
+        tap('Ctrl'); tap('d'); received(b'\x04')
+        assert b('Ctrl').get_attribute('aria-pressed') == 'false'
+        tap('Shift'); tap('Tab'); received(b'\x1b[Z')
+        tap('Shift'); tap('a'); received(b'A')
+        tap('Alt'); tap('b'); received(b'\x1bb')
+        tap('ArrowUp'); received(b'\x1bOA')  # server requested DECCKM
+        tap('Ctrl'); tap('Shift'); tap('ArrowLeft'); received(b'\x1b[1;6D')
+        tap('PageDown'); received(b'\x1b[6~')
+        tap('Keyboard')
+        assert page.locator('.pane.active .xterm-helper-textarea').evaluate("el=>document.activeElement===el")
+        page.keyboard.type('!')
+        received(b'!')
+        wait_js("!window.__webterm__.activeSession().applicationCursorKeys")
+        tap('ArrowUp'); received(b'\x1b[A')
+        # Inserting text via IME-style beforeinput, or a real hardware keyboard, works once.
+        tap('Shift'); page.keyboard.insert_text('g'); received(b'G')
+        tap('Ctrl'); page.keyboard.press('c'); received(b'\x03')
+        tap('Shift'); page.keyboard.insert_text('中文'); received('中文'.encode())
+        assert b('Shift').get_attribute('aria-pressed') == 'false'
+        # Simulate DOM paste, not physical clipboard access; even one ASCII letter must
+        # reach xterm as pasted text and must never consume an armed Ctrl shortcut.
+        tap('Ctrl')
+        page.locator('.pane.active .xterm-helper-textarea').evaluate('''el => {
+            const data = new DataTransfer(); data.setData('text/plain', 'd');
+            el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable:true}));
+        }''')
+        received(b'd')
+        assert b('Ctrl').get_attribute('aria-pressed') == 'false'
+        tap('Shift'); page.keyboard.press('Enter')
+        assert f.read_bytes() == seen, 'unsupported Shift+Enter must not submit a plain Enter'
+        page.keyboard.type('#')
+        received(b'#')
+        eventually(lambda: (home/'signals-ready').exists(), 'PTY in signal-generating mode')
+        tap('Interrupt')
+        eventually(lambda: (home/'interrupted').exists(), 'foreground process received real SIGINT')
+        page.set_viewport_size({'width': 740, 'height': 300})
+        tap('Ctrl'); last_row_visible(); check_hints()
+        # Switching PTYs must disarm, not send the stale Ctrl chord to a different session.
+        page.locator('#newtab').tap()
+        wait_js("window.__webterm__.tabCount===2 && window.__webterm__.activeSession().connState==='online'")
+        assert b('Ctrl').get_attribute('aria-pressed') == 'false'
+        last_row_visible()
+        assert f.read_bytes() == seen
+        browser.close()
+        print('PASS: real touch taps and single-shot chords, mode-aware navigation, real SIGINT, focus, text/paste, tab reset and last-row layout; PTY bytes:', seen.hex())
+
+
+if __name__ == '__main__':
+    if os.geteuid() == 0:
+        raise SystemExit('Use an unprivileged Linux test account.')
+    with tempfile.TemporaryDirectory(prefix='webterm-touch-') as d:
+        home = Path(d)
+        probe = home / 'test-shell'
+        probe.write_text(RAW, encoding='utf-8')
+        probe.chmod(0o700)
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        server = subprocess.Popen([str(BIN), '--host', '127.0.0.1', '--port', str(port), '--ui-dir', str(UI),
+            '--gateway-prefix', '/app/touch-test', '--app-name', 'touch-test', '--shell', str(probe),
+            '--cwd', str(home), '--require-admin', 'false'], env={'HOME': d, 'PATH': '/usr/bin:/bin', 'TMPDIR': d})
+        try:
+            run(home, server, f'http://127.0.0.1:{port}/app/touch-test/')
+        finally:
+            server.terminate()
+            try:
+                server.wait(5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
