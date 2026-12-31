@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from contextlib import contextmanager
+from terminal_intent_fixture import check_intent, DEFAULT
 from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
@@ -145,7 +147,7 @@ def check_startup_focus(browser, base):
         page.close()
 
 
-def run(home, server, base):
+def wait_for_server(server, base):
     def ready():
         if server.poll() is not None:
             raise RuntimeError('fixture server exited')
@@ -155,6 +157,9 @@ def run(home, server, base):
         except OSError:
             return False
     eventually(ready, 'server ready')
+
+
+def run(home, server, base):
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=os.environ.get('CHROME_BIN') or shutil.which('chromium'),
                                     args=['--no-sandbox', '--disable-dev-shm-usage'])
@@ -319,12 +324,18 @@ def run(home, server, base):
         assert strip.is_visible() and toggle.get_attribute('aria-expanded') == 'true'
         check_tab_identity(desktop)
         check_startup_focus(browser, base)
+        desktop.close()
+        # A separate isolated backend with a configured startup command checks
+        # first-list recovery and that UI gestures have one destination only.
+        with fixture(DEFAULT) as (other_home, _, other_base):
+            check_intent(browser, other_base, other_home, eventually)
         browser.close()
         print('PASS: desktop/mobile default, manual statusbar toggle, layout, rotation and reload')
         print('PASS: real touch taps and single-shot chords, mode-aware navigation, real SIGINT, focus, text/paste, tab reset and last-row layout; PTY bytes:', seen.hex())
 
 
-if __name__ == '__main__':
+@contextmanager
+def fixture(startup=''):
     if os.geteuid() == 0:
         raise SystemExit('Use an unprivileged Linux test account.')
     with tempfile.TemporaryDirectory(prefix='webterm-touch-') as d:
@@ -335,11 +346,13 @@ if __name__ == '__main__':
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             port = s.getsockname()[1]
+        base = f'http://127.0.0.1:{port}/app/touch-test/'
         server = subprocess.Popen([str(BIN), '--host', '127.0.0.1', '--port', str(port), '--ui-dir', str(UI),
             '--gateway-prefix', '/app/touch-test', '--app-name', 'touch-test', '--shell', str(probe),
-            '--cwd', str(home), '--require-admin', 'false'], env={'HOME': d, 'PATH': '/usr/bin:/bin', 'TMPDIR': d})
+            '--cwd', str(home), '--require-admin', 'false', '--startup-command', startup], env={'HOME': d, 'PATH': '/usr/bin:/bin', 'TMPDIR': d})
         try:
-            run(home, server, f'http://127.0.0.1:{port}/app/touch-test/')
+            wait_for_server(server, base)
+            yield home, server, base
         finally:
             server.terminate()
             try:
@@ -347,3 +360,8 @@ if __name__ == '__main__':
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+
+
+if __name__ == '__main__':
+    with fixture() as args:
+        run(*args)

@@ -359,25 +359,33 @@ async fn ai_history_delete(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    if state.ai.history().delete(&id) {
-        axum::Json(serde_json::json!({"ok": true, "data": {"id": id}})).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "ok": false,
-                "error": "会话不存在",
-                "code": "not_found",
-            })),
-        )
-            .into_response()
+    let store = state.ai.history().clone();
+    let lookup = id.clone();
+    match tokio::task::spawn_blocking(move || store.delete(&lookup)).await {
+        Ok(Ok(true)) => axum::Json(serde_json::json!({"ok": true, "data": {"id": id}})).into_response(),
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({
+            "ok": false, "error": "会话不存在", "code": "not_found",
+        }))).into_response(),
+        Ok(Err(e)) => history_write_error(e),
+        Err(e) => history_write_error(e),
     }
 }
 
 /// 清空全部聊天记录。
 async fn ai_history_clear(State(state): State<Arc<AppState>>) -> Response {
-    state.ai.history().clear();
-    axum::Json(serde_json::json!({"ok": true})).into_response()
+    let store = state.ai.history().clone();
+    match tokio::task::spawn_blocking(move || store.clear()).await {
+        Ok(Ok(())) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(e)) => history_write_error(e),
+        Err(e) => history_write_error(e),
+    }
+}
+
+fn history_write_error(error: impl std::fmt::Display) -> Response {
+    crate::log_warn!("聊天记录删除失败: {}", error);
+    (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({
+        "ok": false, "code": "history_write_failed", "error": "聊天记录未能保存修改，请检查磁盘空间与写入权限后重试。",
+    }))).into_response()
 }
 
 /// 启动一次 agent 任务，事件以 SSE 推给前端。

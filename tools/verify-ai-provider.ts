@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +55,19 @@ test('AI provider: real Rust service and curl against a loopback fixture', { tim
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (mode === 'multiline') {
+      // One JSON object, two data fields. A CR-only separator and UTF-8 BOM
+      // are legal; also exercise a split CRLF and ignored keep-alives.
+      res.write('\uFEFF: ping\r');
+      return res.end('\ntrace-id: fixture\revent: gateway\revent: message\rdata: {"choices":[\rdata: {"delta":{"content":"多行回复"},"finish_reason":"stop"}]}\r\rdata: [DONE]\r\r');
+    }
+    if (mode === 'incomplete-frame') {
+      // JSON and finish_reason are complete but dispatching blank line is not.
+      return res.end('data: {"choices":[{"delta":{"content":"undispatched"},"finish_reason":"stop"}]}\n');
+    }
+    if (mode === 'json-error') {
+      return res.end(JSON.stringify({ error: { message: 'pretty fixture error ' + fixtureKey } }, null, 2));
+    }
     res.write(': keep-alive\n\ndata: {"choices":[{"delta":{"content":"fixture-answer"}}]}\n\n');
     if (mode === 'partial') return res.end();
     if (mode === 'length') return res.end('data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n');
@@ -143,6 +156,60 @@ test('AI provider: real Rust service and curl against a loopback fixture', { tim
       assert.equal(body.reasoning_effort, disabled ? undefined : effort);
       assert.equal(Object.hasOwn(body, 'temperature'), disabled);
     }
+  });
+  await t.test('multiline SSE dispatches exactly once through both provider probe and Agent', async () => {
+    mode = 'multiline';
+    const reply = await post('ai/test', {});
+    assert.equal(reply.status, 200);
+    assert.equal((await reply.json()).data.reply, '多行回复');
+    const frames = await agent();
+    assert.equal(frames.filter(f => f.type === 'md').map(f => f.text).join(''), '多行回复');
+    assert.ok(frames.some(f => f.type === 'done'));
+    mode = 'reply';
+  });
+  await t.test('incomplete final SSE frame is never shown as a completed reply', async () => {
+    mode = 'incomplete-frame';
+    assert.equal((await post('ai/test', {})).status, 502);
+    const frames = await agent();
+    assert.ok(frames.some(f => f.type === 'error'));
+    assert.ok(!frames.some(f => f.type === 'md' || f.type === 'command' || f.type === 'exec'));
+    mode = 'reply';
+  });
+  await t.test('pretty upstream JSON errors on stream requests are reported and redacted', async () => {
+    mode = 'json-error';
+    const failure = await post('ai/test', {});
+    assert.equal(failure.status, 502);
+    const error = (await failure.json()).error;
+    assert.match(error, /pretty fixture error/);
+    assert.ok(!error.includes(fixtureKey));
+    mode = 'reply';
+  });
+  await t.test('failed history delete/clear preserve entries; retry succeeds and persists', async () => {
+    const history = base + 'ai/history';
+    const list = async () => (await (await fetch(history)).json()).data.items;
+    const before = await list();
+    assert.ok(before.length > 1);
+    const path = join(home, 'ai-history.json');
+    const backup = path + '.fixture-backup';
+    await rename(path, backup);
+    await mkdir(path); // force atomic rename to fail on any UID
+    try {
+      for (const url of [history + '/' + before[0].id, history]) {
+        const res = await fetch(url, { method: 'DELETE' });
+        assert.equal(res.status, 500);
+        assert.equal((await res.json()).code, 'history_write_failed');
+        assert.deepEqual(await list(), before);
+      }
+    } finally {
+      await rm(path, { recursive: true });
+      await rename(backup, path);
+    }
+    const target = history + '/' + before[0].id;
+    assert.equal((await fetch(target, { method: 'DELETE' })).status, 200);
+    assert.equal((await fetch(target, { method: 'DELETE' })).status, 404);
+    assert.equal((await fetch(history, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(await list(), []);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), []);
   });
   await t.test('generic model receives no proprietary fields and non-streamed JSON renders', async () => {
     const changed = await save({ model: 'generic', stream: false });

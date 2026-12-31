@@ -128,6 +128,7 @@ pub struct ConversationSummary {
 struct CachedConversation {
     record: Conversation,
     encoded: Vec<u8>,
+    preview: String,
 }
 
 impl std::ops::Deref for CachedConversation {
@@ -173,7 +174,8 @@ impl CachedConversation {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "聊天记录元数据超限"));
             }
         }
-        Ok(Arc::new(Self { record, encoded }))
+        let preview = preview_of(&record);
+        Ok(Arc::new(Self { record, encoded, preview }))
     }
 }
 
@@ -298,7 +300,7 @@ impl ChatHistory {
                 created_at: c.created_at,
                 updated_at: c.updated_at,
                 turns: c.turns.len(),
-                preview: preview_of(c),
+                preview: c.preview.clone(),
             })
             .collect()
     }
@@ -315,30 +317,25 @@ impl ChatHistory {
         Some(entry.record.clone())
     }
 
-    /// 删除一个会话。
-    pub fn delete(&self, id: &str) -> bool {
+    /// A successful DELETE means a reload cannot resurrect the record. Serialize
+    /// writers, save the replacement first, then publish it to cache readers.
+    pub fn delete(&self, id: &str) -> std::io::Result<bool> {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|c| c.id != id);
-        if guard.len() == before {
-            return false;
-        }
-        let snapshot = guard.clone();
-        drop(guard);
-        self.save(&snapshot);
-        true
+        let mut snapshot = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(i) = snapshot.iter().position(|c| c.id == id) else { return Ok(false); };
+        snapshot.remove(i);
+        self.persist(&snapshot)?;
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        Ok(true)
     }
 
-    /// 清空全部会话。
-    pub fn clear(&self) {
+    pub fn clear(&self) -> std::io::Result<()> {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist(&[])?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
         self.generation.fetch_add(1, Ordering::AcqRel);
-        guard.clear();
-        let snapshot = guard.clone();
-        drop(guard);
-        self.save(&snapshot);
+        Ok(())
     }
 
     /// 清空聊天记录时改变代际，使清空之前的在途请求不再被保存。
@@ -417,15 +414,13 @@ impl ChatHistory {
 
     /// 调用方持有写锁。分段写入，不再将所有记录拼成额外的大字符串。
     fn save(&self, conversations: &[Arc<CachedConversation>]) {
-        if self.path.as_os_str().is_empty() {
-            return;
-        }
-        if let Err(e) = self.write_snapshot(conversations) {
+        if let Err(e) = self.persist(conversations) {
             crate::log_warn!("保存聊天记录失败: {}", e);
         }
     }
 
-    fn write_snapshot(&self, conversations: &[Arc<CachedConversation>]) -> std::io::Result<()> {
+    fn persist(&self, conversations: &[Arc<CachedConversation>]) -> std::io::Result<()> {
+        if self.path.as_os_str().is_empty() { return Ok(()); }
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -501,25 +496,13 @@ fn title_of(user: &str) -> String {
 
 /// 列表里的摘要：优先用助手最后一段话。
 fn preview_of(c: &Conversation) -> String {
-    let raw = c
-        .turns
-        .last()
-        .map(|t| {
-            if t.assistant.trim().is_empty() {
-                t.user.clone()
-            } else {
-                t.assistant.clone()
-            }
-        })
-        .unwrap_or_default();
-    let cleaned = crate::ai::protocol::strip_protocol_tags(&raw);
-    let first = cleaned.lines().next().unwrap_or("").trim();
-    let mut chars: Vec<char> = first.chars().collect();
-    if chars.len() > MAX_PREVIEW_CHARS {
-        chars.truncate(MAX_PREVIEW_CHARS);
-        chars.push('…');
-    }
-    chars.into_iter().collect()
+    let Some(turn) = c.turns.last() else { return String::new(); };
+    let raw = if turn.assistant.trim().is_empty() { &turn.user } else { &turn.assistant };
+    let cleaned = crate::ai::protocol::strip_protocol_tags(raw);
+    let mut chars = cleaned.lines().next().unwrap_or("").trim().chars();
+    let mut preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() { preview.push('…'); }
+    preview
 }
 
 #[cfg(test)]
@@ -610,12 +593,30 @@ mod tests {
         let store = ChatHistory::load(Some(path.clone()));
         let generation = store.generation();
         store.append_turn("a", turn("first", "saved"));
-        assert!(store.delete("a"));
+        assert!(store.delete("a").unwrap());
         store.finish_turn("a", turn("late", "ignored"), generation, true);
-        store.clear();
+        store.clear().unwrap();
         store.finish_turn("new", turn("pending", "ignored"), generation, false);
         assert!(store.list().is_empty());
         assert!(ChatHistory::load(Some(path)).list().is_empty());
+    }
+
+    #[test]
+    fn failed_clear_does_not_invalidate_a_pending_turn() {
+        let path = tmp_path("clear-failure");
+        let store = ChatHistory::load(Some(path.clone()));
+        store.append_turn("kept", turn("first", "answer"));
+        let generation = store.generation();
+        let backup = path.with_extension("saved");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap(); // deterministic rename failure, even as root
+        assert!(store.clear().is_err());
+        assert_eq!(store.generation(), generation);
+        assert!(store.contains("kept"));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        store.finish_turn("kept", turn("pending", "later answer"), generation, true);
+        assert_eq!(ChatHistory::load(Some(path)).list()[0].preview, "later answer");
     }
 
     #[test]
@@ -625,10 +626,10 @@ mod tests {
         let store = ChatHistory::load(Some(path.clone()));
         store.append_turn("c1", turn("a", "b"));
         store.append_turn("c2", turn("c", "d"));
-        assert!(store.delete("c1"));
-        assert!(!store.delete("c1"));
+        assert!(store.delete("c1").unwrap());
+        assert!(!store.delete("c1").unwrap());
         assert_eq!(store.list().len(), 1);
-        store.clear();
+        store.clear().unwrap();
         assert!(store.list().is_empty());
         let _ = std::fs::remove_file(&path);
     }

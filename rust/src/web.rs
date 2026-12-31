@@ -284,7 +284,9 @@ async fn create_session(
         Err(e) => {
             // 会话数达上限是可预期的业务状态，用 429 表达；
             // 前端据此提示用户「先关掉一个标签页」，而不是当成故障无限重试。
-            let (status, code) = if session::is_limit_error(&e) {
+            let (status, code) = if e == session::MANAGER_STOPPED {
+                (StatusCode::SERVICE_UNAVAILABLE, "server_stopping")
+            } else if session::is_limit_error(&e) {
                 (StatusCode::TOO_MANY_REQUESTS, "session_limit")
             } else {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -303,7 +305,19 @@ async fn kill_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let ok = state.mgr.kill(&id);
+    // Process-tree collection walks /proc and waits on PTY resources. Do not
+    // stall unrelated clients' input/output and heartbeat on a Tokio worker.
+    let mgr = state.mgr.clone();
+    let target = id.clone();
+    let ok = match tokio::task::spawn_blocking(move || mgr.kill(&target)).await {
+        Ok(ok) => ok,
+        Err(e) => {
+            crate::log_warn!("结束会话的后台任务失败: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"ok": false, "code": "internal_error", "error": "结束会话失败"})))
+                .into_response();
+        }
+    };
     if ok {
         axum::Json(serde_json::json!({"ok": true, "data": {"id": id}})).into_response()
     } else {
@@ -328,6 +342,21 @@ struct WsQuery {
     cols: Option<u16>,
     rows: Option<u16>,
     cmd: Option<String>,
+    #[serde(default)]
+    shell_only: bool,
+}
+
+impl WsQuery {
+    /// An explicitly blank shell must not inherit the administrator's startup
+    /// command. This decision is only used by the new-session path.
+    fn startup_command(&self, configured: &str) -> Option<String> {
+        if self.shell_only {
+            return None;
+        }
+        self.cmd.as_deref().filter(|c| !c.trim().is_empty())
+            .or_else(|| (!configured.trim().is_empty()).then_some(configured))
+            .map(str::to_owned)
+    }
 }
 
 /// WebSocket 升级：建立终端数据通道。
@@ -353,18 +382,7 @@ async fn ws_handler(
             }).into_response();
         }
         _ => {
-            let startup = query
-                .cmd
-                .clone()
-                .filter(|c| !c.trim().is_empty())
-                .or_else(|| {
-                    let c = state.cfg.startup_command.clone();
-                    if c.trim().is_empty() {
-                        None
-                    } else {
-                        Some(c)
-                    }
-                });
+            let startup = query.startup_command(&state.cfg.startup_command);
             // 同上：PTY 创建是阻塞操作，别占着 async worker
             let mgr = state.mgr.clone();
             let created = tokio::task::spawn_blocking(move || mgr.create(startup, cols, rows))
@@ -377,7 +395,9 @@ async fn ws_handler(
                     // "connection failed"），前端只能盲目重连 → 无限重试。
                     // 所以这里照样把连接建立起来，用 S_ERROR 帧把原因告诉前端，
                     // 前端收到后停止重试并把原因显示出来。
-                    let (code, payload) = if session::is_limit_error(&e) {
+                    let (code, payload) = if e == session::MANAGER_STOPPED {
+                        ("server_stopping", e)
+                    } else if session::is_limit_error(&e) {
                         ("session_limit", e)
                     } else {
                         ("internal_error", e)
@@ -404,7 +424,7 @@ async fn ws_handler(
     };
 
     let state2 = state.clone();
-    ws.on_upgrade(move |socket| async move { terminal_loop(socket, state2, session, cols, rows).await })
+    ws.on_upgrade(move |socket| async move { terminal_loop(socket, state2, session, query.cols, query.rows).await })
 }
 
 /// 客户端挂载守卫：无论任务正常结束、被取消还是 panic，都会解绑，
@@ -435,9 +455,12 @@ async fn terminal_loop(
     mut socket: WebSocket,
     state: Arc<AppState>,
     session: Arc<Session>,
-    cols: u16,
-    rows: u16,
+    cols: Option<u16>,
+    rows: Option<u16>,
 ) {
+    // Respect the real PTY size for omitted dimensions; apply reconnect sizes
+    // before replay/ready so a full-screen app does not repaint at the old size.
+    let (cols, rows) = session.resize(cols, rows);
     let info = session.attach();
     let cid = info.cid;
     let mut rx = info.rx;
@@ -605,7 +628,12 @@ async fn terminal_loop(
     crate::log_info!("客户端已断开：会话 {}", session.id);
 }
 
-/// 处理客户端二进制帧。返回 false 表示应当断开。
+#[derive(Deserialize)]
+struct PtyDimensions {
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
 /// 客户端帧的处理结果。
 enum FrameOutcome {
     /// 继续等待下一帧
@@ -634,22 +662,9 @@ async fn handle_client_frame(session: &Arc<Session>, raw: &[u8]) -> FrameOutcome
             }
         },
         proto::C_RESIZE => {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-                // 用 try_from + clamp，而不是 `as u16`：
-                // `as u16` 会把 70000 截断成 4464，把 PTY 设成几千列。
-                let cols = v
-                    .get("cols")
-                    .and_then(|x| x.as_u64())
-                    .and_then(|x| u16::try_from(x).ok())
-                    .unwrap_or(80)
-                    .clamp(1, MAX_COLS);
-                let rows = v
-                    .get("rows")
-                    .and_then(|x| x.as_u64())
-                    .and_then(|x| u16::try_from(x).ok())
-                    .unwrap_or(24)
-                    .clamp(1, MAX_ROWS);
-                session.resize(cols, rows);
+            if let Ok(v) = serde_json::from_slice::<PtyDimensions>(payload) {
+                // A malformed frame does not resize the other axis to a default.
+                session.resize(v.cols, v.rows);
             }
             FrameOutcome::Continue
         }
@@ -880,6 +895,19 @@ fn mime_for(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_shell_overrides_both_startup_sources() {
+        let mut query = WsQuery { sid: None, rows: None, cols: None, cmd: None, shell_only: false };
+        assert_eq!(query.startup_command(" configured ").as_deref(), Some(" configured "));
+        assert_eq!(query.startup_command("  "), None);
+        query.cmd = Some("requested".into());
+        assert_eq!(query.startup_command("configured").as_deref(), Some("requested"));
+        query.shell_only = true;
+        assert_eq!(query.startup_command("configured"), None);
+        query.cmd = None;
+        assert_eq!(query.startup_command("configured"), None);
+    }
 
     #[test]
     fn index_escapes_attributes_and_does_not_expand_configuration() {

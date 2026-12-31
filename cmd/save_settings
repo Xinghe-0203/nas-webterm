@@ -1,10 +1,14 @@
 #!/bin/bash
-# 安装和设置向导共用的逐行配置写入器。
+# Wizard values are data, never shell code. Serialize the entire read/modify/apply
+# transaction: a failed callback must not roll another callback's successful write back.
 set -eu
+umask 077
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-# Validate the same values at both wizard preflight and the actual write boundary.
-# Compare only small canonical decimal numbers; shell integer overflow is not a valid range test.
+main="${SCRIPT_DIR}/main"
+bash "${main}" __check_paths || exit 1
+mode="${1:---install}"
+case "$mode" in --check|--install|--config|--upgrade) ;; *) exit 2 ;; esac
+
 check_range() {
     local name="$1" value="$2" min="$3" max="$4" digits
     if [[ "$value" =~ ^0*([0-9]+)$ ]]; then
@@ -17,48 +21,189 @@ check_range() {
     return 1
 }
 
-check_range wizard_idle_minutes "${wizard_idle_minutes:-0}" 0 10080
-check_range wizard_max_sessions "${wizard_max_sessions:-32}" 1 64
 strict="${wizard_strict_admin:-true}"
-case "${strict,,}" in
-    1|true|yes|on) strict=true ;;
-    0|false|no|off) strict=false ;;
-    *) printf '管理员身份校验开关无效\n' >&2; exit 1 ;;
-esac
-for name in wizard_default_shell wizard_default_cwd wizard_startup_command; do
-    case "${!name-}" in
-        *$'\n'* | *$'\r'*) printf '%s 必须是单行值\n' "$name" >&2; exit 1 ;;
+if [[ "$mode" != --upgrade ]]; then
+    check_range wizard_idle_minutes "${wizard_idle_minutes:-0}" 0 10080
+    check_range wizard_max_sessions "${wizard_max_sessions:-32}" 1 64
+    case "${strict,,}" in
+        1|true|yes|on) strict=true ;;
+        0|false|no|off) strict=false ;;
+        *) printf '管理员身份校验开关无效\n' >&2; exit 1 ;;
     esac
-done
+    for name in wizard_default_shell wizard_default_cwd wizard_startup_command; do
+        case "${!name-}" in
+            *$'\n'* | *$'\r'*) printf '%s 必须是单行值\n' "$name" >&2; exit 1 ;;
+        esac
+    done
+fi
+if [[ "$mode" == --check ]]; then exit 0; fi
 
-if [[ "${1-}" == --check ]]; then exit 0; fi
-umask 077
 dir="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 mkdir -p -- "${dir}"
-target="${dir}/settings.env"
-tmp="$(mktemp "${dir}/.settings.XXXXXX")"
-trap 'rm -f -- "${tmp}"' EXIT
+# flock the stable package-var directory inode, not settings.env (atomic replacement
+# changes its inode). Never pass the lock FD on to a long-lived supervisor.
+exec 9<"$dir"
+flock -x -w 90 9 || { echo '未能取得应用设置锁；原配置未改动。' >&2; exit 1; }
+target="$dir/settings.env"
+[[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] ||
+    { echo '设置路径不是普通文件；拒绝修改。' >&2; exit 1; }
+if [[ -f "$target" ]]; then chmod 600 -- "$target"; fi
+tmp='' backup='' preserve_backup=0
+cleanup() {
+    [[ -z "$tmp" ]] || rm -f -- "$tmp"
+    if [[ -n "$backup" && "$preserve_backup" != 1 ]]; then rm -f -- "$backup"; fi
+}
+trap cleanup EXIT
+# A signal during activation may interrupt the configuration transaction. Retain
+# its private backup for recovery rather than discarding known-good settings.
+trap 'exit 1' INT TERM HUP
+run_main() { "$main" "$1" 9<&- >>"$dir/info.log" 2>&1; }
 
-write_value() {
-    printf '%s=%s\n' "$1" "$2"
+# Preserve the order and bytes of existing settings when the effective values match.
+# main reads the file sequentially, using the last occurrence of each recognized
+# key; missing/empty values fall back to its defaults. Do not treat comments,
+# unrecognized keys or shadowed duplicate keys as changes.
+keys=(DEFAULT_SHELL DEFAULT_CWD STARTUP_COMMAND IDLE_MINUTES MAX_SESSIONS STRICT_ADMIN)
+declare -A current requested modified
+current=(
+    [DEFAULT_SHELL]="${DEFAULT_SHELL-}" [DEFAULT_CWD]="${DEFAULT_CWD-}"
+    [STARTUP_COMMAND]="${STARTUP_COMMAND-}" [IDLE_MINUTES]="${IDLE_MINUTES-}"
+    [MAX_SESSIONS]="${MAX_SESSIONS-}" [STRICT_ADMIN]="${STRICT_ADMIN-}"
+)
+if [[ -f "$target" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            DEFAULT_SHELL=*|DEFAULT_CWD=*|STARTUP_COMMAND=*|IDLE_MINUTES=*|MAX_SESSIONS=*|STRICT_ADMIN=*)
+                current["${line%%=*}"]="${line#*=}" ;;
+        esac
+    done < "$target"
+fi
+current[DEFAULT_SHELL]="${current[DEFAULT_SHELL]:-/bin/bash}"
+current[DEFAULT_CWD]="${current[DEFAULT_CWD]:-/root}"
+current[IDLE_MINUTES]="${current[IDLE_MINUTES]:-0}"
+current[MAX_SESSIONS]="${current[MAX_SESSIONS]:-32}"
+current[STRICT_ADMIN]="${current[STRICT_ADMIN]:-true}"
+
+if [[ "$mode" == --upgrade ]]; then
+    case "${wizard_clear_startup:-false}" in true|True|TRUE|1|yes) requested[STARTUP_COMMAND]='' ;; esac
+    case "${wizard_keep_sessions:-false}" in true|True|TRUE|1|yes) requested[IDLE_MINUTES]=0 ;; esac
+else
+    requested=(
+        [DEFAULT_SHELL]="${wizard_default_shell:-/bin/bash}"
+        [DEFAULT_CWD]="${wizard_default_cwd:-/root}"
+        [STARTUP_COMMAND]="${wizard_startup_command-}"
+        [IDLE_MINUTES]="${wizard_idle_minutes:-0}"
+        [MAX_SESSIONS]="${wizard_max_sessions:-32}"
+        [STRICT_ADMIN]="$strict"
+    )
+fi
+
+canonical() {
+    local key="$1" value="$2"
+    case "$key" in
+        IDLE_MINUTES|MAX_SESSIONS)
+            # Strip leading zeros without overflowing shell integer arithmetic.
+            [[ "$value" =~ ^0*([0-9]+)$ ]] && value="${BASH_REMATCH[1]}"
+            ;;
+        STRICT_ADMIN)
+            case "${value,,}" in
+                1|true|yes|on) value=true ;;
+                0|false|no|off) value=false ;;
+            esac
+            ;;
+    esac
+    printf '%s' "$value"
+}
+same_value() {
+    local key="$1" old="$2" new="$3"
+    # Shell paths and startup commands must compare exactly, including whitespace.
+    [[ "$old" == "$new" ]] && return 0
+    case "$key" in
+        IDLE_MINUTES|MAX_SESSIONS|STRICT_ADMIN)
+            [[ "$(canonical "$key" "$old")" == "$(canonical "$key" "$new")" ]] ;;
+        *) return 1 ;;
+    esac
 }
 
-{
-    # 向导只管理下列六个键。保留其他设置（例如 socket 权限）。
-    if [ -e "${target}" ]; then
-        [ -f "${target}" ]
-        while IFS= read -r line || [ -n "${line}" ]; do
-            case "${line}" in
-                DEFAULT_SHELL=*|DEFAULT_CWD=*|STARTUP_COMMAND=*|IDLE_MINUTES=*|MAX_SESSIONS=*|STRICT_ADMIN=*) ;;
-                *) printf '%s\n' "${line}" ;;
-            esac
-        done < "${target}"
+for key in "${keys[@]}"; do
+    [[ -v 'requested[$key]' ]] || continue
+    if ! same_value "$key" "${current[$key]}" "${requested[$key]}"; then
+        modified[$key]=1
     fi
-    write_value DEFAULT_SHELL "${wizard_default_shell:-/bin/bash}"
-    write_value DEFAULT_CWD "${wizard_default_cwd:-/root}"
-    write_value STARTUP_COMMAND "${wizard_startup_command-}"
-    write_value IDLE_MINUTES "${wizard_idle_minutes:-0}"
-    write_value MAX_SESSIONS "${wizard_max_sessions:-32}"
-    write_value STRICT_ADMIN "${strict}"
-} > "${tmp}"
-mv -fT -- "${tmp}" "${target}"
+done
+# If an install or config has no file, persist all explicit wizard values;
+# it must not rely on environment defaults that may differ at a later boot.
+if [[ ! -f "$target" && "$mode" != --upgrade ]]; then
+    for key in "${keys[@]}"; do modified[$key]=1; done
+fi
+has_changes=false
+for key in "${keys[@]}"; do
+    if [[ -v 'modified[$key]' ]]; then has_changes=true; break; fi
+done
+
+render_config() {
+    local line key
+    local -A written=()
+    if [[ -f "$target" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            case "$line" in
+                DEFAULT_SHELL=*|DEFAULT_CWD=*|STARTUP_COMMAND=*|IDLE_MINUTES=*|MAX_SESSIONS=*|STRICT_ADMIN=*)
+                    key="${line%%=*}"
+                    if [[ -v 'modified[$key]' ]]; then
+                        # Update every occurrence of a changed key, including a
+                        # shadowed command the user asked to clear.
+                        line="$key=${requested[$key]}"
+                        written[$key]=1
+                    fi ;;
+            esac
+            printf '%s\n' "$line"
+        done < "$target"
+    fi
+    for key in "${keys[@]}"; do
+        if [[ -v 'modified[$key]' && ! -v 'written[$key]' ]]; then
+            printf '%s\n' "$key=${requested[$key]}"
+        fi
+    done
+}
+if "$has_changes"; then
+    tmp="$(mktemp "$dir/.settings.XXXXXX")"
+    render_config > "$tmp"
+fi
+
+action=start
+if [[ -n "$tmp" ]]; then
+    changed=1
+    if [[ -f "$target" ]]; then
+        if cmp -s -- "$target" "$tmp"; then changed=0; else rc=$?; [[ "$rc" == 1 ]] || exit "$rc"; fi
+    fi
+    if [[ "$changed" == 1 ]]; then
+        if [[ "$mode" != --install && -f "$target" ]]; then
+            backup="$(mktemp "$dir/.settings-rollback.XXXXXX")"
+            cat -- "$target" > "$backup"
+        fi
+        preserve_backup=1
+        if ! mv -fT -- "$tmp" "$target"; then preserve_backup=0; exit 1; fi
+        tmp=''
+        action=restart
+    fi
+fi
+[[ "$mode" != --install ]] || exit 0
+# 'start' is idempotent for a healthy server: applying identical values or
+# retrying an upgrade must not end existing shells merely to acknowledge a form.
+if run_main "$action"; then preserve_backup=0; exit 0; fi
+if [[ "$action" == restart ]]; then
+    if [[ -n "$backup" ]]; then
+        if ! mv -fT -- "$backup" "$target"; then
+            echo "新配置未能启动；恢复原设置失败，备份保留在：$backup" >&2
+            backup=''
+            exit 1
+        fi
+        backup=''
+    else
+        rm -f -- "$target"
+    fi
+    echo '新配置未能启动；已恢复变更前的设置。请检查应用日志后再启动。' >&2
+else
+    echo 'Web 终端未能启动；设置未更改，请检查应用日志。' >&2
+fi
+exit 1

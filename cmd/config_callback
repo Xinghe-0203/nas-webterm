@@ -1,20 +1,5 @@
 #!/bin/bash
-# 设置变更后：持久化新配置并重启应用使配置生效。
-set -u
+# 先保存并让服务应用；原值重试不重启，应用失败返回错误并还原持久设置。
+set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-
-PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
-LOG_FILE="${PKG_VAR}/info.log"
-umask 077
-
-bash "${SCRIPT_DIR}/save_settings" || exit 1
-
-printf '[%s] [config] settings updated\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "${LOG_FILE}" 2>/dev/null
-
-# 重启使配置生效（restart 会先停守护进程再拉起，避免旧会话残留在旧配置下）
-if [ -x "${SCRIPT_DIR}/main" ]; then
-    "${SCRIPT_DIR}/main" restart >> "${LOG_FILE}" 2>&1 || exit 1
-fi
-
-exit 0
+exec bash "${SCRIPT_DIR}/save_settings" --config

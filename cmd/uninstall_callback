@@ -1,6 +1,6 @@
 #!/bin/bash
 # 卸载完成：按用户选择决定是否删除本机日志与配置。
-set -u
+set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 bash "${SCRIPT_DIR}/main" __check_paths || exit 1
 
@@ -18,17 +18,25 @@ case "${wizard_delete_data:-false}" in
               "${PKG_VAR}"/webterm.pid "${PKG_VAR}"/webterm.sup.pid \
               "${PKG_VAR}"/webterm.stopping 2>/dev/null
         # 2) 安装设置
-        rm -f "${PKG_VAR}"/settings.env 2>/dev/null
+        rm -f "${PKG_VAR}"/settings.env
         # 3) AI 数据：ai.json 里是 API Key，记忆/聊天记录里有用户与机器信息。
         #    用户既然选择了「同时删除配置」，这些必须一起清掉——
         #    只删日志会让密钥一直裸在数据目录里。
         rm -f "${PKG_VAR}"/ai.json "${PKG_VAR}"/ai.json.tmp \
               "${PKG_VAR}"/ai-memory.md "${PKG_VAR}"/ai-memory.md.tmp \
               "${PKG_VAR}"/ai-history.json "${PKG_VAR}"/ai-history.json.tmp 2>/dev/null
-        # 4) 原子写入留下的临时文件与启动锁
-        rm -f "${PKG_VAR}"/.settings.* "${PKG_VAR}"/.upgrade-settings.* 2>/dev/null
-        rm -rf "${PKG_VAR}/.start.lock" 2>/dev/null || true
+        # 崩溃可能发生在临时文件 rename 之前。只匹配程序生成的精确文件名，
+        # 不递归遍历、不跟随链接，也不清除名称相似的用户备份文件。
+        for tmp in "${PKG_VAR}"/.ai-{history,memory}-*.tmp; do
+            [[ "${tmp##*/}" =~ ^\.ai-(history|memory)-[0-9a-f]{24}\.tmp$ ]] || continue
+            rm -f -- "${tmp}"
+        done
+        for tmp in "${PKG_VAR}"/.{settings,settings-rollback,upgrade-settings}.*; do
+            [[ "${tmp##*/}" =~ ^\.(settings|settings-rollback|upgrade-settings)\.[a-zA-Z0-9]{6}$ ]] || continue
+            rm -f -- "${tmp}"
+        done
+        # 启动锁是空目录，不要递归移除其中意外出现的文件。
+        if [[ -d "${PKG_VAR}/.start.lock" ]]; then rmdir -- "${PKG_VAR}/.start.lock"; fi
         ;;
 esac
-
 exit 0

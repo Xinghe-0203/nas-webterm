@@ -251,3 +251,68 @@ test('late startup history recovery cannot replace an active task panel', async 
     await run;
   } finally {restore();}
 });
+
+for (const phase of ['headers', 'body'] as const) {
+  test(`a half-open ${phase} stream resumes the original request after four missed heartbeats`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: new Date('2027-01-01T00:00:00Z') });
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const calls: Request[] = [], seen: string[] = [];
+    const panel = new Proxy(fakePanel(), { get(obj, key) {
+      return key === 'appendMarkdown' ? (v: string) => seen.push(v) : Reflect.get(obj, key);
+    }});
+    let source: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const encode = (text:string) => new TextEncoder().encode(text);
+    const restore = wire(async (call, init) => {
+      calls.push(call);
+      if (calls.length > 1) return sse('run', phase === 'headers' ? done : 'id: 2\ndata: {"type":"done"}\n\n');
+      const signal = init!.signal!;
+      if (phase === 'headers') return new Promise((_res, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), {once:true});
+      });
+      return new Response(new ReadableStream({ start(c) {
+        source=c;
+        c.enqueue(encode('id: 1\ndata: {"type":"md","text":"first"}\n\n'));
+        signal.addEventListener('abort', () => c.error(signal.reason), {once:true});
+      }}), {headers:{'Content-Type':'text/event-stream','x-run-id':'run'}});
+    });
+    try {
+      const runner = new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel});
+      const run = runner.run('fixture');
+      await flush();
+      if (phase === 'body') {
+        for(let i=0;i<6;i++){
+          t.mock.timers.tick(15_000);
+          source!.enqueue(encode(': ping\n\n'));
+          await flush();
+        }
+        assert.equal(calls.length,1,'healthy quiet stream reconnected');
+      }
+      t.mock.timers.tick(60_000); await flush();
+      t.mock.timers.tick(600); await flush();
+      assert.equal(calls.length,2,'a silent gateway left the panel busy indefinitely');
+      await run;
+      assert.deepEqual(calls.map(x=>x.path),['/api/ai/agent','/api/ai/agent/resume']);
+      assert.equal(calls[1].payload.requestId,calls[0].payload.requestId);
+      assert.equal(calls[1].payload.afterSeq,phase==='body'?1:0);
+      assert.deepEqual(seen,phase==='body'?['first']:[]);
+      assert.equal(runner.isBusy,false);
+    } finally { restore(); }
+  });
+}
+
+test('history requires a matching conversation and an explicit 404; an empty id cannot clear history', async () => {
+  const { getConversation, deleteConversation } = await import('../src/ai/history');
+  const responses = [new Response('Not Found',{status:404}),Response.json({ok:false},{status:404}),
+    Response.json({ok:true,data:{id:'other',turns:[]}}),Response.json({ok:true},{status:503})];
+  const calls:Request[]=[];
+  const restore=wire(async call=>{calls.push(call);return responses.shift()!;});
+  try {
+    assert.equal(await getConversation('http://localhost/','id'),undefined);
+    assert.equal(await getConversation('http://localhost/','id'),null);
+    assert.equal(await getConversation('http://localhost/','id'),undefined);
+    assert.equal(await deleteConversation('http://localhost/','id'),false);
+    assert.equal(await deleteConversation('http://localhost/',''),false);
+    assert.equal(calls.length,4);
+    assert.ok(calls.every(x=>x.path==='/api/ai/history/id'));
+  } finally {restore();}
+});

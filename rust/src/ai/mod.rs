@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod events;
 mod provider;
 mod anthropic;
+mod sse;
 use provider::ProviderProtocol;
 mod tool_wire;
 pub use tool_wire::{dsml_display_boundary, parse_dsml_proposal, parse_legacy_proposal, NativeToolRound};
@@ -763,31 +764,29 @@ async fn relay_model_output(
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::io::AsyncReadExt;
 
     if anthropic { return anthropic::relay(stdout, stream, probe, tx).await; }
-    let limit = if stream { 32 * 1024 * 1024 } else { 4 * 1024 * 1024 };
-    let mut input = BufReader::new(stdout).take(limit + 1);
-    loop {
+    if !stream {
         let mut text = String::new();
-        let count = if stream {
-            input.read_line(&mut text).await?
-        } else {
-            input.read_to_string(&mut text).await?
-        };
-        if input.limit() == 0 {
+        stdout.take(sse::MAX_EVENT as u64 + 1).read_to_string(&mut text).await?;
+        if text.len() > sse::MAX_EVENT {
             return Err(Error::new(ErrorKind::InvalidData, "模型响应过大"));
         }
-        if count == 0 {
-            break;
+        let _ = tx.send(StreamEvent::Line(ModelLine::OpenAi(format!("data: {text}")))).await;
+        return Ok(());
+    }
+    let mut frames = sse::Frames::new(stdout);
+    while let Some(f) = frames.next().await? {
+        if f.raw_error || f.name == "error" {
+            let v: serde_json::Value = serde_json::from_str(&f.data)?;
+            if v.get("error").is_none_or(serde_json::Value::is_null) {
+                return Err(Error::new(ErrorKind::InvalidData, "模型未返回有效的流式响应"));
+            }
         }
-        if stream {
-            text.truncate(text.trim_end_matches(['\r', '\n']).len());
-        } else {
-            // 使用同一条解析路径处理 message、reasoning_content、finish_reason 与错误。
-            text.insert_str(0, "data: ");
-        }
-        if tx.send(StreamEvent::Line(ModelLine::OpenAi(text))).await.is_err() || !stream {
+        // Keep the parser shared with non-streamed completions. Empty SSE data
+        // and transport metadata never count as a completed model round.
+        if tx.send(StreamEvent::Line(ModelLine::OpenAi(format!("data: {}", f.data)))).await.is_err() {
             break;
         }
     }

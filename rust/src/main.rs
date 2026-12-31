@@ -15,6 +15,7 @@ mod ai;
 mod config;
 mod log;
 mod proto;
+mod process_cleanup;
 mod replay_mouse;
 mod session;
 mod socket;
@@ -124,7 +125,12 @@ async fn run(cfg: Config) -> Result<(), String> {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            reaper.reap();
+            let mgr = reaper.clone();
+            // /proc scans and replay compaction may be slow on a busy NAS.
+            // Await one pass before starting another, without blocking async I/O.
+            if let Err(err) = tokio::task::spawn_blocking(move || mgr.reap()).await {
+                log_warn!("会话回收任务失败: {}", err);
+            }
         }
     });
 

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Offline release gate. Run as an ordinary user on a disposable native Linux
+# runner. Both arguments must be trusted local builds or verified, published
+# FPKs: the callbacks/binaries inside them WILL be executed. No fnOS needed.
+set -euo pipefail
+if (( $# != 2 )); then echo "usage: $0 <verified previous FPK> <candidate FPK>" >&2; exit 2; fi
+if (( EUID == 0 )); then echo "Run on a disposable unprivileged Linux runner, not the NAS." >&2; exit 2; fi
+old="$(realpath -e -- "$1")"; new="$(realpath -e -- "$2")"
+lab="$(mktemp -d /tmp/wt-up.XXXXXXXX)"; umask 077
+# Read names before deriving any path or ever invoking a callback.
+metadata() { tar -xOzf "$1" manifest | awk -F '[[:space:]]*=[[:space:]]*' -v key="$2" '$1==key {print $2}'; }
+app="$(metadata "$old" appname)"; old_ver="$(metadata "$old" version)"; new_ver="$(metadata "$new" version)"
+cleanup() {
+    set +e
+    if [[ -v main && -x "$main" ]]; then "$main" stop >/dev/null 2>&1; fi
+    rm -rf -- "$lab"
+}
+trap cleanup EXIT
+trap 'printf "Upgrade check failed at line %s (stage: %s)\n" "$LINENO" "${phase:-metadata}" >&2' ERR
+case "$app" in nas-webterm|nas-webterm-ai) ;; *) echo "unknown previous app" >&2; exit 2 ;; esac
+[[ "$(metadata "$new" appname)" == "$app" && "$old_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+   "$new_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$old_ver" != "$new_ver" ]] ||
+    { echo "need two distinct versions of the same release edition" >&2; exit 2; }
+printf '%s\n' "$old_ver" "$new_ver" | LC_ALL=C sort -Vc || { echo "candidate is older" >&2; exit 2; }
+layout="$lab/$app"
+export TRIM_APPDEST="$layout/target" TRIM_PKGVAR="$layout/var" TRIM_PKGHOME="$layout/home"
+export HOME="$TRIM_PKGHOME" TMPDIR="$lab/tmp"
+unset NAS_WEBTERM_NO_SUPERVISE TRIM_APPVER TRIM_TEMP_LOGFILE
+mkdir -p "$TMPDIR" "$TRIM_PKGVAR" "$TRIM_PKGHOME"
+cmd="$layout/cmd"; sock="$TRIM_APPDEST/app.sock"; main="$cmd/main"
+stage() {
+    mkdir -p "$TRIM_APPDEST"
+    tar -xzf "$1" -C "$layout" cmd app.tgz
+    tar -xzf "$layout/app.tgz" -C "$TRIM_APPDEST"
+}
+api() {
+    curl --noproxy '*' --silent --show-error --fail --max-time 10 --unix-socket "$sock" \
+         -H 'X-Trim-Isadmin: true' "http://localhost/app/$app/api/$1" "${@:2}"
+}
+field() { python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$1"; }
+assert_stage() {
+    local version="$1" idle="$2" startup="$3" pid actual
+    "$main" status
+    pid="$(cat "$TRIM_PKGVAR/webterm.pid")"
+    # Verify not only the manifest/version or PID file, but the live server executable.
+    test "/proc/$pid/exe" -ef "$TRIM_APPDEST/server/nas-webterm-$(uname -m)"
+    actual="$(api healthz | field version)"; [[ "$actual" == "$version" ]]
+    [[ "$(api healthz | field pid)" == "$pid" ]]
+    # The updated homepage must refer to the installed bundle, not a stale
+    # hashed entry left by the old package or an unresolved base placeholder.
+    curl --noproxy '*' -fsS --max-time 5 --unix-socket "$sock" \
+        "http://localhost/app/$app/" -o "$lab/served.html"
+    grep -Fq "data-fn-version=\"$version\"" "$lab/served.html"
+    local asset
+    asset="$(sed -n 's|.*src="/app/[^/]*/\(assets/index-[A-Za-z0-9_-]*\.js\)".*|\1|p' "$lab/served.html")"
+    [[ -n "$asset" && -f "$TRIM_APPDEST/ui/$asset" ]]
+    curl --noproxy '*' -fsS --max-time 5 --unix-socket "$sock" \
+        "http://localhost/app/$app/$asset" | cmp - "$TRIM_APPDEST/ui/$asset"
+    api config | python3 -c '
+import json,sys
+c=json.load(sys.stdin)["data"]
+app, version, cwd, idle, startup = sys.argv[1:]
+assert (c["appName"], c["version"], c["cwd"], c["shell"], c["maxSessions"],
+        c["idleMinutes"], c["startupCommand"], c["aiEnabled"]) == (
+        app, version, cwd, "/bin/sh", 5, int(idle), startup, app=="nas-webterm-ai"), c
+' "$app" "$version" "$TRIM_PKGHOME" "$idle" "$startup"
+    [[ "$(curl --noproxy '*' -sSo /dev/null -w '%{http_code}' --max-time 5 --unix-socket "$sock" \
+        "http://localhost/app/$app/api/config")" == 403 ]]
+}
+session_pid() {
+    api sessions -H 'Content-Type: application/json' -d '{}' | python3 -c '
+import json,sys
+item=json.load(sys.stdin)["data"]
+assert item["alive"] and item["pid"] > 1 and item["cwd"]==sys.argv[1], item
+print(item["pid"])
+' "$TRIM_PKGHOME"
+}
+# A dead PTY/service can briefly be a zombie in a container without a proper init.
+retired() { [[ ! -r /proc/$1/stat ]] || [[ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" == Z ]]; }
+
+phase="previous package startup"
+stage "$old"
+"$cmd/install_init"
+wizard_default_shell=/bin/sh wizard_default_cwd="$TRIM_PKGHOME" wizard_idle_minutes=9 \
+wizard_max_sessions=5 wizard_strict_admin=true wizard_startup_command='export WT_FIXTURE=1' "$cmd/install_callback"
+printf 'SOCKET_MODE=600\n' >> "$TRIM_PKGVAR/settings.env"
+cp "$TRIM_PKGVAR/settings.env" "$lab/settings.before"
+printf 'persistent home fixture\n' > "$TRIM_PKGHOME/keep.txt"
+if [[ "$app" == nas-webterm-ai ]]; then
+    # History is read-only in the UI. Seed a genuine historical data shape; do
+    # not contact an external model to manufacture a conversation for this test.
+    printf '%s\n' '[{"id":"upgrade-fixture","title":"保留会话","turns":[{"user":"测试","assistant":"已保存"}]}]' > "$TRIM_PKGVAR/ai-history.json"
+fi
+"$main" start; assert_stage "$old_ver" 9 'export WT_FIXTURE=1'
+old_pid="$(cat "$TRIM_PKGVAR/webterm.pid")"
+old_pty="$(session_pid)"; [[ -d /proc/$old_pty ]]
+if [[ "$app" == nas-webterm-ai ]]; then
+    api ai/config -H 'Content-Type: application/json' -d '{"enabled":false,"model":"migration-test","baseUrl":"http://127.0.0.1:1/v1","apiKey":"fixture-key-not-a-secret"}' >/dev/null
+    api ai/memory -H 'Content-Type: application/json' -d '{"text":"回归验收"}' >/dev/null
+    for f in ai.json ai-memory.md ai-history.json; do cp "$TRIM_PKGVAR/$f" "$lab/$f.before"; done
+fi
+phase="previous package shutdown"
+"$cmd/upgrade_init"
+retired "$old_pid"; retired "$old_pty"; [[ ! -S "$sock" ]]
+# Model the package manager replacing shipped files, not reinstalling in an
+# empty var/home. Keep the old tree for debugging, but never run callbacks from it.
+mv -- "$cmd" "$lab/old-cmd"; mv -- "$TRIM_APPDEST" "$lab/old-target"
+phase="new package with old persistent data"
+stage "$new"
+"$cmd/upgrade_callback"; assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
+cmp "$lab/settings.before" "$TRIM_PKGVAR/settings.env"
+grep -qx 'persistent home fixture' "$TRIM_PKGHOME/keep.txt"
+api sessions | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == []'
+if [[ "$app" == nas-webterm-ai ]]; then
+    for f in ai.json ai-memory.md ai-history.json; do
+        cmp "$lab/$f.before" "$TRIM_PKGVAR/$f"
+        [[ "$(stat -c %a "$TRIM_PKGVAR/$f")" == 600 ]]
+    done
+    api ai/config | python3 -c 'import json,sys; c=json.load(sys.stdin)["data"]; assert c["model"]=="migration-test" and c["hasKey"] and not c["enabled"] and "apiKey" not in c'
+    api ai/memory | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["text"].strip()=="回归验收"'
+    api ai/history/upgrade-fixture | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["turns"][0]["assistant"]=="已保存"'
+fi
+# Explicit migration options should take effect exactly once. A callback retry
+# after opening a terminal in the updated app must not tear it down again.
+phase="explicit migration and retry"
+wizard_clear_startup=true wizard_keep_sessions=true "$cmd/upgrade_callback"
+assert_stage "$new_ver" 0 ''
+new_pid="$(cat "$TRIM_PKGVAR/webterm.pid")"; new_pty="$(session_pid)"
+wizard_clear_startup=true wizard_keep_sessions=true "$cmd/upgrade_callback"
+[[ "$new_pid" == "$(cat "$TRIM_PKGVAR/webterm.pid")" ]]
+api sessions | python3 -c 'import json,sys; assert any(s["pid"]==int(sys.argv[1]) and s["alive"] for s in json.load(sys.stdin)["data"])' "$new_pty"
+"$main" stop
+retired "$new_pid"; retired "$new_pty"; [[ ! -S "$sock" ]]
+printf 'PASS: %s packaged Linux upgrade %s -> %s; real binaries/PTY, settings, data, retry and shutdown.\n' "$app" "$old_ver" "$new_ver"

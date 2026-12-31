@@ -466,7 +466,10 @@ export class TerminalSession {
     const params = new URLSearchParams();
     const requestedSid = this.sid;
     if (requestedSid) params.set('sid', requestedSid);
-    if (this.cmd) params.set('cmd', this.cmd);
+    // null = server default, '' = user's explicit blank shell, nonempty = preset.
+    // Startup applies only to a new PTY; never send it while reattaching.
+    if (!requestedSid && this.cmd === '') params.set('shell_only', 'true');
+    else if (!requestedSid && this.cmd) params.set('cmd', this.cmd);
     if (this.lastCols) params.set('cols', String(this.lastCols));
     if (this.lastRows) params.set('rows', String(this.lastRows));
 

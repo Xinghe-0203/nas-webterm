@@ -7,10 +7,11 @@ const base = new URL(process.argv[2] || 'http://127.0.0.1:18086/app/nas-webterm/
 assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname), 'use a loopback test server');
 base.pathname = base.pathname.replace(/\/+$/, '') + '/';
 
-function terminal(command, sid, onOutput) {
+function terminal(command, sid, onOutput, { geometry = {}, resize = [] } = {}) {
   const url = new URL('api/ws', base);
   url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   if (sid) url.searchParams.set('sid', sid);
+  for (const [key, value] of Object.entries(geometry)) url.searchParams.set(key, String(value));
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   const data = [];
@@ -33,6 +34,7 @@ function terminal(command, sid, onOutput) {
       const payload = frame.subarray(1);
       if (kind === 3) {
         ready = JSON.parse(payload.toString());
+        for (const change of resize) ws.send(Buffer.from('\x02' + JSON.stringify(change)));
         if (command) ws.send(Buffer.from('\x01' + command + '\n'));
       } else if (kind === 1) {
         output.push(payload);
@@ -144,3 +146,32 @@ console.log('PASS: grouped alternate-screen controls and RIS survive actual PTY 
   }
 }
 console.log('PASS: real foreground reader received the full 128 KiB paste');
+
+// Create via the public HTTP API at a non-default geometry, then reconnect as a
+// different viewport. READY must match the kernel (stty), not a query default.
+// Closed sessions replay their last *real* size, ignoring new resize requests.
+for (const [geometry, resize, readySize, finalSize] of [
+  [{}, [], [93, 27], [93, 27]],
+  [{ cols: 77 }, [], [77, 27], [77, 27]],
+  [{ cols: 79, rows: 31 }, [{rows: 22}, {cols: "broken", rows: 99}], [79, 31], [79, 22]],
+]) {
+  const response = await fetch(new URL('api/sessions', base), {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({cols: 93, rows: 27}),
+  });
+  assert.equal(response.status, 200);
+  const {data: {id}} = await response.json();
+  try {
+    const run = await terminal("printf '\\nPTY-SIZE:%s:%s\\n' $(stty size); exit 0", id, undefined, {geometry, resize});
+    checkExit(run, 0);
+    assert.deepEqual([run.ready.cols, run.ready.rows], readySize);
+    assert.ok(run.output.includes(`PTY-SIZE:${finalSize[1]}:${finalSize[0]}\r\n`),
+      'stty reported a different size than the negotiated PTY geometry');
+    const replay = await terminal(null, id, undefined, {geometry: {cols: 10, rows: 11}});
+    checkExit(replay, 0);
+    assert.deepEqual([replay.ready.cols, replay.ready.rows], finalSize);
+  } finally {
+    await remove(id);
+  }
+}
+console.log('PASS: HTTP-created PTY reconnect, partial/malformed resize, and exited replay dimensions');

@@ -7,7 +7,7 @@
 //! - 结束会话时按「会话 id + 环境标记」清理整棵进程树，不留后台作业；
 //! - 读线程用 poll 带超时，会话结束后即使还有进程占着 PTY 也能退出，不泄漏线程。
 
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -18,6 +18,7 @@ use axum::body::Bytes;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
+use crate::process_cleanup::{self, Process, Target};
 use crate::proto;
 use crate::replay_mouse::ReplayMouse;
 
@@ -103,6 +104,8 @@ impl InputQueue {
         }).await.map_err(|_| "终端输入阻塞：程序没有在读取输入".to_string())?
     }
 }
+
+pub const MANAGER_STOPPED: &str = "终端服务正在停止，未创建新会话";
 
 /// 会话数超限错误的固定前缀。
 ///
@@ -686,7 +689,7 @@ pub struct Session {
     input_state: Mutex<AgentInputState>,
     // AI-ONLY-END agent-input-state-field
     input_tx: InputQueue,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    leader: Process,
     size: Mutex<PtySize>,
     /// 每个客户端一条队列，队列里放的是**已经打包好的完整帧**（含类型字节），
     /// 直接投递给 WebSocket 即可，避免二次包帧。
@@ -729,8 +732,9 @@ impl Session {
         id: String,
         cols: u16,
         rows: u16,
-        startup: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        Process::ensure_supported().map_err(|e|
+            format!("无法安全管理 PTY 子进程：需 Linux 5.1+、可读 /proc 并允许 pidfd_send_signal（{}）", e))?;
         let shell = resolve_shell(&cfg.shell);
         let cwd = resolve_cwd(&cfg.cwd);
         // 尺寸必须在这里再钳一次：HTTP / WebSocket 传进来的值未必经过校验，
@@ -791,7 +795,7 @@ impl Session {
         }
         // AI-ONLY-END prompt-rcfile-use
 
-        let child = match pair.slave.spawn_command(cmd) {
+        let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
             Err(e) => {
                 // AI-ONLY-BEGIN prompt-rcfile-cleanup-spawn-err
@@ -804,7 +808,26 @@ impl Session {
             }
         };
         let pid = child.process_id();
-        let killer = child.clone_killer();
+        // Capture *before* the wait thread starts. Even an already exited child
+        // is still ours (unreaped here), so the PID cannot name another process.
+        let leader = match pid.and_then(|pid| Process::open(pid).ok()) {
+            Some(process) => process,
+            None => {
+                // No waiter exists yet. Clean up this direct child on init failure;
+                // do not publish a shell that we cannot subsequently identify.
+                if let Some(pid) = pid.filter(|pid| *pid > 1) {
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+                } else {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                // AI-ONLY-BEGIN prompt-rcfile-cleanup-identity-error
+                #[cfg(feature = "ai")]
+                remove_prompt_rcfile(&id);
+                // AI-ONLY-END prompt-rcfile-cleanup-identity-error
+                return Err("未能绑定 PTY 子进程身份，已取消创建".into());
+            }
+        };
 
         let (input_tx, mut input_rx) = InputQueue::new(INPUT_QUEUE, INPUT_QUEUE_BYTES);
         // 读线程要用的 master fd：poll 用它等待「有数据可读」。
@@ -823,7 +846,7 @@ impl Session {
             input_state: Mutex::new(AgentInputState::default()),
             // AI-ONLY-END agent-input-state-init
             input_tx,
-            killer: Mutex::new(Some(killer)),
+            leader,
             size: Mutex::new(size),
             clients: Mutex::new(Vec::new()),
             replay: Mutex::new(Vec::new()),
@@ -866,7 +889,6 @@ impl Session {
         // 独立 wait 立即回收进程；通知客户端前允许读线程排完剩余字节，但不无限等 EOF。
         let (reader_done, reader_finished) = std::sync::mpsc::channel::<()>();
         let weak_child = Arc::downgrade(&session);
-        let mut child = child;
         tokio::task::spawn_blocking(move || {
             let info = match child.wait() {
                 Ok(st) => ExitInfo {
@@ -941,21 +963,23 @@ impl Session {
             let _ = reader_done.send(());
         });
 
+        Ok(session)
+    }
+
+    fn queue_startup(self: &Arc<Self>, startup: Option<String>) {
         // 新会话自动键入的命令：等 shell 吐出第一段输出（提示符）后再发送，
         // 这样即使命令不存在，shell 也只是报一行错，不会连提示符一起吃掉。
         if let Some(command) = startup.filter(|c| !c.trim().is_empty()) {
             if !command_available(&command) {
-                crate::log_warn!(
-                    "启动命令的第一段在 PATH 中找不到，仍会照常键入: {}",
-                    crate::log::preview(&command, 120)
-                );
+                crate::log_warn!("启动命令的第一段在 PATH 中找不到，仍会照常键入");
             }
-            let weak = Arc::downgrade(&session);
+            let weak = Arc::downgrade(self);
             tokio::spawn(async move {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
                     match weak.upgrade() {
                         Some(s) => {
+                            if !s.accepts_input() { return; }
                             if s.first_output.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -975,8 +999,6 @@ impl Session {
                 }
             });
         }
-
-        Ok(session)
     }
 
     /// 输出分发给所有客户端，并写入回放缓冲区。
@@ -1367,22 +1389,21 @@ impl Session {
         Ok(())
     }
 
-    /// 调整 PTY 尺寸。
-    pub fn resize(&self, cols: u16, rows: u16) {
-        if cols == 0 || rows == 0 {
-            return;
-        }
+    /// Apply only supplied dimensions. Publish the size we actually set, not
+    /// values from the request (e.g. on reconnect or after the PTY has exited).
+    pub fn resize(&self, cols: Option<u16>, rows: Option<u16>) -> (u16, u16) {
         let mut size = self.size.lock().unwrap_or_else(|e| e.into_inner());
-        if size.cols == cols && size.rows == rows {
-            return;
+        let cols = cols.map(|n| n.clamp(2, MAX_COLS)).unwrap_or(size.cols);
+        let rows = rows.map(|n| n.clamp(2, MAX_ROWS)).unwrap_or(size.rows);
+        if (size.cols, size.rows) != (cols, rows) && self.accepts_input() {
+            let next = PtySize { cols, rows, ..*size };
+            let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+            if master.resize(next).is_ok() {
+                *size = next;
+                self.touch();
+            }
         }
-        size.cols = cols;
-        size.rows = rows;
-        let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = master.resize(*size);
-        drop(master);
-        drop(size);
-        self.touch();
+        (size.cols, size.rows)
     }
 
     /// 给 PTY 的**前台进程组**发信号。
@@ -1403,16 +1424,19 @@ impl Session {
         }
     }
 
-    /// 结束会话：先杀进程组，再杀子进程。
     /// 结束会话：把整个终端进程树（shell、前台 TUI、后台作业、nohup 出去的进程）
     /// 一起收掉，并让读线程在 1 秒内自行退出。
     ///
     /// 为什么不能只杀 shell：交互式 shell 开了作业控制，每条命令 / 后台作业
     /// 都有自己的进程组，`killpg(shell_pid)` 只打在 shell 自己那一组上；
     /// 旧实现里 `sleep 999 &` 这类后台作业在标签页关掉后仍然活着（已实际复现）。
-    /// 现在按「会话 id + environ 标记」扫 /proc，整棵树一起清。
+    /// 按已绑定的会话首领与子进程标记检查 /proc，通过稳定句柄发信号。
     pub fn kill(&self) {
         self.kill_inner(true);
+    }
+
+    fn cleanup_target(&self) -> Target<'_> {
+        Target { leader: &self.leader, marker: &self.marker }
     }
 
     fn kill_inner(&self, scan_tree: bool) {
@@ -1425,26 +1449,8 @@ impl Session {
         self.shutdown.store(true, Ordering::Relaxed);
         self.input_tx.bytes.close();
 
-        if let Some(pid) = self.pid {
-            // 1) 先拿到整棵树的 pid 列表（扫描期间 shell 可能还在 fork，
-            //    所以后面还会补一次 killpg）
-            if scan_tree {
-                let targets = vec![(pid, self.marker.clone())];
-                kill_session_processes(&targets);
-            }
-            // 2) 只有确认该进程仍是进程组组长时才 killpg，避免 PID 复用误杀无关进程组。
-            if process_group_of(pid) == Some(pid as i32) {
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
-            }
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
-        // 3) portable-pty 的 killer（Unix 上是 SIGHUP）兼容无 /proc 的环境
-        if let Some(mut killer) = self.killer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = killer.kill();
+        if scan_tree {
+            process_cleanup::kill_sessions(&[self.cleanup_target()]);
         }
         // AI-ONLY-BEGIN prompt-rcfile-kill
         #[cfg(feature = "ai")]
@@ -1687,165 +1693,33 @@ impl Session {
 
 /// 读取 `/proc/<pid>/stat` 中 comm 之后的字段（comm 里可能有空格/括号，
 /// 所以从最后一个 `)` 之后开始切）。
-fn proc_stat_fields(pid: u32) -> Option<Vec<String>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 1..)?.trim();
-    Some(rest.split_whitespace().map(|s| s.to_string()).collect())
+fn proc_stat_field<T: std::str::FromStr>(pid: u32, idx: usize) -> Option<T> {
+    process_cleanup::stat_field(&std::fs::read(format!("/proc/{pid}/stat")).ok()?, idx)
 }
 
 /// 进程的 /proc starttime（第 22 个字段）。
 fn proc_start_time(pid: u32) -> Option<u64> {
-    proc_stat_fields(pid)?.get(19)?.parse().ok()
+    proc_stat_field(pid, 19)
 }
 
 /// 进程所在进程组（第 5 个字段）。
 fn proc_pgrp(pid: u32) -> Option<i32> {
-    proc_stat_fields(pid)?.get(2)?.parse().ok()
+    proc_stat_field(pid, 2)
 }
 
+#[cfg(test)]
 /// 进程所属会话 id（第 6 个字段）。
 ///
 /// portable-pty 在 exec 前调了 setsid()，所以 shell 是会话首领，
 /// 它的子孙（含前台 TUI、后台作业）默认都继承这个会话 id，
 /// 除非它们自己再 setsid。
 fn proc_session(pid: u32) -> Option<i32> {
-    proc_stat_fields(pid)?.get(3)?.parse().ok()
+    proc_stat_field(pid, 3)
 }
 
-/// `/proc/<pid>/environ` 里是否有 `KEY=VALUE`。
-///
-/// environ 是 exec 时的初始环境，子进程 setenv 不会改变它，
-/// 所以这个标记能稳定地跟上整棵进程树（包括 setsid 逃跑的守护进程）。
-fn proc_environ_has(pid: u32, key: &str, value: &str) -> bool {
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
-    };
-    let mut needle = Vec::with_capacity(key.len() + value.len() + 1);
-    needle.extend_from_slice(key.as_bytes());
-    needle.push(b'=');
-    needle.extend_from_slice(value.as_bytes());
-    raw.split(|b| *b == 0).any(|item| item == needle.as_slice())
-}
-
-/// 杀掉给定会话的所有进程（一次 /proc 扫描）。
-///
-/// 匹配条件（满足任一即可）：
-///   * 进程就是会话首领本身；
-///   * 进程的 session id 等于会话首领 pid（子孙进程）；
-///   * 进程环境里的 `NAS_WEBTERM_SESSION` 等于该会话的标记（setsid 逃跑的也能找到）。
-///
-/// 永远不会杀 pid 1 和本进程自己。
-fn kill_session_processes(targets: &[(u32, String)]) {
-    if targets.is_empty() {
-        return;
-    }
-    let self_pid = std::process::id();
-    let mut victims: Vec<i32> = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        // 没有 /proc 只能退回按 pid 杀（调用方还会补 killpg）
-        for (pid, _) in targets {
-            victims.push(*pid as i32);
-        }
-        for pid in victims {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-        return;
-    };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid <= 1 || pid == self_pid {
-            continue;
-        }
-        let sid = proc_session(pid);
-        let mut hit = false;
-        for (leader, marker) in targets {
-            if pid == *leader || sid == Some(*leader as i32) {
-                hit = true;
-                break;
-            }
-            if !marker.is_empty() && proc_environ_has(pid, SESSION_ENV, marker) {
-                hit = true;
-                break;
-            }
-        }
-        if hit {
-            victims.push(pid as i32);
-        }
-    }
-    for pid in victims {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-}
-
-/// 服务启动时清理上一次运行留下的孤儿终端进程。
-///
-/// 场景：服务被 panic / OOM / SIGKILL 干掉（panic = abort，没有析构），
-/// PTY 里的 shell 与后台作业会变成孤儿继续跑，占内存、占端口、占 root 权限。
-/// 这里按「安装实例标记」扫一遍 /proc：本进程刚启动，不可能有它自己的子进程带这个标记，
-/// 所以命中者一定是同一个安装上一次运行残留的（另一个实例的标记不同，不会被误杀）。
-///
-/// 返回清理的进程数。
-///
-/// 注意：调用方必须先确认本应用没有第二个实例在运行（unix socket 已绑定成功）。
+/// 清理上一实例遗留的进程。调用前必须先独占监听地址。
 pub fn kill_orphan_processes(instance_tag: &str) -> usize {
-    if instance_tag.is_empty() {
-        return 0;
-    }
-    let self_pid = std::process::id();
-    let mut victims: Vec<i32> = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return 0;
-    };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid <= 1 || pid == self_pid {
-            continue;
-        }
-        // 先看进程树里有没有本应用标记（父进程是 shell 也算）
-        let Some(marker) = proc_env_value(pid, APP_ENV) else {
-            continue;
-        };
-        if marker != instance_tag {
-            continue;
-        }
-        victims.push(pid as i32);
-    }
-    // 先 SIGTERM 给一次体面退出的机会，再 SIGKILL 收尾
-    for pid in &victims {
-        unsafe {
-            libc::kill(*pid, libc::SIGTERM);
-        }
-    }
-    if !victims.is_empty() {
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    for pid in &victims {
-        unsafe {
-            libc::kill(*pid, libc::SIGKILL);
-        }
-    }
-    victims.len()
-}
-
-/// 读 `/proc/<pid>/environ` 里某个键的值。
-fn proc_env_value(pid: u32, key: &str) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let mut prefix = Vec::with_capacity(key.len() + 1);
-    prefix.extend_from_slice(key.as_bytes());
-    prefix.push(b'=');
-    raw.split(|b| *b == 0)
-        .find(|item| item.starts_with(&prefix))
-        .map(|item| String::from_utf8_lossy(&item[prefix.len()..]).to_string())
+    process_cleanup::kill_orphans(instance_tag)
 }
 
 /// shell 进程组里还活着的直接子进程（提示符主题工具、命令替换等）。
@@ -1907,6 +1781,8 @@ pub struct SessionManager {
     cfg: Config,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     creating: AtomicUsize,
+    // Changed and observed under the sessions mutex at admission/publication.
+    stopping: AtomicBool,
     seq: AtomicU64,
 }
 
@@ -1920,6 +1796,7 @@ impl SessionManager {
             cfg,
             sessions: Mutex::new(HashMap::new()),
             creating: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
             seq: AtomicU64::new(0),
         })
     }
@@ -1950,11 +1827,31 @@ impl SessionManager {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<Session>, String> {
+        let slot = self.reserve_session()?;
+        let id = self.next_id();
+        let session = Session::spawn(&self.cfg, id.clone(), cols, rows)?;
+        self.publish_session(slot, session.clone())?;
+        session.queue_startup(startup);
+        crate::log_info!(
+            "会话已创建：{} (pid={}, shell={}, {}x{})",
+            id,
+            session.pid.unwrap_or(0),
+            session.shell,
+            cols,
+            rows
+        );
+        Ok(session)
+    }
+
+    fn reserve_session(&self) -> Result<PendingSessionSlot<'_>, String> {
         // A disconnected shell/TUI is still the user's running job. At quota only
         // reclaim an exited, detached session; reconnecting and newly-created
         // sessions get the same protection as a currently attached tab.
         let (exited, slot) = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(MANAGER_STOPPED.into());
+            }
             let full = guard.len().saturating_add(self.creating.load(Ordering::Relaxed))
                 >= self.cfg.max_sessions;
             let exited = if full {
@@ -1975,22 +1872,21 @@ impl SessionManager {
             s.kill();
         }
 
-        let id = self.next_id();
-        let session = Session::spawn(&self.cfg, id.clone(), cols, rows, startup)?;
-        {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(id.clone(), session.clone());
-            drop(slot);
+        Ok(slot)
+    }
+
+    fn publish_session(&self, slot: PendingSessionSlot<'_>, session: Arc<Session>) -> Result<(), String> {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::Relaxed) {
+            // fork/exec happens outside the lock. A shutdown between reserve and
+            // publish must reap this child rather than return a live, untracked PTY.
+            drop(guard);
+            session.kill();
+            return Err(MANAGER_STOPPED.into());
         }
-        crate::log_info!(
-            "会话已创建：{} (pid={}, shell={}, {}x{})",
-            id,
-            session.pid.unwrap_or(0),
-            session.shell,
-            cols,
-            rows
-        );
-        Ok(session)
+        guard.insert(session.id.clone(), session);
+        drop(slot);
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
@@ -2035,6 +1931,7 @@ impl SessionManager {
     pub fn kill_all(&self) {
         let sessions: Vec<Arc<Session>> = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            self.stopping.store(true, Ordering::Relaxed);
             guard.drain().map(|(_, s)| s).collect()
         };
         if sessions.is_empty() {
@@ -2043,15 +1940,12 @@ impl SessionManager {
         crate::log_info!("正在结束 {} 个会话", sessions.len());
         // 先把所有会话的「首领 pid + 标记」收齐，再只扫描一次 /proc：
         // 否则 32 个会话 × 每次全表扫描，停机要多花好几百毫秒。
-        let targets: Vec<(u32, String)> = sessions
-            .iter()
-            .filter_map(|s| s.pid.map(|pid| (pid, s.marker.clone())))
-            .collect();
+        let targets: Vec<_> = sessions.iter().map(|s| s.cleanup_target()).collect();
         for s in &sessions {
             s.shutdown.store(true, Ordering::Relaxed);
             s.alive.store(false, Ordering::Relaxed);
         }
-        kill_session_processes(&targets);
+        process_cleanup::kill_sessions(&targets);
         for s in &sessions {
             s.kill_inner(false);
         }
@@ -2359,15 +2253,6 @@ fn safe_cut_point(buf: &[u8], from: usize) -> Option<usize> {
     }
     // 序列跨过了 from：把裁剪点推到序列之后
     sequence_end(&buf[esc..]).map(|end| (esc + end + 1).min(buf.len()))
-}
-
-/// 解析 /proc/<pid>/stat 中的进程组号。
-pub fn process_group_of(pid: u32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
-    let close = stat.rfind(')')?;
-    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    // stat 字段：state(0) ppid(1) pgrp(2)
-    rest.get(2)?.parse().ok()
 }
 
 fn random_u32() -> u32 {
@@ -2736,6 +2621,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_declines_new_sessions_and_reaps_inflight_spawn() {
+        let mgr = SessionManager::new(Config {
+            shell: "/bin/cat".into(), cwd: "/tmp".into(), ..Config::default()
+        });
+        let id = mgr.next_id();
+        let slot = mgr.reserve_session().unwrap();
+        let late = Session::spawn(&mgr.cfg, id.clone(), 80, 24).unwrap();
+        let mut late_client = late.attach();
+        mgr.kill_all(); // deterministic signal between fork and publication
+        assert_eq!(mgr.publish_session(slot, late.clone()).unwrap_err(), MANAGER_STOPPED);
+        assert_eq!(mgr.creating.load(Ordering::Relaxed), 0);
+        assert!(mgr.get(&id).is_none());
+        assert!(!late.accepts_input());
+        tokio::time::timeout(Duration::from_secs(5), &mut late_client.exited)
+            .await.expect("late PTY child must be reaped").unwrap();
+        assert_eq!(mgr.create(None, 80, 24).err().as_deref(), Some(MANAGER_STOPPED));
+        assert_eq!(mgr.seq.load(Ordering::Relaxed), 1, "closed manager must not fork");
+        mgr.kill_all(); // idempotent after late publication is rejected
+    }
+
+    #[tokio::test]
     async fn failed_spawn_releases_reserved_slot() {
         let mgr = SessionManager::new(Config {
             shell: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(), cwd: "/tmp".into(),
@@ -2755,7 +2661,7 @@ mod tests {
         struct Cleanup(Arc<Session>);
         impl Drop for Cleanup { fn drop(&mut self) { self.0.kill(); } }
         let cfg = Config { shell: "/bin/bash".into(), cwd: "/tmp".into(), ..Config::default() };
-        let session = Session::spawn(&cfg, format!("s-agent-fg-{}", std::process::id()), 80, 24, None).unwrap();
+        let session = Session::spawn(&cfg, format!("s-agent-fg-{}", std::process::id()), 80, 24).unwrap();
         let _cleanup = Cleanup(session.clone());
         assert!(session.wait_for_prompt(0, 4000).await.1.is_some());
         assert!(session.top_shell_foreground());
@@ -2799,7 +2705,6 @@ mod tests {
             format!("s-test-replay-{}", std::process::id()),
             80,
             24,
-            None,
         )
         .unwrap();
         let _cleanup = Cleanup(session.clone());
@@ -2848,7 +2753,6 @@ mod tests {
             format!("s-test-split-{}", std::process::id()),
             80,
             24,
-            None,
         )
         .unwrap();
         for (head, tail) in [
@@ -2876,7 +2780,7 @@ mod tests {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             ..Config::default()
         };
-        let session = Session::spawn(&cfg, format!("s-test-alt-{}", std::process::id()), 80, 24, None)
+        let session = Session::spawn(&cfg, format!("s-test-alt-{}", std::process::id()), 80, 24)
             .unwrap();
         let push = |bytes: &[u8]| session.push_output(bytes);
         // DEC 1047 enters the same alternate buffer. Split the first mode across PTY reads.
@@ -2908,7 +2812,7 @@ mod tests {
             fn drop(&mut self) { self.0.kill(); }
         }
         let cfg = Config { shell: "/bin/cat".into(), cwd: "/tmp".into(), ..Config::default() };
-        let session = Session::spawn(&cfg, format!("s-test-wheel-{}", std::process::id()), 80, 24, None).unwrap();
+        let session = Session::spawn(&cfg, format!("s-test-wheel-{}", std::process::id()), 80, 24).unwrap();
         let _cleanup = Cleanup(session.clone());
         let push = |data: &[u8]| session.push_output(data);
         push(b"\x1b[?1000;1006h");
@@ -2951,7 +2855,7 @@ mod tests {
             ..Config::default()
         };
         let session =
-            Session::spawn(&cfg, format!("s-test-replay-cap-{}", std::process::id()), 80, 24, None)
+            Session::spawn(&cfg, format!("s-test-replay-cap-{}", std::process::id()), 80, 24)
                 .unwrap();
         let mut replay = session.replay.lock().unwrap();
         replay.reserve_exact(REPLAY_HARD_CAP);
@@ -2979,7 +2883,6 @@ mod tests {
             format!("s-test-full-exit-{}", std::process::id()),
             80,
             24,
-            None,
         )
         .unwrap();
         let mut client = session.attach();
@@ -3025,7 +2928,6 @@ mod tests {
             format!("s-test-queue-budget-{}", std::process::id()),
             80,
             24,
-            None,
         )
         .unwrap();
         let mut client = session.attach();
@@ -3224,7 +3126,7 @@ mod tests {
     #[test]
     fn kill_helpers_are_safe_noops() {
         // 空目标 / 空应用名都不能误杀，也不能 panic
-        kill_session_processes(&[]);
+        process_cleanup::kill_sessions(&[]);
         assert_eq!(kill_orphan_processes(""), 0);
         // 不存在的应用名：扫描 /proc 但一个都不匹配
         assert_eq!(kill_orphan_processes("nas-webterm-no-such-app-xyz"), 0);

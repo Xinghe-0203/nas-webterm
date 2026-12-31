@@ -100,6 +100,7 @@ case_run timeout 90s node tools/verify-shortcuts.mjs --url "$base/" --without-cl
 case_run timeout 35s node tools/verify-vt.mjs --url "$base/" --screenshot "$LAB"
 case_run timeout 80s node tools/verify-reconnect-browser.mjs --url "$base/" --wheel-fixture 1
 case_run timeout 25s node tools/verify-terminal-exit.mjs "$base/"
+case_run timeout 25s node tools/verify-cleanup.mjs --url "$base/"
 case_run timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
 case_run timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 timeout 100s python3 tools/verify-agent-protocol.py "$BIN"
