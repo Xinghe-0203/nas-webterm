@@ -7,5 +7,6 @@ bash "${SCRIPT_DIR}/main" __check_paths || exit 1
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/nas-webterm/home}"
 
+bash "${SCRIPT_DIR}/save_settings" --check-install || exit 1
 umask 077
 mkdir -p -- "${PKG_VAR}" "${PKG_HOME}"

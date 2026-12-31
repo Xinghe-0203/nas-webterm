@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from './browser-proof';
 import { Terminal } from '@xterm/xterm';
 import { TerminalWheel } from './wheel';
 import { FitAddon } from '@xterm/addon-fit';
@@ -59,6 +60,7 @@ export interface TerminalSessionOpts {
   onReady?: (info: ReadyInfo) => void;
   onExit?: (info: { code: number; signal: number | null }) => void;
   onTitle?: (title: string) => void;
+  onSearch?: (index: number, count: number) => void;
   onState?: (state: ConnState) => void;
   /** 终端行列数变化（底部状态栏用） */
   onSize?: (cols: number, rows: number) => void;
@@ -161,6 +163,7 @@ export class TerminalSession {
 
   private opts: TerminalSessionOpts;
   private ws: WebSocket | null = null;
+  private preparingWs: AbortController | null = null;
   private term: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
   private searchAddon: SearchAddon | null = null;
@@ -265,7 +268,9 @@ export class TerminalSession {
     term.loadAddon(fitAddon);
 
     // 搜索（Ctrl+Shift+F）：日志里找关键字比翻屏快得多
-    const searchAddon = new SearchAddon();
+    // Avoid thousands of DOM decorations for a common term in a long log.
+    const searchAddon = new SearchAddon({ highlightLimit: 128 });
+    searchAddon.onDidChangeResults(r => this.opts.onSearch?.(r.resultIndex, r.resultCount));
     term.loadAddon(searchAddon);
     this.searchAddon = searchAddon;
 
@@ -462,6 +467,30 @@ export class TerminalSession {
     if (this.disposed || this.restarting || this.fatal || this.ws || this.retryTimer !== null) return;
     this.setState('connecting');
 
+    if (document.documentElement.dataset.fnGatewayProof === 'required') {
+      if (this.preparingWs) return;
+      const ctl = this.preparingWs = new AbortController();
+      const timeout = window.setTimeout(() => ctl.abort(), 7000);
+      void fetch(`${this.opts.base}api/browser-proof`, {signal: ctl.signal, cache: 'no-store'})
+        .then(async r => {
+          if (!r.ok) throw new Error('gateway');
+          const {proof} = await r.json();
+          if (typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) throw new Error('gateway');
+          if (this.preparingWs !== ctl || this.disposed || this.restarting || this.fatal || this.ws) return;
+          this.openSocket(['nas-webterm.v1', 'nwt.' + proof]);
+        }).catch(() => {
+          if (this.preparingWs !== ctl || this.disposed || this.restarting || this.fatal) return;
+          this.setState('offline'); this.scheduleRetry();
+        }).finally(() => {
+          window.clearTimeout(timeout);
+          if (this.preparingWs === ctl) this.preparingWs = null;
+        });
+      return;
+    }
+    this.openSocket();
+  }
+
+  private openSocket(protocols?: string[]): void {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams();
     const requestedSid = this.sid;
@@ -477,7 +506,7 @@ export class TerminalSession {
     try {
       // 网关注入绝对路径，本地开发回退到 ./；两者都按同源目录解析。
       const path = new URL(`${this.opts.base}api/ws`, location.href).pathname;
-      ws = new WebSocket(`${proto}//${location.host}${path}?${params.toString()}`);
+      ws = new WebSocket(`${proto}//${location.host}${path}?${params.toString()}`, protocols);
     } catch {
       this.setState('offline');
       this.scheduleRetry();
@@ -781,14 +810,17 @@ export class TerminalSession {
    *
    * `backward` = 往回找；`incremental` = 输入过程中即时跳转（不累积装饰）。
    */
-  searchFind(query: string, backward = false, incremental = false): boolean {
+  searchFind(query: string, backward = false, incremental = false, caseSensitive = false, wholeWord = false): boolean {
     const addon = this.searchAddon;
     if (!addon) return false;
     if (!query) {
       addon.clearDecorations();
       return false;
     }
-    const options = { caseSensitive: false, regex: false, incremental };
+    const options = { caseSensitive, wholeWord, regex: false, incremental, decorations: {
+      matchBorder: '#a97923', matchOverviewRuler: '#a97923',
+      activeMatchBorder: '#649afd', activeMatchColorOverviewRuler: '#649afd',
+    } };
     return backward ? addon.findPrevious(query, options) : addon.findNext(query, options);
   }
 
@@ -993,6 +1025,7 @@ export class TerminalSession {
   }
 
   private disconnectSocket(): void {
+    this.preparingWs?.abort(); this.preparingWs = null;
     const ws = this.ws;
     this.ws = null;
     this.clearReadyTimeout();

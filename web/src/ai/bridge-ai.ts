@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from '../browser-proof';
 /**
  * AI 版的 AI 桥接：把面板、agent、设置窗串起来。
  *
@@ -19,10 +20,17 @@ import {
   type ConversationSummary,
 } from './history';
 
+const auditActionLabel: Record<string, string> = {
+  proposed:'提出命令', armed:'已核对，未执行', approved:'已批准', skipped:'跳过',
+  stop:'停止请求', blocked:'已拦截', dispatch_intent:'准备写入终端',
+  dispatched:'已写入终端', observed:'收到执行结果', interrupted:'已中断',
+};
+
 export interface AiBridgeDeps {
   base: string;
   /** 取当前标签页的服务端会话 id */
   getSid: () => string;
+  getTargetLabel?: () => string;
   /** 往当前标签页的 PTY 写输入 */
   sendRaw: (text: string) => void;
   /** 在终端里写一行系统提示 */
@@ -106,6 +114,7 @@ export class AiBridgeImpl implements AiBridge {
     this.runner = new AgentRunner({
       base,
       getSid,
+      getTargetLabel: this.deps.getTargetLabel,
       panel: this.panel,
       onState: (state) => {
         this.setLauncherState(state);
@@ -123,7 +132,7 @@ export class AiBridgeImpl implements AiBridge {
 
   // A stalled management request must not lock the editor indefinitely. Include
   // response-body reads in the deadline; never automatically retry a write.
-  private settingsRequest<T>(path: 'config' | 'memory', patch?: object): Promise<T> {
+  private settingsRequest<T>(path: 'config' | 'memory' | 'audit', patch?: object): Promise<T> {
     return withRequestTimeout(async signal => {
       const res = await fetch(`${this.deps.base}api/ai/${path}`, {
         credentials: 'same-origin',
@@ -151,6 +160,7 @@ export class AiBridgeImpl implements AiBridge {
 
   private applyConfig(cfg: AiPublicConfig): void {
     this.cfg = cfg;
+    this.runner?.setReadOnly(cfg.readOnly === true);
     this.panel.setModel(cfg.model);
     this.panel.setReady(Boolean(cfg.enabled && cfg.hasKey));
   }
@@ -421,6 +431,10 @@ export class AiBridgeImpl implements AiBridge {
     memory.value = '';
     memory.placeholder = '正在读取长期记忆…';
     const session = ++this.settingsSession;
+    const audit = el.querySelector<HTMLDetailsElement>('#ai-audit');
+    if (audit) audit.open = false;
+    document.getElementById('ai-audit-list')?.replaceChildren();
+    document.getElementById('ai-audit-status')?.replaceChildren();
     this.setSettingsLocked(true);
     this.settingsStatus('正在读取设置…');
     this.bindWindowHint();
@@ -506,6 +520,35 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    const auditBtn = el.querySelector<HTMLButtonElement>('#ai-audit-refresh')!;
+    auditBtn.addEventListener('click', async () => {
+      if (!this.canEditSettings() || auditBtn.disabled) return;
+      const session = this.settingsSession;
+      const status = el.querySelector<HTMLElement>('#ai-audit-status')!;
+      const list = el.querySelector<HTMLOListElement>('#ai-audit-list')!;
+      auditBtn.disabled = true;
+      status.textContent = '正在读取…';
+      list.replaceChildren();
+      try {
+        const data = await this.settingsRequest<{ events: {at:number; action:string; step?:number; exitCode?:number}[]; persistent:boolean }>('audit');
+        if (!this.currentSettings(session)) return;
+        if (!Array.isArray(data?.events)) throw new Error();
+        const rows = data.events.slice(0, 128).map(event => {
+          const row = document.createElement('li');
+          const at = new Date(event.at);
+          // Only render fields in the metadata schema. Never dump the raw response.
+          row.textContent = (Number.isFinite(at.getTime()) ? at.toLocaleTimeString() : '时间未知')
+            + ' · ' + (Object.prototype.hasOwnProperty.call(auditActionLabel, event.action) ? auditActionLabel[event.action] : '其他事件')
+            + (Number.isSafeInteger(event.step) ? ' · 第 ' + (Number(event.step) + 1) + ' 步' : '')
+            + (Number.isInteger(event.exitCode) ? ' · 退出码 ' + event.exitCode : '');
+          return row;
+        });
+        list.replaceChildren(...rows);
+        status.textContent = (rows.length ? '最近 ' + rows.length + ' 条' : '暂无事件') + (data.persistent ? ' · 已启用磁盘记录' : ' · 仅内存记录');
+      } catch {
+        if (this.currentSettings(session)) status.textContent = '无法读取记录，请检查服务版本与连接后重试。';
+      } finally { auditBtn.disabled = false; }
+    });
     el.addEventListener('cancel', () => { this.invalidateSettings(); });
     el.addEventListener('input', () => this.cancelProbe());
     el.addEventListener('change', () => this.cancelProbe());
@@ -659,6 +702,8 @@ export class AiBridgeImpl implements AiBridge {
     const patch: Record<string, unknown> = {
       ...provider,
       enabled: ($('ai-cfg-enabled') as HTMLInputElement).checked,
+      ...(typeof this.cfg?.readOnly === 'boolean'
+        ? { readOnly: ($('ai-cfg-readonly') as HTMLInputElement).checked } : {}),
       ...(provider.protocol === 'openai' ? {
         temperature: Number(($('ai-cfg-temp') as HTMLInputElement).value),
         reasoningEffort: ($('ai-cfg-effort') as HTMLSelectElement).value,
@@ -785,6 +830,11 @@ export class AiBridgeImpl implements AiBridge {
       return;
     }
     ($('ai-cfg-enabled') as HTMLInputElement).checked = cfg.enabled;
+    const readOnly = $('ai-cfg-readonly') as HTMLInputElement;
+    readOnly.checked = cfg.readOnly === true;
+    readOnly.disabled = typeof cfg.readOnly !== 'boolean';
+    $('ai-cfg-readonly-help').textContent = readOnly.disabled ? '此服务端未报告只读模式，请升级到配套的 AI 版安装包。' :
+      '只限制 AI 命令，不影响手动终端或已经运行的命令。终端输出是否发送给模型，由「上下文与记忆」另行设置。';
     ($('ai-cfg-protocol') as HTMLSelectElement).value = cfg.protocol ?? 'openai';
     ($('ai-cfg-base') as HTMLInputElement).value = cfg.baseUrl;
     ($('ai-cfg-key') as HTMLInputElement).value = '';

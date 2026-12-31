@@ -12,6 +12,7 @@ const bundle = esbuild.buildSync({
 }).outputFiles[0].text;
 const { AgentRunner } = await import('data:text/javascript;base64,' + Buffer.from(bundle).toString('base64'));
 globalThis.window = globalThis;
+globalThis.location = new URL("http://127.0.0.1/"); // Match the browser origin in the API wrapper.
 
 function response(id, events) {
   return new Response(events.map(([seq, data]) =>
@@ -32,6 +33,7 @@ function fixture() {
     appendMarkdown() {},
     endAssistant() {},
     setStatus() {},
+    setScope() {},
     startThinking() {},
     appendThinking() {},
     endThinking() {},

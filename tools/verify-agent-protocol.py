@@ -21,12 +21,13 @@ import time
 
 import agent_anthropic_fixture as claude
 import agent_memory_fixture as memory
+import agent_policy_fixture as policy
 
 
 CASES = ("legacy-xml", "native-run", "native-json", "dsml-ascii", "dsml-wide",
          "resume-once", "native-skip", "native-stop", "native-nonzero",
          "bad-close", "truncated", "multiple", "provider-error", "text-only",
-         "native-parallel", "native-cut", "native-bad-args", "native-loop", "native-python", "native-interrupt", "openai-probe") + claude.CASES + memory.CASES
+         "native-parallel", "native-cut", "native-bad-args", "native-loop", "native-python", "native-interrupt", "openai-probe") + claude.CASES + memory.CASES + policy.CASES
 INVALID = {"bad-close", "truncated", "multiple", "provider-error",
            "native-parallel", "native-cut", "native-bad-args"} | claude.INVALID
 NO_EXEC = INVALID | {"native-skip", "native-stop", "text-only", "anthropic-skip", "anthropic-refusal"}
@@ -44,6 +45,9 @@ def check(value, message):
 def shell(case):
     # All effects are confined to the temporary working directory. The computed
     # output is deliberately absent from both user text and the command string.
+    if case == "policy-confirm":
+        # Inert text intentionally classifies as a disk-tool warning, no disk tool runs.
+        return "printf '%s' 'mkfs' > /dev/null; printf x >> policy-confirm.count; printf 'probe=42'"
     if case == "native-interrupt":
         return "python3 native-interrupt.py; printf x >> native-interrupt.late"
     if case == "native-python":
@@ -140,7 +144,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             claude.respond(self, case, body, turn, shell(case), RESULT)
             return
         text, call = RESULT, None
-        if (turn == 1 and case != "openai-probe") or (case == "native-loop" and turn == 2):
+        if (turn == 1 and case != "openai-probe") or (case == "native-loop" and turn == 2) or case == "policy-failure-loop":
             if case == "provider-error":
                 self.send_error(503, "fixture unavailable")
                 return
@@ -155,7 +159,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                     text = text[:text.rfind("</")]
             else:
                 text = ""
-                args = {"command": shell(case), "purpose": "本地回归"}
+                cmd = f"printf {turn} >> policy-failure-loop.count; false" if case == "policy-failure-loop" else shell(case)
+                args = {"command": cmd, "purpose": "本地回归"}
                 call = {"id": CALL_ID if turn == 1 else "call_again", "type": "function", "function": {
                     "name": "execute_command", "arguments": json.dumps(args, ensure_ascii=False)}}
                 if case == "native-bad-args":
@@ -230,12 +235,14 @@ def events(response):
 
 def run_case(port, provider, case, home):
     provider.case, provider.bodies, provider.auth_ok = case, [], []
-    is_claude = case in claude.CASES
+    is_claude = case in claude.CASES or case=="policy-anthropic"
     api(port, "/ai/config", {"stream": case not in {"native-json", "anthropic-json"},
                              "protocol": "anthropic" if is_claude else "openai",
                              "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1",
                              "model": "claude-test" if is_claude else "deepseek-flash",
                              "apiKey": "fixture-claude" if is_claude else "fixture-openai"})
+    if case in policy.CASES:
+        return policy.run(port,provider,case,home,api,request,events,check,shell)
     if case in memory.CASES:
         return memory.run(port, provider, case, api, request, events, check)
     if case.endswith("-probe"):
@@ -301,7 +308,11 @@ def run_case(port, provider, case, home):
                         check(response.status == 200, f"resume HTTP {response.status}")
                         resumed = True
                     decision = {"native-skip": "skip", "anthropic-skip": "skip", "native-stop": "stop"}.get(case, "run")
-                    api(port, "/ai/agent/decide", {**ident, "step": frame["step"],
+                    extra = {}
+                    if decision=="run" and frame.get("requiresSecondConfirmation"):
+                        armed=api(port,"/ai/agent/decide",{**ident,"step":frame["step"],"decision":"arm"})
+                        extra["confirmToken"]=armed["data"]["confirmToken"]
+                    api(port, "/ai/agent/decide", {**ident, **extra, "step": frame["step"],
                                                    **({"command": frame["command"]} if decision == "run" else {}),
                                                    "decision": decision})
                     if case == "resume-once" and resumed:

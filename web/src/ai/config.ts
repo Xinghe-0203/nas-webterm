@@ -19,6 +19,8 @@ export interface AiPublicConfig {
   /** Missing in configs saved before native Anthropic support. */
   protocol?: ApiProtocol;
   enabled: boolean;
+  /** Enforced by the backend. Absent in older servers; never imply enforcement there. */
+  readOnly?: boolean;
   baseUrl: string;
   model: string;
   temperature: number;

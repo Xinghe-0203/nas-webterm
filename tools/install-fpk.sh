@@ -8,7 +8,7 @@
 #   4. 依次跑 install_init → install_callback，或升级时的 upgrade_init → upgrade_callback
 #
 # 用法：sudo bash tools/install-fpk.sh <path/to/app.fpk> [--upgrade]
-set -uo pipefail
+set -euo pipefail
 
 FPK="${1:-}"
 MODE="${2:-}"
@@ -23,7 +23,19 @@ VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' "${WORK}/manifest" | head
 [ -n "${APP}" ] || { echo "manifest 缺少 appname" >&2; exit 1; }
 echo "安装 ${APP} ${VER} → /var/apps/${APP}"
 
+case "$APP" in nas-webterm|nas-webterm-ai) ;; *) echo '不是本项目的应用标识' >&2; exit 1;; esac
+if [[ "$MODE" != --upgrade ]]; then
+    case "${wizard_account_mode:-ordinary}" in
+        ordinary) [[ -n "${wizard_account_name-}" ]] || { echo '请设置 wizard_account_name=<已有普通账户>；推荐通过应用中心安装。' >&2; exit 1; };;
+        root) [[ "${wizard_root_ack-}" == ROOT ]] || { echo '选择 root 须设置 wizard_root_ack=ROOT。' >&2; exit 1; };;
+        *) echo '终端账户选项无效。' >&2; exit 1;;
+    esac
+fi
 ROOT=/var/apps/${APP}
+if [[ "$MODE" == --upgrade && -r "$ROOT/manifest" ]]; then
+    TRIM_OLD_APPVER="$(awk -F= '/^version[[:space:]]*=/ {gsub(/[[:space:]]/,"",$2);print $2;exit}' "$ROOT/manifest")"
+    export TRIM_OLD_APPVER
+fi
 DATA=/vol2/@appdata/${APP}
 CENTER=/vol2/@appcenter/${APP}
 CONF=/vol2/@appconf/${APP}
@@ -72,7 +84,7 @@ if [ "${MODE}" = "--upgrade" ]; then
     [ -x "${ROOT}/cmd/upgrade_init" ] && "${ROOT}/cmd/upgrade_init" >/dev/null 2>&1
     [ -x "${ROOT}/cmd/upgrade_callback" ] && "${ROOT}/cmd/upgrade_callback" >/dev/null 2>&1
 else
-    export wizard_default_shell=/bin/bash wizard_default_cwd=/root wizard_startup_command="" \
+    export wizard_default_shell=@login wizard_default_cwd='~' wizard_startup_command="" \
            wizard_idle_minutes=0 wizard_max_sessions=32 wizard_strict_admin=true
     [ -x "${ROOT}/cmd/install_init" ] && "${ROOT}/cmd/install_init" >/dev/null 2>&1
     [ -x "${ROOT}/cmd/install_callback" ] && "${ROOT}/cmd/install_callback" >/dev/null 2>&1

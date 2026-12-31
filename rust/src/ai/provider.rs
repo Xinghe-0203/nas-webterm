@@ -118,7 +118,12 @@ pub fn request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_jso
 /// Only interactive agent rounds declare tools. Configuration probes and
 /// memory extraction remain ordinary chat and can never propose a terminal action.
 pub fn agent_request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> serde_json::Value {
-    if cfg.is_anthropic() { return super::anthropic::request(cfg, messages, true); }
+    if cfg.read_only {
+        return request_body(cfg, messages);
+    }
+    if cfg.is_anthropic() {
+        return super::anthropic::request(cfg, messages, true);
+    }
     let mut body = request_body(cfg, messages);
     body["tools"] = serde_json::json!([{"type":"function","function":{
         "name":"execute_command",

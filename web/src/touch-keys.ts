@@ -13,6 +13,11 @@ const esc = '\x1b';
 export function touchSequence(key: string, mods: Modifiers, applicationCursor: boolean): string | null {
   const ctrl = mods.has('Ctrl'), alt = mods.has('Alt'), shift = mods.has('Shift');
   const param = 1 + Number(shift) + 2 * Number(alt) + 4 * Number(ctrl);
+  if (/^F(?:[1-9]|1[0-2])$/.test(key)) {
+    const f = Number(key.slice(1)) - 1;
+    if (f < 4) return esc + (param === 1 ? 'O' : '[1;' + param) + 'PQRS'[f];
+    return esc + '[' + [15, 17, 18, 19, 20, 21, 23, 24][f - 4] + (param === 1 ? '' : ';' + param) + '~';
+  }
   if (Object.prototype.hasOwnProperty.call(cursor, key)) {
     return param === 1 ? esc + (applicationCursor ? 'O' : '[') + cursor[key] : esc + '[1;' + param + cursor[key];
   }
@@ -52,6 +57,7 @@ const keys = [
   ['PageDown', 'PgDn', '向下翻页'], ['Home', 'Home', '行首'], ['End', 'End', '行尾'],
   ['Enter', 'Enter', '回车'], ['Backspace', '⌫', '退格'], ['Delete', 'Del', '删除'],
   ['Keyboard', '键盘', '打开终端输入键盘'],
+  ...Array.from({length: 12}, (_, i) => [`F${i+1}`, `F${i+1}`, `功能键 F${i+1}`]),
 ];
 
 export class TouchKeys {

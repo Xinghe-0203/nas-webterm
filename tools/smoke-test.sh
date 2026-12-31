@@ -102,6 +102,7 @@ export TRIM_GID=""
 
 # 用当前用户可访问的目录做工作目录（root 环境下默认就是 /root）
 printf 'DEFAULT_SHELL=%s\n' "/bin/bash" > "${TMP_DIR}/var/settings.env"
+printf 'TERMINAL_IDENTITY=%s:%s\n' "$(id -un)" "$(id -u)" >> "${TMP_DIR}/var/settings.env"
 printf 'DEFAULT_CWD=%s\n' "${TMP_DIR}" >> "${TMP_DIR}/var/settings.env"
 printf 'STARTUP_COMMAND=%s\n' "" >> "${TMP_DIR}/var/settings.env"
 printf 'IDLE_MINUTES=%s\n' "5" >> "${TMP_DIR}/var/settings.env"

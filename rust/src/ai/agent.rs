@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+use crate::ai::audit::Action;
 use crate::ai::events::{EventBus, GraceTimer};
 use crate::ai::history::{now_millis, ChatHistory, HistoryBlock, HistoryCommand, HistoryTurn};
 use crate::ai::{self, AiConfig, ChatMessage};
@@ -35,6 +36,7 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 /// 正文和思考合计的任务级上限，不允许异常的上游无限占用内存。
 const MAX_MODEL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAME_COMMAND: usize = 3;
+const MAX_CONSECUTIVE_FAILURES: usize = 3;
 
 /// 一条等待用户审批的命令。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -279,7 +281,17 @@ impl Drop for TurnRecorder {
     }
 }
 
+const ARM_TTL: Duration = Duration::from_secs(30);
+
+struct Armed {
+    token: String,
+    command: String,
+    expires: tokio::time::Instant,
+}
 struct PendingApproval {
+    original: String,
+    second_required: bool,
+    armed: Option<Armed>,
     step: usize,
     expires: tokio::time::Instant,
     tx: oneshot::Sender<(Decision, Option<String>)>,
@@ -411,16 +423,82 @@ impl AgentRun {
         }
     }
 
-    /// 同一 run 中 step 单调递增，每条审批仅能匹配、消费一次。
-    pub fn decide(&self, step: Option<usize>, decision: Decision, command: Option<String>) -> bool {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_cancelled() || self.is_finished()
-            || command.as_deref().is_some_and(|c| decision != Decision::Run || c.trim().is_empty())
-            || !pending.as_ref().is_some_and(|p| Some(p.step) == step && tokio::time::Instant::now() < p.expires)
+    fn active_step(&self, step: Option<usize>, p: &PendingApproval) -> bool {
+        !self.is_cancelled()
+            && !self.is_finished()
+            && Some(p.step) == step
+            && tokio::time::Instant::now() < p.expires
+    }
+
+    /// A UI-only double-click is not a permission check. Bind the server-issued
+    /// proof to this specific proposal, edited bytes, and expiry. Never publish it to SSE/logs.
+    pub(super) fn arm(
+        &self,
+        step: Option<usize>,
+        edit: Option<&str>,
+    ) -> Result<String, &'static str> {
+        let mut locked = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let p = locked
+            .as_mut()
+            .filter(|p| self.active_step(step, p))
+            .ok_or("no_pending")?;
+        let cmd = edit.unwrap_or(&p.original);
+        if validate_pty_command(cmd).is_err()
+            || (cmd != p.original && ai::classify_for_exec(cmd).danger)
         {
-            return false;
+            return Err("invalid_command");
         }
-        pending.take().unwrap().tx.send((decision, command)).is_ok()
+        let token = super::history::new_id("confirm").map_err(|_| "unavailable")?;
+        p.armed = Some(Armed {
+            command: cmd.to_owned(),
+            token: token.clone(),
+            expires: std::cmp::min(p.expires, tokio::time::Instant::now() + ARM_TTL),
+        });
+        Ok(token)
+    }
+
+    pub(super) fn decide_confirmed(
+        &self,
+        step: Option<usize>,
+        decision: Decision,
+        command: Option<String>,
+        token: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let mut locked = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let p = locked
+            .as_mut()
+            .filter(|p| self.active_step(step, p))
+            .ok_or("no_pending")?;
+        if decision != Decision::Run && (command.is_some() || token.is_some()) {
+            return Err("invalid_command");
+        }
+        if decision == Decision::Run {
+            let cmd = command.as_deref().unwrap_or(&p.original);
+            if validate_pty_command(cmd).is_err()
+                || (cmd != p.original && ai::classify_for_exec(cmd).danger)
+            {
+                return Err("invalid_command");
+            }
+            if p.second_required
+                && !p.armed.as_ref().is_some_and(|a| {
+                    Some(a.token.as_str()) == token
+                        && a.command == cmd
+                        && tokio::time::Instant::now() < a.expires
+                })
+            {
+                return Err("confirm_required");
+            }
+        }
+        locked
+            .take()
+            .unwrap()
+            .tx
+            .send((decision, command))
+            .map_err(|_| "no_pending")
+    }
+    #[cfg(test)]
+    fn decide(&self, step: Option<usize>, decision: Decision, command: Option<String>) -> bool {
+        self.decide_confirmed(step, decision, command, None).is_ok()
     }
 
     pub fn is_retryable(&self) -> bool {
@@ -613,30 +691,88 @@ fn stop_loop(recorder: &mut TurnRecorder, bus: &EventBus) {
     bus.publish(ev(serde_json::json!({"type": "md", "text": notice})));
 }
 
-/// 跑一次 agent 任务；连接中断后可以续传，宽限期内不推送新输入。
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_task(
-    run: Arc<AgentRun>,
-    cfg: AiConfig,
-    session: Arc<Session>,
-    user_text: String,
-    history: Vec<ChatMessage>,
-    terminal_context: Option<String>,
-    memory: Option<String>,
-    memory_ticket: Option<super::memory::MemoryTicket>,
-    history_store: Arc<ChatHistory>,
-    generation: u64,
-    continued: bool,
-) {
+/// Immutable snapshot captured at one admission. Never recreate this from a
+/// resumed SSE subscription; doing so could change credentials, policy or goal.
+pub(super) struct TaskInput {
+    pub cfg: AiConfig,
+    pub policy: tokio::sync::watch::Receiver<u64>,
+    pub session: Arc<Session>,
+    pub user_text: String,
+    pub history: Vec<ChatMessage>,
+    pub terminal_context: Option<String>,
+    pub memory: Option<String>,
+    pub memory_ticket: Option<super::memory::MemoryTicket>,
+    pub generation: u64,
+    pub continued: bool,
+}
+
+pub(super) async fn run_task(run: Arc<AgentRun>, store: Arc<ai::AiStore>, task: TaskInput) {
     crate::log_info!(
-        "AI agent 任务 {} 开始（会话 {}）：{}",
+        "AI agent 任务 {} 开始（只读={}）",
         run.id,
-        run.sid,
-        crate::log::preview(&user_text, 80)
+        task.cfg.read_only
     );
     let _done = DoneGuard(run.clone());
     let bus = run.bus();
-    let mut recorder = TurnRecorder::new(history_store, run.conversation_id.clone(), user_text.clone(), generation, continued);
+    let _ = store
+        .audit
+        .record(&run.id, None, Action::Started, None)
+        .await;
+    let mut recorder = TurnRecorder::new(
+        store.history().clone(),
+        run.conversation_id.clone(),
+        task.user_text.clone(),
+        task.generation,
+        task.continued,
+    );
+    // Revocation covers runs waiting for the model, approval, or prompt. A completed
+    // config save must also win against input admission; see dispatch_gate below.
+    let mut revoked = task.policy.clone();
+    let changed = {
+        let work = run_inner(&run, &bus, &mut recorder, &store, task);
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = revoked.changed() => true,
+            _ = &mut work => false,
+        }
+    };
+    if changed {
+        // No automatic interrupt: revoking permission must not submit any more
+        // bytes, including Ctrl-C. A command already dispatched remains user-owned.
+        recorder.local_error(
+            &bus,
+            "AI 执行策略已更改，不会继续写入终端；已经提交的命令请查看终端。",
+        );
+        let _ = store
+            .audit
+            .record(&run.id, None, Action::Blocked, None)
+            .await;
+    }
+    let _ = store
+        .audit
+        .record(&run.id, None, Action::Finished, None)
+        .await;
+}
+
+async fn run_inner(
+    run: &AgentRun,
+    bus: &EventBus,
+    recorder: &mut TurnRecorder,
+    store: &ai::AiStore,
+    task: TaskInput,
+) {
+    let TaskInput {
+        cfg,
+        policy: proof,
+        session,
+        user_text,
+        history,
+        terminal_context,
+        memory,
+        memory_ticket,
+        ..
+    } = task;
     let mut expected_input = session.agent_input_state().generation;
     let mut messages: Vec<serde_json::Value> = Vec::new();
     // 只带最近 N 轮（一轮 = 用户 + 助手两条），由设置决定
@@ -673,16 +809,22 @@ pub(super) async fn run_task(
     messages.push(serde_json::json!({"role": "user", "content": format!("{}\n\n用户请求：{}", ctx, user_text)}));
 
     let mut goal_index = messages.len() - 1;
-    let _ = bus.publish(ev(serde_json::json!({"type": "start", "runId": run.id})));
+    let _ = bus.publish(ev(serde_json::json!({"type": "start", "runId": run.id, "readOnly":cfg.read_only,"maxSteps":cfg.max_steps()})));
 
     let started = std::time::Instant::now();
     let mut steps_used = 0usize;
     let mut mem_written = false;
+    let mut consecutive_failures = 0;
     let mut proposals = LoopGuard::default();
     let mut dispatched = LoopGuard::default();
     // Claude tool_result links to one specific proposal for the life of a run.
     let mut anthropic_ids = std::collections::HashSet::new();
     let mut remaining_bytes = MAX_MODEL_BYTES;
+    let mut request_bytes_left = 64 * 1024 * 1024usize;
+    let mut cfg = cfg;
+    cfg.max_tokens = cfg
+        .max_tokens
+        .min((cfg.context_window.clamp(8_000, 4_000_000) / 4) as u32);
     // 步数按模型上下文窗口分档（1M 窗口 → 64 步），不再写死 12 步
     let max_steps = cfg.max_steps();
     // 「客户端断开」只记一次：流式循环每片都检查订阅者，
@@ -704,13 +846,32 @@ pub(super) async fn run_task(
             return;
         }
         if !session.is_alive() {
-            recorder.local_error(&bus, "终端会话已结束，任务停止");
+            recorder.local_error(bus, "终端会话已结束，任务停止");
             return;
         }
         steps_used = step + 1;
         // ---- 1. 调模型（流式）----
         // 步数多、输出大时先把消息压进窗口预算，避免上游直接 400
-        ai::trim_agent_messages_to_budget(&cfg, &mut messages, &mut goal_index);
+        let budget = ai::trim_agent_messages_to_budget(&cfg, &mut messages, &mut goal_index);
+        if budget.clipped
+            && !messages
+                .get(goal_index)
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.ends_with(&user_text))
+        {
+            recorder.local_error(
+                bus,
+                "当前窗口不足以完整保留你的任务和限制，未截断执行；请缩短请求或新建对话。",
+            );
+            return;
+        }
+        if !budget.fits {
+            recorder.local_error(bus,"当前模型窗口容不下完整的工具调用与结果，已停止；请新建对话或选择更大上下文，未再次调用模型。");
+            return;
+        }
+        if budget.removed > 0 || budget.clipped {
+            bus.publish(ev(serde_json::json!({"type":"context_compacted","step":step,"removed":budget.removed,"clipped":budget.clipped})));
+        }
         let body = ai::agent_request_body(
             &cfg,
             &ai::build_agent_messages(&cfg, &messages),
@@ -721,7 +882,13 @@ pub(super) async fn run_task(
         let think_started = std::time::Instant::now();
         let _ = bus.publish(ev(serde_json::json!({"type": "thinking_start", "step": step})));
         let mut thinking_done = false;
-        let mut rx = match ai::call_model_stream(&cfg, &body) {
+        let mut rx = match ai::call_model_transport(
+            &cfg,
+            &body,
+            ai::REQUEST_TIMEOUT,
+            false,
+            Some(&mut request_bytes_left),
+        ) {
             Ok(r) => r,
             Err(e) => {
                 let _ = bus.publish(ev(serde_json::json!({"type": "error", "error": e})));
@@ -772,12 +939,12 @@ pub(super) async fn run_task(
                         }
                         let received = d.reasoning.len().saturating_add(d.text.len()).saturating_add(d.tool_bytes());
                         let Some(left) = remaining_bytes.checked_sub(received) else {
-                            recorder.local_error(&bus, "模型输出已超过任务上限，已停止处理");
+                            recorder.local_error(bus, "模型输出已超过任务上限，已停止处理");
                             return;
                         };
                         remaining_bytes = left;
                         if let Err(msg) = native.push(&d) {
-                            recorder.local_error(&bus, msg);
+                            recorder.local_error(bus, msg);
                             return;
                         }
                         if !d.reasoning.is_empty() {
@@ -860,39 +1027,42 @@ pub(super) async fn run_task(
         let native_call = match native.finish(&acc) {
             Ok(call) => call,
             Err(error) => {
-                recorder.local_error(&bus, error);
+                recorder.local_error(bus, error);
                 return;
             }
         };
         let dsml = match ai::parse_dsml_proposal(&acc) {
             Ok(call) => call,
             Err(error) => {
-                recorder.local_error(&bus, error);
+                recorder.local_error(bus, error);
                 return;
             }
         };
         if native_call.is_none() && acc.trim().is_empty() {
-            recorder.local_error(&bus, "模型未返回正文或工具调用，本轮未执行命令。");
+            recorder.local_error(bus, "模型未返回正文或工具调用，本轮未执行命令。");
             return;
         }
         let legacy = match ai::parse_legacy_proposal(&acc) {
             Ok(call) => call,
             Err(error) => {
-                recorder.local_error(&bus, error);
+                recorder.local_error(bus, error);
                 return;
             }
         };
         let source_start = dsml.as_ref().or(legacy.as_ref()).map(|(start, _)| *start);
         if cfg.is_anthropic() && native_call.as_ref().is_some_and(|call| !anthropic_ids.insert(call.id.clone())) {
-            recorder.local_error(&bus, "Anthropic 重复使用了工具调用 ID，本轮未执行。");
+            recorder.local_error(bus, "Anthropic 重复使用了工具调用 ID，本轮未执行。");
             return;
         }
         if cfg.is_anthropic() && source_start.is_some() {
-            recorder.local_error(&bus, "Anthropic 模式只接受原生 tool_use；文本工具标签未执行。");
+            recorder.local_error(
+                bus,
+                "Anthropic 模式只接受原生 tool_use；文本工具标签未执行。",
+            );
             return;
         }
         // 模型可能用 <remember>…</remember> 记下跨会话的事实
-        if cfg.memory_enabled && native_call.is_none() && source_start.is_none() {
+        if !cfg.read_only && cfg.memory_enabled && native_call.is_none() && source_start.is_none() {
             let facts = ai::extract_memories(&acc);
             if let Some(ticket) = memory_ticket.as_ref().filter(|_| !facts.is_empty()) {
                 match ticket.append(&facts, cfg.memory_max_chars()) {
@@ -964,12 +1134,20 @@ pub(super) async fn run_task(
             return;
         };
 
+        if cfg.read_only {
+            let _ = store
+                .audit
+                .record(&run.id, Some(step), Action::Blocked, None)
+                .await;
+            recorder.local_error(bus, "只读建议模式禁止执行模型提出的命令；未提交终端输入。");
+            return;
+        }
         if let Err(error) = validate_pty_command(&cmd.command) {
-            recorder.local_error(&bus, &error);
+            recorder.local_error(bus, &error);
             return;
         }
         if !proposals.accept(&cmd.command) {
-            stop_loop(&mut recorder, &bus);
+            stop_loop(recorder, bus);
             return;
         }
         if !run.wait_client().await {
@@ -980,7 +1158,10 @@ pub(super) async fn run_task(
         // may have changed directory or started another job while the model ran.
         let input_state = session.agent_input_state();
         if input_state.generation != expected_input {
-            recorder.local_error(&bus, "终端输入在任务期间已变化，已停止，未提交新命令。请基于当前终端重试。");
+            recorder.local_error(
+                bus,
+                "终端输入在任务期间已变化，已停止，未提交新命令。请基于当前终端重试。",
+            );
             return;
         }
         let pending = PendingCommand {
@@ -999,20 +1180,41 @@ pub(super) async fn run_task(
 
         // Install the one-shot approval before publishing its card. No history
         // command record is created until approved input is actually queued.
+        let second_required = pending.danger || privileged_shell(session.pid);
+        if store
+            .audit
+            .record(&run.id, Some(step), Action::Proposed, None)
+            .await
+            .is_err()
+        {
+            recorder.local_error(
+                bus,
+                "无法记录审批审计，本次未执行。请检查应用数据目录权限和可用空间。",
+            );
+            return;
+        }
         let expires = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
         let (tx, mut prx) = oneshot::channel();
-        *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingApproval { step, expires, tx });
+        *run.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingApproval {
+            step,
+            expires,
+            tx,
+            original: pending.command.clone(),
+            second_required,
+            armed: None,
+        });
         let _ = bus.publish(ev(serde_json::json!({
-                "type": "command",
-                "step": step,
-                "runId": run.id,
-                "command": pending.command,
-                "purpose": pending.purpose,
-                "danger": pending.danger,
-                "reason": pending.reason,
-                "needsApproval": pending.needs_approval,
-                "auto": auto,
-            })));
+            "type": "command",
+            "step": step,
+            "runId": run.id,
+            "command": pending.command,
+            "purpose": pending.purpose,
+            "danger": pending.danger,
+            "requiresSecondConfirmation":second_required,
+            "reason": pending.reason,
+            "needsApproval": pending.needs_approval,
+            "auto": auto,
+        })));
 
         {
             let deadline = tokio::time::sleep_until(expires);
@@ -1029,17 +1231,27 @@ pub(super) async fn run_task(
                 // 超时 / 用户停止 / 前端断开：按停止处理
                 _ => {
                     run.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    recorder.local_error(&bus, "未收到本步有效的执行确认，这条命令未提交。");
+                    recorder.local_error(bus, "未收到本步有效的执行确认，这条命令未提交。");
                     return;
                 }
             };
 
             match decision {
                 Decision::Stop => {
+                    let _ = store
+                        .audit
+                        .record(&run.id, Some(step), Action::Stop, None)
+                        .await;
                     return;
                 }
                 Decision::Skip => {
-                    bus.publish(ev(serde_json::json!({"type":"skipped", "runId":run.id, "step":step})));
+                    let _ = store
+                        .audit
+                        .record(&run.id, Some(step), Action::Skipped, None)
+                        .await;
+                    bus.publish(ev(
+                        serde_json::json!({"type":"skipped", "runId":run.id, "step":step}),
+                    ));
                     recorder.push_text("\n> 已跳过本步命令，没有执行。\n");
                     let skipped = "用户跳过了这条命令，没有执行，不要重复它。";
                     messages.push(match &native_call {
@@ -1048,14 +1260,24 @@ pub(super) async fn run_task(
                     });
                     continue;
                 }
-                Decision::Run => {}
+                Decision::Run => {
+                    if store
+                        .audit
+                        .record(&run.id, Some(step), Action::Approved, None)
+                        .await
+                        .is_err()
+                    {
+                        recorder.local_error(bus, "审批记录写入失败，未执行。");
+                        return;
+                    }
+                }
             }
 
             if let Some(edited) = edited {
                 let edited = edited.as_str();
                 // 一条高危命令的确认不能被复用为另一条命令的确认。
                 if edited.trim().is_empty() || (edited != pending.command && ai::classify_for_exec(edited).danger) {
-                    recorder.local_error(&bus, "改后的命令为空或属于高危操作，未执行。");
+                    recorder.local_error(bus, "改后的命令为空或属于高危操作，未执行。");
                     return;
                 }
                 to_run = edited.to_owned();
@@ -1064,11 +1286,11 @@ pub(super) async fn run_task(
         // Interactive readline treats tabs, control keys and embedded newlines as
         // input events, not literal script bytes. One approval must submit one line.
         if let Err(error) = validate_pty_command(&to_run) {
-            recorder.local_error(&bus, &error);
+            recorder.local_error(bus, &error);
             return;
         }
         if !dispatched.accept(&to_run) {
-            stop_loop(&mut recorder, &bus);
+            stop_loop(recorder, bus);
             return;
         }
         if !run.wait_client().await {
@@ -1079,15 +1301,21 @@ pub(super) async fn run_task(
         // Never interrupt the current foreground job to obtain a prompt. Wait for
         // a real marker after the last submitted input and preserve partial lines.
         if !session.supports_prompt_marker() || !session.top_shell_foreground() {
-            recorder.local_error(&bus, "当前不是可确认的 Bash 前台提示符。未向终端写入命令；请返回 Bash 提示符或新建 Bash 会话。");
+            recorder.local_error(bus, "当前不是可确认的 Bash 前台提示符。未向终端写入命令；请返回 Bash 提示符或新建 Bash 会话。");
             return;
         }
         if session.agent_input_state().generation != expected_input {
-            recorder.local_error(&bus, "审批期间终端已被手动操作，这次确认不再有效，未提交命令。");
+            recorder.local_error(
+                bus,
+                "审批期间终端已被手动操作，这次确认不再有效，未提交命令。",
+            );
             return;
         }
         if input_state.partial {
-            recorder.local_error(&bus, "终端仍有未提交的输入。未清除你的输入，也未提交命令；请先返回空提示符。");
+            recorder.local_error(
+                bus,
+                "终端仍有未提交的输入。未清除你的输入，也未提交命令；请先返回空提示符。",
+            );
             return;
         }
         let (_, ready_code, _) = tokio::select! {
@@ -1097,18 +1325,37 @@ pub(super) async fn run_task(
             result = session.wait_for_prompt(input_state.output_at, PROMPT_READY_MS) => result,
         };
         if ready_code.is_none() {
-            recorder.local_error(&bus, "未收到当前 Bash 的提示符，未提交命令。请检查终端或新建 Bash 会话后重试。");
+            recorder.local_error(
+                bus,
+                "未收到当前 Bash 的提示符，未提交命令。请检查终端或新建 Bash 会话后重试。",
+            );
             return;
         }
         let mut bytes = to_run.as_bytes().to_vec();
         bytes.push(b'\r');
-        let (seq, issued_generation) = match run.dispatch(&session, bytes, input_state.generation).await {
-            Ok(state) => (state.output_at, state.generation),
-            Err(error) => {
-                recorder.local_error(&bus, &error);
-                return;
-            }
-        };
+        if store
+            .audit
+            .record(&run.id, Some(step), Action::DispatchIntent, None)
+            .await
+            .is_err()
+        {
+            recorder.local_error(bus, "无法写入命令提交审计，未执行。");
+            return;
+        }
+        let gate = store.dispatch_gate.read().await;
+        if proof.has_changed().unwrap_or(true) {
+            recorder.local_error(bus, "AI 执行策略已变更，未写入命令。");
+            return;
+        }
+        let (seq, issued_generation) =
+            match run.dispatch(&session, bytes, input_state.generation).await {
+                Ok(state) => (state.output_at, state.generation),
+                Err(error) => {
+                    recorder.local_error(bus, &error);
+                    return;
+                }
+            };
+        drop(gate);
         // 只有成功提交输入后才写入历史。审批中止或准备阶段断开都不算执行。
         recorder.push_command(&HistoryCommand {
             command: to_run.clone(),
@@ -1125,6 +1372,10 @@ pub(super) async fn run_task(
                 "command": to_run,
             })));
 
+        let _ = store
+            .audit
+            .record(&run.id, Some(step), Action::Dispatched, None)
+            .await;
         let cmd_started = std::time::Instant::now();
         // 不要在首次重连后直接 await 命令：那会绕开后续的停止和掉线。
         let result = tokio::select! {
@@ -1134,7 +1385,13 @@ pub(super) async fn run_task(
             result = session.wait_for_prompt(seq, CMD_TIMEOUT_MS) => Some(result),
         };
         let Some((output, exit_code, timed_out)) = result else {
-            let _ = session.write_agent_input(vec![0x03], issued_generation, false).await;
+            let _ = session
+                .write_agent_input(vec![0x03], issued_generation, false)
+                .await;
+            let _ = store
+                .audit
+                .record(&run.id, Some(step), Action::Interrupted, None)
+                .await;
             recorder.fill_command_output("任务已停止，未确认命令退出状态。", None, false);
             return;
         };
@@ -1151,21 +1408,15 @@ pub(super) async fn run_task(
         // 必须先 Ctrl+C 停掉它，否则下一轮会把下一条命令写进这个程序，
         // 表现就是命令乱序、同一个任务反复循环、AI 汇报完了还在执行旧命令。
         if timed_out {
-            crate::log_warn!(
-                "AI agent {} 第 {} 步命令超时，发送 Ctrl+C 停止：{}",
-                run.id,
-                step,
-                crate::log::preview(&to_run, 120)
-            );
+            crate::log_warn!("AI agent {} 第 {} 步命令超时，尝试停止", run.id, step);
             // Do not send repeated signals or interrupt a foreground job the user
             // has taken over. A timeout is terminal for this Agent run anyway.
             let _ = session.write_agent_input(vec![0x03], issued_generation, false).await;
         }
         crate::log_info!(
-            "AI agent {} 第 {} 步执行完成：{} (exit={:?}, 耗时={}ms, timeout={})",
+            "AI agent {} 第 {} 步执行完成 (exit={:?}, 耗时={}ms, timeout={})",
             run.id,
             step,
-            crate::log::preview(&to_run, 120),
             exit_code,
             cmd_started.elapsed().as_millis(),
             timed_out
@@ -1173,13 +1424,10 @@ pub(super) async fn run_task(
         // 单条命令回灌上限按上下文窗口的 10% 推导
         let observe = cfg.observe_chars();
         let cleaned = clean_output(&output, &to_run);
-        crate::log_debug!(
-            "AI agent {} 第 {} 步原始输出={:?} 清洗后={:?}",
-            run.id,
-            step,
-            crate::log::preview(&output, 400),
-            crate::log::preview(&cleaned, 400)
-        );
+        let _ = store
+            .audit
+            .record(&run.id, Some(step), Action::Observed, exit_code)
+            .await;
         let trimmed = clamp_chars(&cleaned, observe);
         // 面板要显示这次命令的实际输出（截断到界面合理的长度即可），
         // 模型侧仍然用 `trimmed`，避免把过长的输出喂回模型。
@@ -1195,7 +1443,22 @@ pub(super) async fn run_task(
             })));
 
         if timed_out || exit_code.is_none() || !session.is_alive() {
-            recorder.local_error(&bus, "终端被手动接管、命令超时或未确认退出。任务已停止，请核对终端状态。");
+            recorder.local_error(
+                bus,
+                "终端被手动接管、命令超时或未确认退出。任务已停止，请核对终端状态。",
+            );
+            return;
+        }
+        consecutive_failures = if exit_code == Some(0) {
+            0
+        } else {
+            consecutive_failures + 1
+        };
+        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+            recorder.local_error(
+                bus,
+                "连续三步命令均未成功，已停止自动推进；请核对最近的输出再开始新任务。",
+            );
             return;
         }
         if !run.wait_client().await {
@@ -1256,7 +1519,7 @@ async fn finish_with_memory(
         started.elapsed(),
         mem_written
     );
-    if mem_written || !cfg.memory_enabled || answer.trim().is_empty() {
+    if mem_written || cfg.read_only || !cfg.memory_enabled || answer.trim().is_empty() {
         return;
     }
     let Some(ticket) = memory_ticket.filter(|t| t.is_current()) else { return; };
@@ -1337,6 +1600,24 @@ fn protocol_display_boundary(text: &str) -> Option<(usize, bool)> {
     }
 }
 
+/// Consult the running shell, never a caller-supplied account field. An unreadable,
+/// changed or incomplete identity defaults to the stricter confirmation path.
+fn privileged_shell(pid: Option<u32>) -> bool {
+    pid.and_then(|p| std::fs::read_to_string(format!("/proc/{p}/status")).ok())
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|s| {
+                    s.split_ascii_whitespace()
+                        .map(str::parse::<u32>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                })
+        })
+        .is_none_or(|ids| ids.len() != 4 || ids.contains(&0))
+}
+
 /// The shared PTY accepts keystrokes, not an arbitrary byte stream representing
 /// a script. Never transform approved input (e.g. tabs to spaces) silently.
 fn validate_pty_command(command: &str) -> Result<(), &'static str> {
@@ -1415,7 +1696,12 @@ mod tests {
     fn arm(run: &AgentRun, step: usize, ttl: Duration) -> oneshot::Receiver<(Decision, Option<String>)> {
         let (tx, rx) = oneshot::channel();
         *run.pending.lock().unwrap() = Some(PendingApproval {
-            step, expires: tokio::time::Instant::now() + ttl, tx,
+            step,
+            expires: tokio::time::Instant::now() + ttl,
+            tx,
+            original: "pwd".into(),
+            second_required: false,
+            armed: None,
         });
         rx
     }
@@ -1439,6 +1725,83 @@ mod tests {
         let _rx = arm(&run, 5, APPROVAL_TIMEOUT);
         run.cancel();
         assert!(!run.decide(Some(5), Decision::Run, None));
+    }
+
+    #[tokio::test]
+    async fn one_shot_proof_binds_run_step_exact_bytes_and_expiry() {
+        let run = AgentRun::new("s", "r", "q", None).unwrap();
+        let mut rx = arm(&run, 0, APPROVAL_TIMEOUT);
+        run.pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .second_required = true;
+        assert_eq!(
+            run.decide_confirmed(Some(0), Decision::Run, None, None),
+            Err("confirm_required")
+        );
+        let stale = run.arm(Some(0), Some("printf 'new'")).unwrap();
+        let active = run.arm(Some(0), Some("printf 'new'")).unwrap();
+        assert_ne!(active, stale);
+        assert_eq!(
+            run.decide_confirmed(
+                Some(0),
+                Decision::Run,
+                Some("printf 'new'".into()),
+                Some(&stale)
+            ),
+            Err("confirm_required")
+        );
+        assert_eq!(
+            run.decide_confirmed(Some(0), Decision::Run, None, Some(&active)),
+            Err("confirm_required")
+        );
+        assert_eq!(
+            run.decide_confirmed(
+                Some(1),
+                Decision::Run,
+                Some("printf 'new'".into()),
+                Some(&active)
+            ),
+            Err("no_pending")
+        );
+        run.pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .armed
+            .as_mut()
+            .unwrap()
+            .expires = tokio::time::Instant::now();
+        assert_eq!(
+            run.decide_confirmed(
+                Some(0),
+                Decision::Run,
+                Some("printf 'new'".into()),
+                Some(&active)
+            ),
+            Err("confirm_required")
+        );
+        let active = run.arm(Some(0), None).unwrap();
+        run.decide_confirmed(Some(0), Decision::Run, None, Some(&active))
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (Decision::Run, None));
+        assert_eq!(
+            run.decide_confirmed(Some(0), Decision::Run, None, Some(&active)),
+            Err("no_pending")
+        );
+    }
+
+    #[test]
+    fn root_or_unknown_requires_extra_confirmation() {
+        assert!(privileged_shell(None));
+        assert!(privileged_shell(Some(0)));
+        // Read the effective identities of the *actual* test runner.
+        assert_eq!(privileged_shell(Some(std::process::id())), unsafe {
+            libc::getuid() == 0 || libc::geteuid() == 0
+        });
     }
 
     #[test]

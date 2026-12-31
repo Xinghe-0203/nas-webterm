@@ -13,6 +13,8 @@ const done = 'id: 1\ndata: {"type":"done","text":""}\n\n';
 const make = () => new AgentRunner({ base: 'http://127.0.0.1/app/', getSid: () => 'test-session', panel: fakePanel() });
 function wire(fn: (record: Request, init?: RequestInit) => Promise<Response>) {
   const oldFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1/app/') });
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: globalThis });
   globalThis.fetch = async (input, init) => fn({
@@ -21,6 +23,8 @@ function wire(fn: (record: Request, init?: RequestInit) => Promise<Response>) {
   }, init);
   return () => {
     globalThis.fetch = oldFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
     else Reflect.deleteProperty(globalThis, 'window');
   };
@@ -307,12 +311,34 @@ test('history requires a matching conversation and an explicit 404; an empty id 
   const calls:Request[]=[];
   const restore=wire(async call=>{calls.push(call);return responses.shift()!;});
   try {
-    assert.equal(await getConversation('http://localhost/','id'),undefined);
-    assert.equal(await getConversation('http://localhost/','id'),null);
-    assert.equal(await getConversation('http://localhost/','id'),undefined);
-    assert.equal(await deleteConversation('http://localhost/','id'),false);
-    assert.equal(await deleteConversation('http://localhost/',''),false);
+    assert.equal(await getConversation('http://127.0.0.1/','id'),undefined);
+    assert.equal(await getConversation('http://127.0.0.1/','id'),null);
+    assert.equal(await getConversation('http://127.0.0.1/','id'),undefined);
+    assert.equal(await deleteConversation('http://127.0.0.1/','id'),false);
+    assert.equal(await deleteConversation('http://127.0.0.1/',''),false);
     assert.equal(calls.length,4);
     assert.ok(calls.every(x=>x.path==='/api/ai/history/id'));
   } finally {restore();}
+});
+
+test('fallback history is bounded by count and text size without truncating visible output', async () => {
+  const requests:Request[]=[];
+  let visible='';
+  const panel = new Proxy(fakePanel(),{get(obj,key){
+    return key==='appendMarkdown' ? (delta:string)=>{visible+=delta;} : Reflect.get(obj,key);
+  }});
+  const huge = 'x'.repeat(9000)+'😀';
+  const restore=wire(async call=>{
+    requests.push(call);
+    return sse('r','id: 1\ndata: '+JSON.stringify({type:'md',text:huge})+'\n\nid: 2\ndata: {"type":"done"}\n\n');
+  });
+  try{
+    const runner=new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel});
+    for(let i=0;i<14;i++)await runner.run('question #'+i);
+    assert.equal(visible,huge.repeat(14));
+    const sent=requests.at(-1)!.payload.messages as {content:string}[];
+    assert.equal(sent.length,12);
+    assert.ok(sent.every(m=>m.content.length<=8192));
+    assert.ok(sent.at(-1)!.content.endsWith('😀'));
+  }finally{restore();}
 });

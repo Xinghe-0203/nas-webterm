@@ -18,6 +18,6 @@ log_msg() {
 
 bash "${SCRIPT_DIR}/save_settings" || exit 1
 
-log_msg "installed: shell=${wizard_default_shell:-/bin/bash} cwd=${wizard_default_cwd:-/root} idle=${wizard_idle_minutes:-0} max=${wizard_max_sessions:-32} strict_admin=${wizard_strict_admin:-true}"
+log_msg "installed: terminal identity validated; gateway administrator authentication required"
 
 exit 0

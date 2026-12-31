@@ -1,5 +1,46 @@
 [
     {
+        "stepTitle": "选择终端账户",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "飞牛桌面的登录仍由统一网关校验；只有管理员能打开本应用。这里选择本站所有终端与 AI 命令使用的 Linux 身份，不创建用户、不收集密码，也不是每个浏览器各自登录。"
+            },
+            {
+                "type": "radio",
+                "field": "wizard_account_mode",
+                "label": "终端执行身份",
+                "initValue": "ordinary",
+                "options": [
+                    {
+                        "label": "已有普通 Linux 账户（推荐）",
+                        "value": "ordinary"
+                    },
+                    {
+                        "label": "管理员 root（高权限）",
+                        "value": "root"
+                    }
+                ]
+            },
+            {
+                "type": "text",
+                "field": "wizard_account_name",
+                "label": "普通账户用户名",
+                "initValue": "",
+                "placeholder": "例如 xiaoming（不要填密码）",
+                "helpText": "只在选择普通账户时填写。必须是可解析、拥有登录 Shell 的本机非系统账户；软件不会新建用户。 使用该账户已有的文件和用户组权限，不是容器隔离。请勿选择加入 docker、lxd 等高危组的账户。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_root_ack",
+                "label": "root 风险确认",
+                "initValue": "",
+                "placeholder": "仅选 root 时填写大写 ROOT",
+                "helpText": "root 可修改整台 NAS、读取数据或删除文件，影响包括 AI 助手获准执行的命令。确认承担该风险时输入 ROOT。更换账户会结束正在运行的终端。"
+            }
+        ]
+    },
+    {
         "stepTitle": "安装 Web 终端",
         "items": [
             {
@@ -10,17 +51,17 @@
                 "type": "text",
                 "field": "wizard_default_shell",
                 "label": "默认 Shell",
-                "initValue": "/bin/bash",
-                "placeholder": "/bin/bash",
-                "helpText": "新标签页启动的交互式 shell 路径，例如 /bin/bash、/usr/bin/zsh、/usr/bin/fish。留空则自动回退到 bash。"
+                "initValue": "@login",
+                "placeholder": "@login",
+                "helpText": "@login 表示使用账户登记的登录 Shell，也可填写绝对路径。root 仅接受系统目录中受管理员控制的 Shell。"
             },
             {
                 "type": "text",
                 "field": "wizard_default_cwd",
                 "label": "默认工作目录",
-                "initValue": "/root",
-                "placeholder": "/root",
-                "helpText": "新标签页的初始目录。目录不存在时自动回退到 /root。"
+                "initValue": "~",
+                "placeholder": "~",
+                "helpText": "~ 是所选账户的真实主目录，也可填写该账户可进入的绝对路径。不会回退到 /root。"
             },
             {
                 "type": "text",
@@ -45,13 +86,6 @@
                 "initValue": "32",
                 "placeholder": "32",
                 "helpText": "同时存活的后台终端数量上限（1-64）。达到上限后会拒绝新建并提示你关闭标签页，不会自动杀掉你正在用的会话。"
-            },
-            {
-                "type": "switch",
-                "field": "wizard_strict_admin",
-                "label": "严格校验管理员身份",
-                "initValue": "true",
-                "helpText": "开启后服务端会校验飞牛网关注入的管理员身份标记，非管理员即使拿到地址也无法打开终端。仅在网关行为异常、页面提示无权限时才需要关闭。"
             }
         ]
     }

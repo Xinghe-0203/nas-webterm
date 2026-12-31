@@ -208,16 +208,35 @@ async function main() {
   );
   check('命令回显出现', out.slice(before).includes('false'), '');
 
-  // 删除会话 → rcfile 应被清理
-  const rcFilesBefore = fs.readdirSync(TMPDIR).filter((n) => n.startsWith('.naswt-rc-'));
-  check('会话期间生成了 rcfile', rcFilesBefore.length > 0, rcFilesBefore.join(','));
-  ws.close();
+  // Locate the *actual* Bash --rcfile from its authenticated session marker.
+  // Do not trust TMPDIR or scan /tmp, where other instances may be running.
+  let rcPath = '';
+  let rcDir = '';
+  let proof = false;
   try {
-    await fetch(`${BASE}/api/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
-  } catch { /* 忽略 */ }
-  await sleep(600);
-  const rcFilesAfter = fs.readdirSync(TMPDIR).filter((n) => n.startsWith('.naswt-rc-'));
-  check('删除会话后 rcfile 已清理', rcFilesAfter.length === 0, rcFilesAfter.join(','));
+    const shellPid = first?.[0].split(';')[1] || '';
+    if (!/^[0-9]+$/.test(shellPid)) throw new Error('invalid marker PID');
+    const shellArgv = fs.readFileSync(`/proc/${shellPid}/cmdline`, 'utf8').split('\0');
+    const i = shellArgv.indexOf('--rcfile');
+    const candidate = i >= 0 ? shellArgv[i + 1] : '';
+    if (!candidate || !/^s[0-9]+-[a-f0-9]{32}$/.test(sid)) throw new Error('invalid session rcfile');
+    rcDir = path.dirname(candidate);
+    if (!/^\/tmp\/\.naswt-rcbox-[a-zA-Z0-9]{6}$/.test(rcDir)
+        || path.basename(candidate) !== `.naswt-rc-${sid}`) throw new Error('unexpected rcfile path');
+    rcPath = candidate;
+    const f = fs.lstatSync(rcPath);
+    const d = fs.lstatSync(rcDir);
+    proof = f.isFile() && f.nlink === 1 && f.uid === process.getuid() && (f.mode & 0o777) === 0o600
+      && d.isDirectory() && d.uid === process.getuid() && (d.mode & 0o777) === 0o700
+      && fs.readFileSync(rcPath, 'utf8').includes(`nas-webterm-prompt:${sid};`);
+  } catch (err) {
+    console.error('rcfile evidence:', String(err));
+  }
+  check('会话已生成专属 rcfile（真实 Bash 参数、会话标记、0600、所有者、私有目录）', proof);
+  ws.close();
+  const response = await fetch(`${BASE}/api/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE', headers: { Origin: `http://127.0.0.1:${PORT}` } });
+  for (let i = 0; i < 30 && rcPath && fs.existsSync(rcPath); i++) await sleep(100);
+  check('删除会话后专属 rcfile 与目录已清理', response.ok && proof && !fs.existsSync(rcPath) && !fs.existsSync(rcDir));
 
   finish();
 }

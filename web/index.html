@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark"
-      data-fn-base="__FN_BASE_RAW__" data-fn-version="__FN_VERSION__"
+      data-fn-gateway-proof="__FN_GATEWAY_PROOF__" data-fn-base="__FN_BASE_RAW__" data-fn-version="__FN_VERSION__"
       data-fn-app-name="__FN_APPNAME__" data-fn-display-name="__FN_DISPLAY_NAME__">
   <head>
     <meta charset="UTF-8" />
@@ -20,7 +20,7 @@
               <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
             </svg>
           </button>
-          <button id="newtab-menu" class="wt-btn square caret" title="新建方式" aria-label="新建方式">
+          <button id="newtab-menu" class="wt-btn square caret" title="终端菜单：新建、工作台与设置" aria-label="终端菜单：新建、工作台与设置">
             <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
               <path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
@@ -62,7 +62,9 @@
         <!-- 终端搜索（Ctrl+Shift+F）：绝对定位在工作区右上角 -->
         <div id="searchbar" class="searchbar" hidden aria-label="终端搜索">
           <input id="search-input" type="search" class="search-input" placeholder="搜索终端内容…"
-            aria-label="搜索终端内容" spellcheck="false" autocomplete="off" />
+            maxlength="256" aria-label="搜索终端内容" spellcheck="false" autocomplete="off" />
+          <button type="button" id="search-case" class="wt-btn square search-btn search-mode" title="区分大小写" aria-label="区分大小写" aria-pressed="false">Aa</button>
+          <button type="button" id="search-word" class="wt-btn square search-btn search-mode" title="全词匹配" aria-label="全词匹配" aria-pressed="false">词</button>
           <span id="search-result" role="status"></span>
           <button id="search-prev" type="button" class="wt-btn square search-btn" title="上一个" aria-label="上一个">
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
@@ -84,7 +86,7 @@
           <div class="empty-card">
             <div class="empty-glyph" aria-hidden="true">&gt;_</div>
             <h2>没有打开的会话</h2>
-            <p>点击下方按钮或按 Ctrl + Shift + T 打开终端。</p>
+            <p>点击下方按钮打开终端。</p>
             <button id="empty-new" class="wt-btn primary">新建会话</button>
           </div>
         </div>
@@ -134,6 +136,7 @@
           </button>
           <div id="session-details" popover>
             <strong>会话详情</strong>
+            <span class="status-item" title="安装时选择的终端启动账户，不代表当前前台程序的有效身份">启动账户 <span id="stat-account" class="v">未声明</span></span>
             <span class="status-item">终端字号 <span id="stat-font" class="v">14px</span></span>
             <div id="stat-session"></div>
           </div>
@@ -146,6 +149,29 @@
 
       <div id="menu" class="menu" hidden></div>
 
+      <dialog id="terminal-tools-dialog" class="modal" aria-labelledby="ws-title">
+        <div class="modal-card">
+          <div class="modal-head"><h2 id="ws-title">终端工作台</h2><button class="wt-btn text" type="button" id="ws-close">关闭</button></div>
+          <fieldset><legend>会话</legend>
+            <label>选择会话<select id="ws-sessions"></select></label>
+            <div class="ws-fields"><label>分组<input id="ws-group" maxlength="40" placeholder="未分组"></label><label>本机别名<input id="ws-alias" maxlength="60" placeholder="使用终端标题"></label></div>
+            <div class="ws-controls"><button type="button" class="wt-btn text" id="ws-save-group">保存名称</button><button type="button" class="wt-btn text" id="ws-select">切换</button><button type="button" class="wt-btn text" id="ws-split">与当前分屏</button><button type="button" class="wt-btn text" id="ws-unsplit">收起分屏</button></div>
+            <small>分屏共用现有会话。点击某一侧后，工具栏和快捷键才切换到该侧。窄屏上下排列。</small>
+          </fieldset>
+          <fieldset><legend>命令收藏</legend>
+            <label>本机收藏<select id="ws-snippets"></select></label>
+            <label>名称<input id="ws-name" maxlength="40" autocomplete="off"></label>
+            <label>单行命令草稿<input id="ws-text" maxlength="1024" autocomplete="off" spellcheck="false"></label>
+            <div class="ws-controls"><button type="button" class="wt-btn text" id="ws-save">保存收藏</button><button type="button" class="wt-btn text" id="ws-remove">移除</button><button type="button" class="wt-btn primary" id="ws-stage">放入粘贴草稿</button></div>
+            <small>仅保存在此浏览器，不加密；请勿保存口令。草稿不会直接发往终端，也不会附加回车。</small>
+          </fieldset>
+          <fieldset><legend>终端快捷键</legend>
+            <div class="ws-fields"><label>新建会话<select id="ws-key-new"></select></label><label>关闭会话<select id="ws-key-close"></select></label><label>查找内容<select id="ws-key-find"></select></label></div>
+            <div><button type="button" class="wt-btn text" id="ws-key-reset">恢复默认快捷键</button></div>
+          </fieldset>
+          <p id="ws-notice" role="status"></p>
+        </div>
+      </dialog>
       <dialog id="clip-dialog" class="modal" aria-labelledby="clip-title">
         <div class="modal-card clip-card">
           <div class="modal-head"><h2 id="clip-title">终端剪贴板</h2><button id="clip-close" class="wt-btn text" type="button">关闭</button></div>
@@ -173,12 +199,12 @@
             </button>
           </div>
           <div class="shortcut-grid">
-            <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd></span><span>新建标签页</span>
-            <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></span><span>关闭当前标签页</span>
+            <span class="keys" data-ws-action="new"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd></span><span>新建标签页</span>
+            <span class="keys" data-ws-action="close"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></span><span>关闭当前标签页</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>Tab</kbd></span><span>切换到下 / 上一个标签页</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></span><span>有终端选区时复制；无选区时中断前台程序</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd></span><span>复制选区；浏览器占用此键时点顶部「终端剪贴板」。全屏应用中可按 Shift 拖选，手机可在剪贴板面板长按选取。</span>
-            <span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></span><span>在终端里搜索（Enter 下一个 / Shift+Enter 上一个）</span>
+            <span class="keys" data-ws-action="find"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></span><span>在终端里搜索（Enter 下一个 / Shift+Enter 上一个）</span>
             <span class="keys"><kbd>Ctrl</kbd><kbd>V</kbd></span><span>粘贴（浏览器原生，任何访问方式都可用）</span>
             <span class="keys"><kbd>右键</kbd></span><span>有选区时复制，无选区时粘贴（受浏览器权限限制）</span>
             <!-- AI-ONLY-BEGIN -->
@@ -228,6 +254,21 @@
               <input type="checkbox" id="ai-cfg-enabled" />
               <span>启用 AI 助手</span>
             </label>
+
+            <label class="ai-field switch">
+              <input type="checkbox" id="ai-cfg-readonly" aria-describedby="ai-cfg-readonly-help" />
+              <span>只读分析，不允许 AI 执行终端命令</span>
+            </label>
+            <small id="ai-cfg-readonly-help">不影响手动终端，也不撤销已经开始的命令。若不想发送终端输出，请在「上下文与记忆」单独关闭。</small>
+            <details class="ai-advanced" id="ai-audit">
+              <summary>命令审批记录</summary>
+              <div class="ai-advanced-body">
+                <p>仅显示本次服务运行的最近 128 条事件；不展示命令、输出、密钥或对话原文。</p>
+                <button type="button" class="wt-btn text" id="ai-audit-refresh">读取最近事件</button>
+                <p id="ai-audit-status" role="status"></p>
+                <ol id="ai-audit-list"></ol>
+              </div>
+            </details>
 
             <label class="ai-field">
               <span class="ai-label">接口协议</span>

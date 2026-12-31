@@ -12,6 +12,7 @@
 #[cfg(feature = "ai")]
 mod ai;
 // AI-ONLY-END ai-mod
+mod account;
 mod config;
 mod log;
 mod proto;
@@ -20,6 +21,7 @@ mod replay_mouse;
 mod session;
 mod socket;
 mod web;
+mod workspace;
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -33,6 +35,18 @@ use web::AppState;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--attach-workspace") {
+        if let Err(e) = workspace::attach(&args[1..]) {
+            eprintln!("持久工作区：{e}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--internal-launch-terminal") {
+        let error = account::launch(&args[1..]).unwrap_err();
+        eprintln!("nas-webterm: {error}");
+        std::process::exit(126);
+    }
     let cfg = match Config::parse(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -83,6 +97,11 @@ enum Listener {
 }
 
 async fn run(cfg: Config) -> Result<(), String> {
+    // A standalone binary launched as real root must obey the same identity
+    // contract as an installed package; dev TCP is not a root-shell shortcut.
+    if unsafe { libc::geteuid() } == 0 && cfg.terminal_identity.is_none() {
+        return Err("以 root 运行服务时必须明确指定 --terminal-identity，并使用管理员私有 Unix 网关".into());
+    }
     // Acquire the endpoint before touching shared AI state or reaping old PTYs.
     // Keep the Unix guard until every session of this process has shut down.
     let (listener, _ownership) = if let Some(addr) = cfg.dev_addr {
@@ -107,6 +126,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     let ai_store = Arc::new(ai::AiStore::load(if cfg.no_ai { None } else { cfg.ai_config.clone() }));
     // AI-ONLY-END ai-store
     let state = Arc::new(AppState {
+        browser_proof: web::new_browser_proof().map_err(|_| "无法初始化浏览器连接保护")?,
         mgr: mgr.clone(),
         cfg: cfg.clone(),
         started_at: std::time::Instant::now(),

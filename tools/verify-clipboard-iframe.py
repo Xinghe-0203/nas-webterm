@@ -21,6 +21,7 @@ import time
 from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
+from support_ui_fixture import check_support
 
 HOST = "127.0.0.1"
 ROOT = Path(__file__).resolve().parents[1]
@@ -190,6 +191,11 @@ def run_browser(chrome, base):
         eventually(lambda: frame.evaluate(BUFFER_HAS_SIGNAL),
                    "Ctrl+C without a selection did not reach the real foreground process")
         check("Ctrl+C without a selection still sends SIGINT in the embedded frame")
+        # Fresh browser storage, same disposable deployed bundle and real PTY.
+        support=browser.new_page()
+        support.goto(base)
+        support.wait_for_function("() => !!window.__webterm__?.activeSid")
+        check_support(support)
         browser.close()
 
 

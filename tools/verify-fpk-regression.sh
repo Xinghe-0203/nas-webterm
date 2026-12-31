@@ -49,13 +49,13 @@ echo 'PASS: missing frontend entry rejected with a matching package checksum'
 if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
     app="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "$lab/manifest.original")"
     case "$app" in
-        nas-webterm) old_sha=5684552ae5a36de30873db9979be6b7be76f7873b14c3706421e51c528c04a8b ;;
-        nas-webterm-ai) old_sha=99f68f07c50d275b682974a049f8cbf8e6b5f6582c29c158e8b5d4145f1df30b ;;
+        nas-webterm) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;
+        nas-webterm-ai) old_sha=ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2 ;;
         *) echo "Unknown package edition: $app" >&2; exit 1 ;;
     esac
-    old="$lab/$app-1.3.6.fpk"
+    old="$lab/$app-1.3.7.fpk"
     curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
-        "https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.6/$app-1.3.6.fpk" -o "$old"
+        "https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.7/$app-1.3.7.fpk" -o "$old"
     printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
     bash "$root/tools/verify-fpk-upgrade.sh" "$old" "$package"
 fi

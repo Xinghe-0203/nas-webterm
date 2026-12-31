@@ -27,6 +27,11 @@ trap cleanup EXIT
 check_count=0
 check() { "$@" || { printf 'Failed: %s\n' "$*" >&2; exit 1; }; (( ++check_count )); }
 
+if (( EUID == 0 )); then
+    export wizard_account_mode=root wizard_root_ack=ROOT
+else
+    export wizard_account_mode=ordinary wizard_account_name="$(id -un)"
+fi
 "$layout/cmd/install_init"; "$layout/cmd/install_callback"
 # A competing startup must not tear down an instance established by the first request.
 mkdir "$TRIM_PKGVAR/.start.lock"
