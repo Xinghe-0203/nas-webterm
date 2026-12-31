@@ -2,6 +2,7 @@
 import { AiPanel } from '../src/ai/panel';
 import { AgentRunner } from '../src/ai/agent';
 import { verifyProviderForm } from './provider-form.browser';
+import { verifyHistoryDialog } from './history-dialog.browser';
 
 (async () => {
   const root = document.body.appendChild(document.createElement('section'));
@@ -77,7 +78,22 @@ import { verifyProviderForm } from './provider-form.browser';
   assert(root.querySelectorAll('.ai-step').length === before && approvals === 1, 'raw text created a command');
   assert(!root.textContent?.includes('DSML') && root.textContent?.includes('没有对应的服务端命令事件'), 'protocol leak/silent discard');
   assert(selector('.ai-state-text')?.textContent === '出错', 'incorrect final status');
+  // Same-status deltas must not invalidate header/composer DOM per token.
+  const perf = runner.run('small tokens');
+  const label = selector('.ai-state-text')!;
+  emit('md',{text:'first'});
+  await wait(() => label.textContent==='回复中');
+  let redundantWrites = 0;
+  const observer = new MutationObserver(records => { redundantWrites += records.length; });
+  observer.observe(label,{childList:true,subtree:true,characterData:true});
+  observer.observe(root,{attributes:true,attributeFilter:['data-busy']});
+  for (let i=0;i<256;i++) emit('md',{text:'z'});
+  await tick();
+  observer.disconnect();
+  assert(redundantWrites === 0,'identical tokens repeatedly rewrote header/composer state: '+redundantWrites);
+  emit('done'); await perf;
   await verifyProviderForm();
+  await verifyHistoryDialog();
   console.log('PASS: card lifecycle, acknowledgment race and DSML fallback');
 })().then(() => { document.body.dataset.result = 'PASS'; }).catch(err => {
   document.body.dataset.result = 'FAIL: ' + String(err);

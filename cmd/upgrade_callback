@@ -1,47 +1,5 @@
 #!/bin/bash
-# 升级完成：按用户选择迁移旧默认值，并自动拉起应用
-# （应用中心之后也会启动，重复启动是幂等的）。
-set -u
+# 默认保留设置；选定迁移与启动作为一次配置事务处理。
+set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-umask 077
-
-PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
-SETTINGS="${PKG_VAR}/settings.env"
-mkdir -p -- "${PKG_VAR}" || exit 1
-# 回调可能在启动后被重试。PID 归启动器管理，socket 的回收只由服务执行。
-action=start
-
-log_line() {
-    local msg="$*"
-    msg="${msg//$'\n'/\\n}"
-    msg="${msg//$'\r'/\\r}"
-    msg="${msg//$'\t'/\\t}"
-    printf '[%s] [upgrade] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${msg:0:4096}" >> "${PKG_VAR}/info.log" 2>/dev/null
-}
-
-# 两个升级选项作为一次更新保存。写入失败时保留原文件并向应用中心报错。
-rules=()
-case "${wizard_clear_startup:-false}" in
-    true | True | TRUE | 1 | yes) rules+=(-e 's/^STARTUP_COMMAND=.*/STARTUP_COMMAND=/') ;;
-esac
-case "${wizard_keep_sessions:-false}" in
-    true | True | TRUE | 1 | yes) rules+=(-e 's/^IDLE_MINUTES=.*/IDLE_MINUTES=0/') ;;
-esac
-if [ -e "${SETTINGS}" ] && [ "${#rules[@]}" -gt 0 ]; then
-    [ -f "${SETTINGS}" ] || exit 1
-    tmp="$(mktemp "${PKG_VAR}/.upgrade-settings.XXXXXX")" || exit 1
-    trap 'rm -f -- "${tmp}"' EXIT
-    sed "${rules[@]}" "${SETTINGS}" > "${tmp}" || exit 1
-    if ! cmp -s -- "${tmp}" "${SETTINGS}"; then
-        mv -fT -- "${tmp}" "${SETTINGS}" || exit 1
-        action=restart
-    fi
-fi
-
-if ! "${SCRIPT_DIR}/main" "${action}" >> "${PKG_VAR}/info.log" 2>&1; then
-    printf '升级后 Web 终端未能启动，请检查应用日志。\n' >&2
-    exit 1
-fi
-log_line "upgraded to ${TRIM_APPVER:-unknown}"
-exit 0
+exec bash "${SCRIPT_DIR}/save_settings" --upgrade

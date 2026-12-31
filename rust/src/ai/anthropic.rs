@@ -6,14 +6,14 @@ use super::{tool_wire::parse_tool_fragment, AiConfig, ModelLine, StreamDelta, St
 use serde_json::{json, Value};
 use std::{fmt, io};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    io::{AsyncRead, AsyncReadExt},
     sync::mpsc::Sender,
 };
 
 const MALFORMED: &str = "Anthropic 消息格式或事件顺序不正确，本轮未执行。";
 const LARGE: &str = "Anthropic 响应超过安全大小上限，本轮未执行。";
 const MAX_CONTENT: usize = 2 * 1024 * 1024;
-const MAX_EVENT: usize = 4 * 1024 * 1024;
+use super::sse::{Frames, MAX_EVENT};
 
 pub(super) fn url(base: &str) -> String {
     let b = base.trim_end_matches('/');
@@ -401,12 +401,8 @@ pub(super) async fn relay(
     let invalid = |s: &str| io::Error::new(io::ErrorKind::InvalidData, s.to_owned());
     let send = |d| tx.send(StreamEvent::Line(ModelLine::Anthropic(d)));
     let mut decoder = Decoder { probe, ..Default::default() };
-    let mut input = BufReader::new(stdout).take(if stream {
-        32 * 1024 * 1024 + 1
-    } else {
-        MAX_EVENT as u64 + 1
-    });
     if !stream {
+        let mut input = stdout.take(MAX_EVENT as u64 + 1);
         let mut text = String::new();
         input.read_to_string(&mut text).await?;
         if input.limit() == 0 {
@@ -422,72 +418,15 @@ pub(super) async fn relay(
         }
         return Ok(());
     }
-    let mut data = String::new();
-    let mut name = String::new();
-    loop {
-        let mut line = String::new();
-        let n = (&mut input)
-            .take(MAX_EVENT as u64 + 1)
-            .read_line(&mut line)
-            .await?;
-        if input.limit() == 0 || n > MAX_EVENT {
-            return Err(invalid(LARGE));
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if n == 0 {
-            // SSE dispatch requires an actual blank line, not just TCP EOF.
-            if !data.is_empty() || !name.is_empty() {
-                return Err(invalid("Anthropic SSE 帧被截断，本轮未执行。"));
-            }
-            break;
-        }
-        if line.is_empty() {
-            if !data.is_empty() {
-                let v = unique(data.trim()).map_err(invalid)?;
-                if !name.is_empty() && v["type"] != name {
-                    return Err(invalid(MALFORMED));
-                }
-                if let Some(d) = decoder.event(&v).map_err(invalid)? {
-                    let error = d.error.is_some();
-                    if send(d).await.is_err() || error {
-                        return Ok(());
-                    }
-                }
-            }
-            data.clear();
-            name.clear();
-        } else if let Some(s) = line.strip_prefix("data:") {
-            if data.len() + s.len() + 1 > MAX_EVENT {
-                return Err(invalid(LARGE));
-            }
-            data.push_str(s.strip_prefix(' ').unwrap_or(s));
-            data.push('\n');
-        } else if let Some(s) = line.strip_prefix("event:") {
-            if !name.is_empty() {
-                return Err(invalid(MALFORMED));
-            }
-            name = s.trim().to_owned();
-        } else if line.starts_with(':') || line.starts_with("id:") || line.starts_with("retry:") {
-            continue;
-        } else if line.trim_start().starts_with('{') && data.is_empty() {
-            // JSON errors are common when the server rejects an SSE request.
-            let mut raw = line.to_owned();
-            let budget = MAX_EVENT.saturating_sub(raw.len()) as u64;
-            let mut rest = (&mut input).take(budget + 1);
-            rest.read_to_string(&mut raw).await?;
-            if rest.limit() == 0 || raw.len() > MAX_EVENT {
-                return Err(invalid(LARGE));
-            }
-            let v = unique(raw.trim()).map_err(invalid)?;
-            if v["type"] != "error" {
-                return Err(invalid(MALFORMED));
-            }
-            if let Some(d) = decoder.event(&v).map_err(invalid)? {
-                let _ = send(d).await;
-            }
-            return Ok(());
-        } else {
+    let mut frames = Frames::new(stdout);
+    while let Some(f) = frames.next().await? {
+        let v = unique(f.data.trim()).map_err(invalid)?;
+        if (f.raw_error && v["type"] != "error") || (!f.name.is_empty() && v["type"] != f.name) {
             return Err(invalid(MALFORMED));
+        }
+        if let Some(d) = decoder.event(&v).map_err(invalid)? {
+            let error = d.error.is_some();
+            if send(d).await.is_err() || error { return Ok(()); }
         }
     }
     if !decoder.ended {

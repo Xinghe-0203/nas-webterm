@@ -160,7 +160,7 @@ try {
     await sleep(100);
   }
   assert.equal(result, 'PASS');
-  console.log('PASS Chromium: approval, execution receipt, late ACK, result, inert DSML fallback; OpenAI/Anthropic settings and credential scoping');
+  console.log('PASS Chromium: approval, execution receipt, late ACK, result, inert DSML fallback; OpenAI/Anthropic settings; streaming header stability; scoped history confirmation and late clear ACK');
 } catch (err) {
   console.error(`Browser fixture failed during ${phase}: port=${port || 'not assigned'}, browser=${browser?.Browser || 'not ready'}, target=${target?.id || 'not created'}`);
   if (lastProbe) console.error('Last startup probe:', lastProbe);

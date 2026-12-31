@@ -72,6 +72,8 @@ export class App {
   private syncTimer: number | null = null;
   /** 正在同步会话列表，避免定时器重入。 */
   private syncing = false;
+  // 从页面加载时保留顺序，直到第一份有效快照到达。短暂断网不是空会话表。
+  private startupTabs: PersistedTab[] | null = this.restore();
   /** 正在关闭的会话 id：避免 DELETE 还没返回时轮询又把标签页加回来。 */
   private closingSids = new Set<string>();
   /** 当前服务端会话快照，状态栏显示 cwd / 连接数用。 */
@@ -118,7 +120,9 @@ export class App {
     this.bindGlobalEvents();
     // 暴露给自动化验证脚本（页面本身仅管理员可见）
     (window as unknown as { __webterm__?: App }).__webterm__ = this;
-    void this.bootstrap();
+    void this.loadServerConfig();
+    this.startSessionSync();
+    void this.syncSessions();
     void this.initAi();
   }
 
@@ -192,31 +196,12 @@ export class App {
   /**
    * 启动流程：把服务端所有存活会话都恢复成标签页。
    *
-   * 不要拿 localStorage 里的旧 sid 直接重连：服务端的 WS 处理在找不到
-   * 该 sid 时会把它当新建会话，每刷新一次就多一个孤儿 PTY。这里先拿
-   * `/api/sessions` 的权威列表，只恢复仍然存在的 sid；列表中多出来的
-   * 会话（其他设备/其他用户开的）也会全部补成标签页。
+   * 本地记录只提供标题、命令和顺序，不能证明 PTY 仍然存在。
+   * 首次请求或失败后的重试都以同一份权威快照恢复；只附着存活 sid。
    */
-  private async bootstrap(): Promise<void> {
-    // 服务端在没有 cmd 时会直接使用 startup_command。配置是菜单/状态栏的
-    // 补充信息，不应该挡住会话恢复，也不应影响 /api/sessions 失败时的保护。
-    void this.loadServerConfig();
-    const live = await this.loadServerSessions();
-    if (!live) {
-      // 网关/接口暂时不可用：保持空白并交给轮询重试，绝不先新建一个
-      // 默认会话——否则接口恢复后会和已有会话一起变成多余标签。
-      this.sessionMeta = new Map();
-      if (this.tabs.length === 0) this.showEmpty(true);
-      this.updateStatusBar();
-      this.startSessionSync();
-      return;
-    }
-    this.sessionMeta = live;
-
+  private restoreSessions(live: Map<string, SessionInfo>, restored: PersistedTab[]): void {
     // 1) 先按本浏览器上次的标签顺序恢复「服务端还活着」的会话。
-    //    已经不存在的 sid 直接丢弃：绝不能拿旧 sid 去新建会话，
-    //    否则刷新一次就多一个没人认领的孤儿 PTY。
-    const restored = this.restore();
+    //    已经不存在的 sid 直接丢弃，不重新执行它的启动命令。
     const seen = new Set<string>();
     for (const t of restored) {
       if (!t.sid || !live.has(t.sid) || seen.has(t.sid)) continue;
@@ -241,6 +226,7 @@ export class App {
       this.createTab(this.defaultCommand());
     }
 
+    if (this.activeSession()) return; // 用户已在等待期间打开了一个终端，不能再替换它的输入目标。
     if (this.tabs.length > 0) {
       const wanted = this.tabFromHash();
       const idx = wanted >= 0 ? wanted : 0;
@@ -250,10 +236,6 @@ export class App {
       this.showEmpty(true);
       this.updateStatusBar();
     }
-
-    // 4) 持续发现新会话：别的设备新开一个窗口，这里最多 2.5 秒后
-    //    就会出现对应标签页；会话被关掉，标签页也会自动消失。
-    this.startSessionSync();
   }
 
   // ------------------------------------------------------------------ 标签页
@@ -289,21 +271,6 @@ export class App {
       if (!Array.isArray(json.data)) throw new Error('无效的会话列表');
       return json.data as SessionInfo[];
     }, SESSION_REQUEST_TIMEOUT_MS);
-  }
-
-  /** 只取存活会话：会话 id → 会话信息；接口失败返回 null（不要当成“没有会话”）。 */
-  private async loadServerSessions(): Promise<Map<string, SessionInfo> | null> {
-    const map = new Map<string, SessionInfo>();
-    try {
-      const list = await this.fetchSessions();
-      for (const s of list) {
-        if (s?.alive === false || !s?.id) continue;
-        map.set(s.id, s);
-      }
-    } catch {
-      return null;
-    }
-    return map;
   }
 
   /**
@@ -393,6 +360,12 @@ export class App {
         live.set(s.id, s);
       }
       this.sessionMeta = live;
+      if (this.startupTabs !== null) {
+        const restored = this.startupTabs;
+        this.startupTabs = null;
+        this.restoreSessions(live, restored);
+        return;
+      }
 
       // 保留已收到退出帧的终端，用户可以查看末尾输出、关闭或手动重启。
       // 轮询可能比 WebSocket 的最后输出/退出帧先到；连接仍在线时不抢先拆视图。
@@ -417,7 +390,8 @@ export class App {
 
       this.updateStatusBar();
     } catch {
-      // 网络抖动/网关重启：本轮保持现状，下一轮再同步，绝不误删标签页。
+      // 首次请求失败保留恢复计划；前台/定时同步共用同一把锁，避免重复创建 Shell。
+      if (this.startupTabs !== null && !this.tabs.length) this.showEmpty(true);
     } finally {
       this.syncing = false;
     }
@@ -429,9 +403,7 @@ export class App {
     title?: string,
   ): Tab {
     // 同一个服务端会话只能有一个标签页。
-    // 启动恢复、2.5 秒轮询、切回前台补同步可能同时跑到这里（例如 bootstrap
-    // 还没结束就触发了 visibilitychange），没有这道闸就会出现两个标签抢同一个
-    // PTY、关掉一个另一个变成僵尸标签。
+    // 其他设备/浏览器可能同时在创建或续接，绝不为已知的 sid 增加第二份视图。
     if (sid) {
       const existing = this.tabs.find((t) => t.session.sid === sid);
       if (existing) return existing;
@@ -459,7 +431,7 @@ export class App {
       this.activate(next);
       this.tabs[next].el.focus();
     });
-    const defaultLabel = cmd ?? `终端 ${id}`;
+    const defaultLabel = cmd || `终端 ${id}`;
     const label = title ?? defaultLabel;
     el.title = label;
 
@@ -516,7 +488,7 @@ export class App {
       fontSize: this.fontSize,
       onReady: (info) => {
         if (!title && titleEl.textContent === defaultLabel) {
-          this.setTitle(id, cmd ?? defaultLabel);
+          this.setTitle(id, defaultLabel);
         }
         const cur = this.tabs.find((t) => t.id === id);
         if (cur) {
@@ -899,16 +871,20 @@ export class App {
     document.addEventListener(
       'keydown',
       (e) => {
+        // xterm 的捕获监听器不会检查 defaultPrevented；应用快捷键必须停在
+        // document，不能一边切页/打开搜索，一边给原 PTY 发送控制字符。
+        const claim = () => { e.preventDefault(); e.stopPropagation(); };
+        if (e.getModifierState('AltGraph') || e.isComposing || e.keyCode === 229) return;
         // Ctrl+Alt+K：AI 面板开关；Ctrl+Alt+A：AI 设置（普通版没有这两项）
         if (this.ai.enabled && e.ctrlKey && e.altKey) {
           if (e.key === 'k' || e.key === 'K') {
-            e.preventDefault();
-            this.ai.toggle();
+            claim();
+            if (!e.repeat) this.ai.toggle();
             return;
           }
           if (e.key === 'a' || e.key === 'A') {
-            e.preventDefault();
-            this.ai.openSettings();
+            claim();
+            if (!e.repeat) this.ai.openSettings();
             return;
           }
         }
@@ -932,17 +908,17 @@ export class App {
         if (e.ctrlKey && e.shiftKey && !e.altKey) {
           const key = e.key.toLowerCase();
           if (key === 't') {
-            e.preventDefault();
-            void this.newTab(this.defaultCommand());
+            claim();
+            if (!e.repeat) void this.newTab(this.defaultCommand());
             return;
           }
           if (key === 'w') {
-            e.preventDefault();
-            void this.closeTab(this.activeIndex);
+            claim();
+            if (!e.repeat) void this.closeTab(this.activeIndex);
             return;
           }
           if (key === 'f') {
-            e.preventDefault();
+            claim();
             this.openSearch();
             return;
           }
@@ -952,7 +928,7 @@ export class App {
 
         // Ctrl+Tab / Ctrl+Shift+Tab：切换标签页
         if (e.ctrlKey && !e.altKey && e.key === 'Tab') {
-          e.preventDefault();
+          claim();
           const dir = e.shiftKey ? -1 : 1;
           this.activate((this.activeIndex + dir + this.tabs.length) % this.tabs.length);
           return;
@@ -962,27 +938,27 @@ export class App {
         if (e.altKey && e.shiftKey) {
           const key = e.key.toLowerCase();
           if (key === 't') {
-            e.preventDefault();
-            void this.newTab(this.defaultCommand());
+            claim();
+            if (!e.repeat) void this.newTab(this.defaultCommand());
             return;
           }
           if (key === 'w') {
-            e.preventDefault();
-            void this.closeTab(this.activeIndex);
+            claim();
+            if (!e.repeat) void this.closeTab(this.activeIndex);
             return;
           }
           if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-            e.preventDefault();
+            claim();
             this.activate((this.activeIndex + 1) % this.tabs.length);
             return;
           }
           if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
+            claim();
             this.activate((this.activeIndex - 1 + this.tabs.length) % this.tabs.length);
             return;
           }
           if (/^[1-9]$/.test(e.key)) {
-            e.preventDefault();
+            claim();
             const idx = Number(e.key) - 1;
             if (idx < this.tabs.length) this.activate(idx);
             return;
@@ -992,13 +968,13 @@ export class App {
         // 字号调整
         if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
           if (e.key === '=' || e.key === '+') {
-            e.preventDefault();
+            claim();
             this.setFontSize(this.fontSize + 1);
           } else if (e.key === '-') {
-            e.preventDefault();
+            claim();
             this.setFontSize(this.fontSize - 1);
           } else if (e.key === '0') {
-            e.preventDefault();
+            claim();
             this.setFontSize(this.initialFontSize);
           }
         }
@@ -1116,7 +1092,7 @@ export class App {
       void this.newTab(this.defaultCommand());
     });
     this.addMenuItem('空白 Shell', '', () => {
-      void this.newTab(null);
+      void this.newTab(''); // 显式空白，不执行管理员的默认启动命令。
     });
     // User-selected preset only: never rewrite what they typed or change an
     // existing PTY. A missing CLI simply returns to the new shell's prompt.
@@ -1269,10 +1245,11 @@ export class App {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return [];
-      const parsed = JSON.parse(raw) as PersistedTab[];
+      const parsed: unknown = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      // 不再限制恢复数量：服务端有多少存活会话，标签栏就要显示多少。
-      return parsed;
+      // 单条旧记录损坏不应阻塞所有在线终端的恢复，也不能把非字符串当启动命令。
+      return parsed.filter((t): t is PersistedTab => !!t && typeof t.sid === 'string'
+        && (t.cmd === null || typeof t.cmd === 'string') && typeof t.title === 'string');
     } catch {
       return [];
     }

@@ -82,9 +82,17 @@ python3 tools/verify-codex-scroll.py
 - AI 表单浏览器 fixture 覆盖设置读取/提交/关闭重开竞态以及连接测试超时；独立 Markdown 流式渲染测试、全量会话与生命周期测试纳入 CI。
 - cargo test --locked --manifest-path rust/Cargo.toml --test gateway_lifecycle 验证真实 Linux Unix socket 监听、拒绝重复启动、异常退出恢复、管理员元数据及路径归属；必须在允许 AF_UNIX 的环境运行。正常构建自动运行普通/AI 版的安装/升级/启停真实进程回归（不连接实际 NAS）。
 
+## v1.3.7 可靠性新增回归
+
+- `verify-mobile-keys.py` 注入首次会话 API 失败，并检查恢复顺序、活动标签、新建默认 Shell、空白 Shell 跳过启动命令、快捷键不泄漏至 PTY，以及长按关闭快捷键不会影响后续会话。
+- `verify-terminal-exit.mjs` 核对真实 `stty` 尺寸与重连、局部尺寸调整、退出状态；Rust 额外验证关闭开始后禁止新会话发布并回收在途 PTY；`verify-cleanup.mjs` 用真实进程验证前后台及脱离会话的带标记作业、清除环境但仍在同会话的作业、自然退出 Shell 残留作业，以及邻居会话保留。开发环境需 Linux 5.1+、可读 `/proc` 与 `pidfd_send_signal`。
+- `verify-ai-provider.ts` 覆盖多行、CR/LF、BOM、截断及有界 SSE，独立模拟持久化故障并验证历史删除/清空的真实 HTTP 结果。`verify-agent-panel-fixture.mjs` 和 `agent-transport.test.ts` 覆盖半断线头/体超时、按原请求续接、跨聊天的清空/删除回执、二次确认生命周期以及重复 DOM 写入。
+- `verify-startup-config.sh` 验证原值重试、应用失败恢复旧设置、并发写入与卸载临时文件清除；`verify-package-lifecycle.sh` 检查健康服务保存原值仍保持 PID/socket。
+- 双架构打包 CI 追加固定 SHA-256 的 v1.3.6 正式 FPK 到新 FPK 迁移门禁。`bash tools/verify-fpk-upgrade.sh <已校验同版旧 FPK> <已校验候选 FPK>` 仅在普通用户、隔离 Linux、允许 Unix socket 的环境运行。它会执行安装包内的回调和二进制，验证实际版本、前端资源、旧 PTY 退出、新建 PTY、配置和 AI 数据、重复回调及停止；不是飞牛应用中心验收。
+
 ## 安装包校验
 
-本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.6.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
+本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.7.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
 
 ## 覆盖范围
 

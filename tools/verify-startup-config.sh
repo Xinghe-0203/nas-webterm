@@ -13,7 +13,7 @@ export ARG_CAPTURE="${TMP}/server-argv"
 mkdir -p "${TRIM_APPDEST}"/{server,ui} "${TRIM_PKGVAR}" "${TRIM_PKGHOME}"
 mkdir "${TMP}/cmd"
 # Match the executable permissions assigned by build.sh during packaging.
-install -m 755 "${ROOT}/cmd/"{main,save_settings,install_callback,config_init,config_callback,upgrade_callback} "${TMP}/cmd/"
+install -m 755 "${ROOT}/cmd/"{main,save_settings,install_callback,config_init,config_callback,upgrade_callback,uninstall_callback} "${TMP}/cmd/"
 touch "${TRIM_APPDEST}/ui/index.html"
 cat > "${TRIM_APPDEST}/server/nas-webterm" <<'SERVER'
 #!/bin/bash
@@ -89,13 +89,100 @@ wizard_default_shell=/bin/bash wizard_default_cwd=/tmp wizard_max_sessions=0009 
     wizard_idle_minutes=10080 wizard_strict_admin=TRUE bash "${TMP}/cmd/config_init"
 # Failure to start the upgraded backend must be returned to the package manager.
 mkdir -p "${TMP}/broken"
-install -m 755 "${ROOT}/cmd/upgrade_callback" "${TMP}/broken/upgrade_callback"
-printf '#!/bin/bash\n[[ "$1" == __check_paths ]] && exit 0\nexit 7\n' > "${TMP}/broken/main"
+install -m 755 "${ROOT}/cmd/"{config_callback,save_settings,upgrade_callback} "${TMP}/broken/"
+echo 'unchanged-marker' > "${TMP}/original"
+cat > "${TMP}/broken/main" <<'FAKE'
+#!/bin/bash
+set -eu
+[[ "$1" != __check_paths ]] || exit 0
+printf '%s\n' "$1" >> "${TEST_TRACE:?}"
+# Hold the first transaction open while a second settings form arrives.
+if [[ -n "${TEST_GATE:-}" ]]; then
+    : > "${TEST_GATE}.entered"
+    for _ in {1..200}; do [[ -e "${TEST_GATE}.release" ]] && break; sleep .025; done
+fi
+[[ "${TEST_FAIL:-0}" == 0 ]]
+FAKE
 chmod 755 "${TMP}/broken/main"
-if bash "${TMP}/broken/upgrade_callback" 2>"${TMP}/upgrade.err"; then
+export TEST_TRACE="${TMP}/apply.trace"
+# A no-op upgrade whose *start* fails must report failure but not change anything.
+if TEST_FAIL=1 bash "${TMP}/broken/upgrade_callback" 2>"${TMP}/upgrade.err"; then
     echo "failed backend launch was reported as a successful upgrade" >&2; exit 1
 fi
 [[ -s "${TMP}/upgrade.err" && ! -e "${ARG_CAPTURE}" ]]
+cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
+# For a changed upgrade or config, even a backend failure after the rename
+# must restore the exact original file and never claim a successful restart.
+for cb in upgrade_callback config_callback; do
+    if TEST_FAIL=1 wizard_max_sessions=31 wizard_clear_startup=true \
+        "${TMP}/broken/$cb" 2>"${TMP}/failed.err"; then
+        echo "$cb ignored activation failure" >&2; exit 1
+    fi
+    cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
+    grep -q '已恢复' "${TMP}/failed.err"
+done
+# The second writer must wait until the failed transaction is fully rolled back.
+gate="${TMP}/gate"
+TEST_GATE="$gate" TEST_FAIL=1 wizard_max_sessions=31 "${TMP}/broken/config_callback" 2>/dev/null & first=$!
+for _ in {1..200}; do [[ -e "$gate.entered" ]] && break; sleep .025; done
+[[ -e "$gate.entered" ]]
+backups=("${TRIM_PKGVAR}"/.settings-rollback.*)
+[[ "${#backups[@]}" == 1 && -f "${backups[0]}" && "$(stat -c %a "${backups[0]}")" == 600 ]]
+cmp "${TMP}/saved-settings" "${backups[0]}"
+wizard_max_sessions=29 "${TMP}/broken/config_callback" & second=$!
+touch "$gate.release"
+if wait "$first"; then echo 'expected first transaction to fail' >&2; exit 1; fi
+wait "$second"
+[[ -z "$(find "${TRIM_PKGVAR}" -maxdepth 1 -name '.settings-*' -print -quit)" ]]
+grep -qxF 'MAX_SESSIONS=29' "${TRIM_PKGVAR}/settings.env"
+[[ "$(stat -c %a "${TRIM_PKGVAR}/settings.env")" == 600 ]]
+# The no-op save must take the idempotent start path and preserve the settings inode.
+inode="$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")"
+wizard_max_sessions=29 "${TMP}/broken/config_callback"
+[[ "$(tail -n1 "$TEST_TRACE")" == start && "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
+# Legacy files need not be in our renderer's key order. Last-occurrence
+# semantics, trailing whitespace in a command and an unterminated unknown
+# line must be respected. Equivalent decimal and boolean spellings are a no-op.
+cat > "${TRIM_PKGVAR}/settings.env" <<'LEGACY'
+# legacy layout
+DEFAULT_SHELL=/bin/bash
+MAX_SESSIONS=11
+STARTUP_COMMAND=old command
+DEFAULT_CWD=/tmp/Project Space
+STRICT_ADMIN=false
+IDLE_MINUTES=0009
+STARTUP_COMMAND=cmd --arg=value
+MAX_SESSIONS=00029
+STRICT_ADMIN=YES
+SOCKET_MODE=660
+LEGACY
+printf '%s' 'UNUSED_SETTING=keep exactly' >> "${TRIM_PKGVAR}/settings.env"
+cp "${TRIM_PKGVAR}/settings.env" "${TMP}/legacy-ordered"
+chmod 644 "${TRIM_PKGVAR}/settings.env"
+inode="$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")"
+wizard_default_cwd='/tmp/Project Space' wizard_startup_command='cmd --arg=value' \
+    wizard_max_sessions=29 wizard_idle_minutes=9 wizard_strict_admin=true "${TMP}/broken/config_callback"
+[[ "$(tail -n1 "$TEST_TRACE")" == start && "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
+cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
+[[ "$(stat -c %a "${TRIM_PKGVAR}/settings.env")" == 600 ]]
+# Change one field only, retaining the unknown lines, comments and relative
+# positions. Update all copies of a changed key, so a cleared command is
+# not retained in a shadowed duplicate.
+wizard_default_cwd='/tmp/Project Space' wizard_startup_command='' \
+    wizard_max_sessions=29 wizard_idle_minutes=9 wizard_strict_admin=true "${TMP}/broken/config_callback"
+[[ "$(tail -n1 "$TEST_TRACE")" == restart ]]
+sed 's/^STARTUP_COMMAND=.*/STARTUP_COMMAND=/' "${TMP}/legacy-ordered" > "${TMP}/expected-order"
+printf '\n' >> "${TMP}/expected-order"
+cmp "${TMP}/expected-order" "${TRIM_PKGVAR}/settings.env"
+# No-op upgrade with duplicated shadow values must not force a restart either.
+inode="$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")"
+wizard_clear_startup=true "${TMP}/broken/upgrade_callback"
+[[ "$(tail -n1 "$TEST_TRACE")" == start && "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
+# A first-time config failure must restore an absent file (not leave empty data).
+rm -- "${TRIM_PKGVAR}/settings.env"
+if TEST_FAIL=1 "${TMP}/broken/config_callback" 2>/dev/null; then exit 1; fi
+[[ ! -e "${TRIM_PKGVAR}/settings.env" ]]
+cp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
 
 # 升级向导默认必须保留用户设置：没主动勾选「清空 / 永不回收」时，
 # 不能因为升级把 Issue #1 里填写的命令或会话回收时间悄悄改掉。
@@ -120,5 +207,24 @@ rm -f "${ARG_CAPTURE}"
 wizard_clear_startup=true wizard_keep_sessions=true bash "${TMP}/cmd/upgrade_callback"
 expect_arg --startup-command ''
 expect_arg --idle-minutes 0
+
+# Opting to keep data must not remove anything. Opting to erase must remove
+# even crash-left 0600 temporary files, but not adjacent files or symlink targets.
+nonce=0123456789abcdef01234567
+for name in ".ai-history-$nonce.tmp" ".ai-memory-$nonce.tmp" ".settings-rollback.abc123" \
+            '.ai-history-user.tmp' '.ai-memory-0123.tmp' '.settings.personal'; do
+    touch "${TRIM_PKGVAR}/$name"
+done
+ln -s "${TMP}/original" "${TRIM_PKGVAR}/.ai-history-1123456789abcdef01234567.tmp"
+wizard_delete_data=false "${TMP}/cmd/uninstall_callback"
+[[ -f "${TRIM_PKGVAR}/.ai-memory-$nonce.tmp" && -f "${TRIM_PKGVAR}/settings.env" ]]
+wizard_delete_data=true "${TMP}/cmd/uninstall_callback"
+for name in ".ai-history-$nonce.tmp" ".ai-memory-$nonce.tmp" .settings-rollback.abc123 settings.env; do
+    [[ ! -e "${TRIM_PKGVAR}/$name" ]]
+done
+[[ ! -L "${TRIM_PKGVAR}/.ai-history-1123456789abcdef01234567.tmp" ]]
+grep -qxF 'unchanged-marker' "${TMP}/original"
+for name in .ai-history-user.tmp .ai-memory-0123.tmp .settings.personal; do [[ -f "${TRIM_PKGVAR}/$name" ]]; done
+printf 'Settings apply: no-op, failed apply rollback, concurrent forms and opt-in uninstall cleanup passed.\n'
 
 printf 'Startup config: legacy values, fresh install, settings restart, upgrade keep/clear passed.\n'

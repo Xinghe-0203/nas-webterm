@@ -40,6 +40,8 @@ export class AiBridgeImpl implements AiBridge {
   private historyRequest = 0;
   private openingConversation = '';
   private listRequest = 0;
+  private clearArmTimer = 0;
+  private clearingHistory = false;
   // One dialog opening owns its draft, independently of any in-flight save.
   private settingsSession = 0;
   private configRead = 0;
@@ -200,7 +202,8 @@ export class AiBridgeImpl implements AiBridge {
   /** 打开「聊天记录」：列出服务端保存的所有会话。 */
   openHistory(): void {
     const el = this.deps.historyEl;
-    if (!el) return;
+    if (!el || el.open) return;
+    this.disarmHistoryClear();
     this.bindHistoryUi();
     void this.renderHistoryList();
     if (typeof el.showModal === 'function') {
@@ -214,7 +217,7 @@ export class AiBridgeImpl implements AiBridge {
     const el = this.deps.historyEl;
     if (!el || el.dataset.bound === '1') return;
     el.dataset.bound = '1';
-    el.addEventListener('cancel', () => { this.invalidateHistoryDetail(); });
+    el.addEventListener('cancel', () => { this.invalidateHistoryDetail(); this.disarmHistoryClear(); });
     document.getElementById('ai-history-close')?.addEventListener('click', () => {
       this.closeHistory();
     });
@@ -223,19 +226,14 @@ export class AiBridgeImpl implements AiBridge {
     ) as HTMLButtonElement | null;
     clearBtn?.addEventListener('click', () => {
       // 清空不可恢复：第一次点只是「上膛」，4 秒内再点一次才真的清。
-      if (clearBtn.dataset.armed !== '1') {
+      if (this.clearingHistory) return;
+      if (!this.clearArmTimer) {
         clearBtn.dataset.armed = '1';
         clearBtn.textContent = '再点一次确认清空';
-        window.setTimeout(() => {
-          if (clearBtn.dataset.armed === '1') {
-            clearBtn.dataset.armed = '';
-            clearBtn.textContent = '清空全部记录';
-          }
-        }, 4000);
+        this.clearArmTimer = window.setTimeout(() => this.disarmHistoryClear(), 4000);
         return;
       }
-      clearBtn.dataset.armed = '';
-      clearBtn.textContent = '清空全部记录';
+      this.disarmHistoryClear();
       void this.clearHistory();
     });
     el.addEventListener('click', (e) => {
@@ -244,12 +242,23 @@ export class AiBridgeImpl implements AiBridge {
     });
   }
 
+  private disarmHistoryClear(): void {
+    window.clearTimeout(this.clearArmTimer);
+    this.clearArmTimer = 0;
+    const button = document.getElementById('ai-history-clear');
+    if (button) {
+      delete button.dataset.armed;
+      button.textContent = '清空全部记录';
+    }
+  }
+
   private invalidateHistoryDetail(): void {
     this.historyRequest += 1;
     this.openingConversation = '';
   }
 
   private closeHistory(): void {
+    this.disarmHistoryClear();
     this.invalidateHistoryDetail();
     const el = this.deps.historyEl;
     if (!el) return;
@@ -322,10 +331,11 @@ export class AiBridgeImpl implements AiBridge {
     del.addEventListener('click', async (e) => {
       e.stopPropagation();
       del.disabled = true;
+      const revision = this.runner?.conversationRevision;
       const ok = await deleteConversation(this.deps.base, item.id);
       if (ok) {
         if (this.openingConversation === item.id) this.invalidateHistoryDetail();
-        if (this.runner?.conversationId === item.id) {
+        if (this.runner?.conversationId === item.id && this.runner.conversationRevision === revision) {
           // 删掉的是当前正在聊的 → 面板一起清掉，避免继续往一条不存在的记录里写
           this.runner.forgetConversation();
           this.panel.reset();
@@ -334,6 +344,11 @@ export class AiBridgeImpl implements AiBridge {
         void this.renderHistoryList();
       } else {
         del.disabled = false;
+        const status = document.getElementById('ai-history-status');
+        if (status && row.isConnected) {
+          status.textContent = '未确认删除结果，请刷新列表核实。';
+          status.className = 'ai-cfg-status err';
+        }
       }
     });
 
@@ -367,24 +382,35 @@ export class AiBridgeImpl implements AiBridge {
 
   /** 清空全部聊天记录。 */
   private async clearHistory(): Promise<void> {
+    if (this.clearingHistory) return;
+    this.clearingHistory = true;
+    const revision = this.runner?.conversationRevision;
+    this.invalidateHistoryDetail();
+    const button = document.getElementById('ai-history-clear') as HTMLButtonElement;
+    const list = document.getElementById('ai-history-list')!;
+    button.disabled = list.inert = true;
     const statusEl = document.getElementById('ai-history-status');
     if (statusEl) {
       statusEl.textContent = '';
       statusEl.className = 'ai-cfg-status';
     }
     const ok = await clearConversations(this.deps.base);
+    this.clearingHistory = button.disabled = list.inert = false;
     if (!ok) {
       if (statusEl) {
-        statusEl.textContent = '清空失败，请稍后再试。';
+        statusEl.textContent = '未确认清空结果，请刷新列表核实。';
         statusEl.className = 'ai-cfg-status err';
       }
       return;
     }
-    this.invalidateHistoryDetail();
-    this.runner?.forgetConversation();
-    this.panel.reset();
-    this.panel.addNotice('聊天记录已清空。');
-    void this.renderHistoryList();
+    // The DELETE may have already committed while its response was delayed.
+    // Never stop/reset a *later* turn (even if its conversation id matches).
+    if (this.runner && this.runner.conversationRevision === revision) {
+      this.runner.forgetConversation();
+      this.panel.reset();
+      this.panel.addNotice('聊天记录已清空。');
+    }
+    if (this.deps.historyEl?.open) void this.renderHistoryList();
   }
 
   openSettings(): void {

@@ -32,6 +32,8 @@
 
 ## 日常使用：怎样离开而不结束任务？
 
+**v1.3.7 稳定性改进：** 首次会话列表请求失败后会重新完成恢复；切换标签不再向原终端发送误触的快捷键，长按关闭快捷键不会连关其他会话。选择「空白 Shell」会跳过管理员设置的默认启动命令。AI 半断线会按原任务续接，聊天记录清理失败会提示核实，而不会误停之后开始的聊天。设置原值重复保存不会主动重启健康服务；新设置无法启动时会恢复原设置文件，但**不能恢复已退出的 Shell**。
+
 刷新页面会尽可能恢复原活动标签及有服务端 ID 的标签顺序；后台初始化不应打断正在输入的 AI 草稿。
 
 | 你的操作 | 会发生什么 |
@@ -111,6 +113,8 @@ DeepSeek Flash 支持关闭思考或选低、高、最大档。Anthropic Message
 <summary>架构、构建 FPK、运行回归和上游项目</summary>
 
 浏览器端用 [TypeScript](https://www.typescriptlang.org/) 和 [xterm.js](https://xtermjs.org/) 渲染终端；键盘输入通过 WebSocket 交给 Rust 服务管理的 Linux PTY。安装版由飞牛网关通过 Unix socket 访问后端。AI 版额外处理模型事件、命令审批和工具回执。普通版在构建时移除 AI 前端，并以 `--no-default-features` 编译后端。
+
+Linux 开发服务需要 Linux 5.1+、可读的 `/proc` 及允许 `pidfd_send_signal` 的运行环境；无法安全绑定进程身份时明确拒绝新建 PTY，不回退到可能误杀其他进程的裸 PID 清理。终端不是 cgroup 隔离沙箱，脱离原会话并清除继承标记的进程不能保证全部清理。
 
 在 Linux / WSL 上准备 Rust stable、Node.js 22+（回归推荐 24）、npm、Python 3、C 工具链和 binutils。x86_64 上生成双架构包还需要 ARM64 交叉链接器和对应 Rust 目标。构建器会检查二进制的最高 glibc 依赖不超过 **2.34**。
 

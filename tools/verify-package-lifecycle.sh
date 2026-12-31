@@ -27,6 +27,7 @@ trap cleanup EXIT
 check_count=0
 check() { "$@" || { printf 'Failed: %s\n' "$*" >&2; exit 1; }; (( ++check_count )); }
 
+"$layout/cmd/install_init"; "$layout/cmd/install_callback"
 # A competing startup must not tear down an instance established by the first request.
 mkdir "$TRIM_PKGVAR/.start.lock"
 "$main" start & first=$!
@@ -41,6 +42,11 @@ identity="$(stat -c '%d:%i' "$sock")"
 "$layout/cmd/install_init"
 "$layout/cmd/upgrade_callback"
 "$layout/cmd/upgrade_callback"
+# Opening and saving the unchanged settings form must not tear down terminal sessions.
+settings_id="$(stat -c '%d:%i' "$TRIM_PKGVAR/settings.env")"
+"$layout/cmd/config_callback"; "$layout/cmd/config_callback"
+check test "$settings_id" = "$(stat -c '%d:%i' "$TRIM_PKGVAR/settings.env")"
+check test "$(grep -c 'supervisor: service started' "$TRIM_PKGVAR/info.log")" -eq 1
 check test "$pid:$sup:$identity" = "$(cat "$TRIM_PKGVAR/webterm.pid"):$(cat "$TRIM_PKGVAR/webterm.sup.pid"):$(stat -c '%d:%i' "$sock")"
 check curl --silent --fail --output /dev/null --noproxy '*' --max-time 3 --unix-socket "$sock" "http://localhost/app/$app/api/healthz"
 # The same executable can also host a diagnostic instance on a separate address.

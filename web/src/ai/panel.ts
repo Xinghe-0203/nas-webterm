@@ -513,8 +513,12 @@ export class AiPanel {
   }
 
   setStatus(status: Status, text?: string): void {
+    // Streaming Markdown reports the same state for every token. Avoid
+    // replacing text nodes and rewriting composer attributes for identical updates.
+    const label = text ?? STATUS_TEXT[status];
+    if (this.status === status && this.dotEl.dataset.state === status && this.stateEl.textContent === label) return;
     this.status = status;
-    this.stateEl.textContent = text ?? STATUS_TEXT[status];
+    this.stateEl.textContent = label;
     this.dotEl.dataset.state = status;
     this.updateComposer();
   }

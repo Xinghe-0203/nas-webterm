@@ -8,6 +8,8 @@
  */
 
 import { AiPanel, type PendingCommand, type StepView } from './panel';
+import { withStreamDeadline } from './stream-deadline';
+import { withRequestTimeout } from '../requestTimeout';
 import { ToolFilter, stripProtocolTags } from './tool-filter';
 import { getConversation, type Conversation } from './history';
 
@@ -80,6 +82,9 @@ export class AgentRunner {
   get isBusy(): boolean {
     return this.busy;
   }
+
+  /** Changes on starting a turn, clearing the panel or switching conversation. */
+  get conversationRevision(): number { return this.historyRevision; }
 
   /** 当前正在聊的会话 id（聊天记录列表用它高亮）。 */
   get conversationId(): string {
@@ -256,6 +261,7 @@ export class AgentRunner {
     history: ChatTurn[],
     signal: AbortSignal,
     resume: boolean,
+    touch: () => void,
   ): Promise<void> {
     const path = resume ? "api/ai/agent/resume" : "api/ai/agent";
     const res = await fetch(`${this.hooks.base}${path}`, {
@@ -275,6 +281,7 @@ export class AgentRunner {
     });
 
     signal.throwIfAborted();
+    touch();
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => '');
       const err = new Error(`HTTP ${res.status}${detail ? ` ${detail.slice(0, 200)}` : ''}`);
@@ -302,11 +309,11 @@ export class AgentRunner {
       storeConversation(conv);
     }
 
-    await this.consume(res.body, signal);
+    await this.consume(res.body, signal, touch);
   }
 
   /** 读取 SSE 流并逐条处理事件。 */
-  private async consume(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
+  private async consume(body: ReadableStream<Uint8Array>, signal: AbortSignal, touch: () => void): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -317,6 +324,7 @@ export class AgentRunner {
         const { value, done } = await reader.read();
         signal.throwIfAborted();
         if (done) throw new Error('事件流提前结束');
+        if (value.byteLength) touch();
         buf += decoder.decode(value, { stream: true });
         for (;;) {
           // SSE allows CRLF and multiline data; id may appear after data. Wait
@@ -378,7 +386,8 @@ export class AgentRunner {
         signal.throwIfAborted();
         // 请求是否送达未知时只用 sid/requestId 查找原任务。即使中途服务重启，
         // 也不能把用户的一次发送变为第二次执行。找不到则明确报错。
-        await this.stream_(sid, text, history, signal, attempt > 0);
+        await withStreamDeadline(signal, (connection, touch) =>
+          this.stream_(sid, text, history, connection, attempt > 0, touch));
         return;
       } catch (e) {
         const err = e as Error;
@@ -555,16 +564,15 @@ export class AgentRunner {
 
   private async sendDecision(payload: { decision: string; runId?: string; sid?: string; requestId?: string; command?: string; step?: number }): Promise<boolean> {
     try {
-      const response = await fetch(`${this.hooks.base}api/ai/agent/decide`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok) return false;
-      // A login redirect can end at a 200 HTML page; that's not a server ACK.
-      if (response.status === 204) return true;
-      return (await response.json()).ok === true;
+      return await withRequestTimeout(async signal => {
+        const response = await fetch(`${this.hooks.base}api/ai/agent/decide`, {
+          method: 'POST', signal, credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        });
+        if (!response.ok) return false;
+        // A login redirect can end at a 200 HTML page; that's not a server ACK.
+        return response.status === 204 || (await response.json()).ok === true;
+      }, 15_000);
     } catch {
       return false;
     }
