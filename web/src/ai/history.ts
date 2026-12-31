@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from '../browser-proof';
 /**
  * AI 聊天记录（服务端持久化）的类型与接口。
  *

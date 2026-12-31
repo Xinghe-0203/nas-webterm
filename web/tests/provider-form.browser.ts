@@ -11,7 +11,7 @@ export async function verifyProviderForm(): Promise<void> {
   const old={enabled:true,hasKey:true,keyMask:'fixture-***',baseUrl:'https://api.deepseek.com',
     model:'deepseek-flash',temperature:0.2,maxTokens:2048,includeContext:true,stream:true,
     contextWindow:100000,memoryEnabled:false,reasoningEffort:'high'};
-  let cfg: Record<string,unknown> = {...old};
+  let cfg: Record<string,unknown> = {...old, readOnly:false};
   const calls:{path:string;body:Record<string,unknown>}[]=[];
   let limitedProbe = false, failRead = false, memoryText = '';
   let beforeWrite: Promise<void> | undefined, beforeProbe: Promise<void> | undefined;
@@ -37,12 +37,20 @@ export async function verifyProviderForm(): Promise<void> {
       return Response.json({ok:true,data:{model:body.model,latencyMs:1,limited:probe,
         warning:probe?'未返回可见正文；尚未验证完整正文或工具调用。':''}});
     }
+    if (path.endsWith('/audit')) return Response.json({ok:true,data:{persistent:true,events:[
+      {at:1000000,action:'approved',step:1,output:'private-raw-fixture',exitCode:0}] }});
     if (failRead && path.endsWith('/config')) return new Response(null,{status:503});
     return Response.json({ok:true,data:path.endsWith('/config')?cfg:{text:memoryText}});
   };
   const bridge=new AiBridgeImpl({base:'/',getSid:()=>'s',sendRaw(){},onBlocked(){},onState(){}});
   await bridge.init(); bridge.openSettings();
   await wait(()=>input('model').value===old.model);
+  assert(input('readonly').checked===false&&!input('readonly').disabled,'writable policy not represented');
+  input('readonly').checked = true;
+  document.getElementById('ai-audit-refresh')!.click();
+  await wait(()=>document.querySelector('#ai-audit-list li')!==null);
+  assert(document.getElementById('ai-audit-list')?.textContent?.includes('已批准') &&
+    !document.body.textContent?.includes('private-raw-fixture'), 'audit rendered fields outside metadata schema');
   const select=$<HTMLSelectElement>('protocol');
   assert(select.value==='openai','existing config did not default to OpenAI');
   const change=(to:string)=>{select.value=to;select.dispatchEvent(new Event('change',{bubbles:true}));};
@@ -63,7 +71,7 @@ export async function verifyProviderForm(): Promise<void> {
   assert(!$('status').textContent,'completed probe status persisted after editing a different configuration');
   $('save').click(); await wait(()=>calls.length===3);
   const native=calls[2].body;
-  assert(native.protocol==='anthropic' && native.model==='fixture-arbitrary-model' && native.apiKey==='native-fixture-key'
+  assert(native.readOnly===true && native.protocol==='anthropic' && native.model==='fixture-arbitrary-model' && native.apiKey==='native-fixture-key'
     && !('temperature' in native) && !('reasoningEffort' in native),'native save sent wrong fields');
   await wait(()=>!(document.getElementById('ai-settings-dialog') as HTMLDialogElement).open);
   bridge.openSettings(); await wait(()=>!document.querySelector<HTMLElement>('.ai-form')!.inert && input('key').value==='' && select.value==='anthropic' && input('base').value===native.baseUrl);

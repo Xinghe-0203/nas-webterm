@@ -735,8 +735,12 @@ impl Session {
     ) -> Result<Arc<Session>, String> {
         Process::ensure_supported().map_err(|e|
             format!("无法安全管理 PTY 子进程：需 Linux 5.1+、可读 /proc 并允许 pidfd_send_signal（{}）", e))?;
-        let shell = resolve_shell(&cfg.shell);
-        let cwd = resolve_cwd(&cfg.cwd);
+        let (shell, cwd) = if let Some(id) = &cfg.terminal_identity {
+            // Account removal/reassignment while the supervisor is running must not
+            // silently create new shells under a stale UID or daemon identity.
+            crate::account::Identity::resolve(&id.spec())?;
+            (cfg.shell.clone(), cfg.cwd.clone())
+        } else { (resolve_shell(&cfg.shell), resolve_cwd(&cfg.cwd)) };
         // 尺寸必须在这里再钳一次：HTTP / WebSocket 传进来的值未必经过校验，
         // 65535x65535 的 PTY 会让 TUI 程序按巨大的行列数分配缓冲区。
         let size = PtySize {
@@ -766,10 +770,18 @@ impl Session {
         // 所有子孙进程都会继承这个环境变量（environ 在 exec 时固定），
         // 结束会话时据此扫描 /proc，把 setsid / nohup 出去的后台进程也找出来。
         let marker = format!("{}-{}", cfg.instance_tag(), id);
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.cwd(&cwd);
+        let mut cmd = if let Some(id) = &cfg.terminal_identity {
+            let mut c = CommandBuilder::new("/proc/self/exe");
+            c.args(["--internal-launch-terminal", &id.spec(), &cwd, &shell]);
+            c.cwd("/"); // Never enter an account-selected directory while privileged.
+            c.env_clear(); // No inherited TRIM_*, proxy tokens, agent sockets or loader variables.
+            c
+        } else { let mut c = CommandBuilder::new(&shell); c.cwd(&cwd); c };
         for (k, v) in child_env(&shell, &cwd, &cfg.instance_tag(), &marker) {
             cmd.env(k, v);
+        }
+        if let Some(id) = &cfg.terminal_identity {
+            cmd.env("HOME", &id.home); cmd.env("USER", &id.name); cmd.env("LOGNAME", &id.name);
         }
         // AI-ONLY-BEGIN prompt-rcfile-use
         // bash 的完成标记走 --rcfile：加载用户的 .bashrc 后再把标记函数
@@ -780,7 +792,7 @@ impl Session {
         let mut prompt_rcfile: Option<std::path::PathBuf> = None;
         #[cfg(feature = "ai")]
         if shell_is_bash(&shell) {
-            match write_prompt_rcfile(&id) {
+            match write_prompt_rcfile(&id, cfg.terminal_identity.as_ref()) {
                 Ok(path) => {
                     cmd.arg("--rcfile");
                     cmd.arg(&path);
@@ -2315,6 +2327,9 @@ fn dir_usable(path: &str) -> bool {
 /// 检查启动命令的第一段是否可执行（绝对路径或 PATH 中可找到），仅用于日志提示。
 fn command_available(command: &str) -> bool {
     let first = command.split_whitespace().next().unwrap_or("");
+    if first == "\"$NAS_WEBTERM_BIN\"" {
+        return std::env::current_exe().is_ok();
+    }
     if first.is_empty() {
         return false;
     }
@@ -2365,6 +2380,12 @@ fn child_env(
         ("LESS".into(), "-R".into()),
         ("PAGER".into(), "less".into()),
     ];
+    // Absolute path to this exact edition, not a lookup on the login shell's PATH.
+    if let Ok(path) = std::env::current_exe() {
+        if let Some(path) = path.to_str() {
+            env.push(("NAS_WEBTERM_BIN".into(), path.to_owned()));
+        }
+    }
     env
 }
 
@@ -2421,11 +2442,11 @@ fn scan_prompt(
 ///
 /// 标记函数放在最前面，才能拿到上一条命令真实的退出码（`$?`）。
 #[cfg(feature = "ai")]
-fn write_prompt_rcfile(session_id: &str) -> std::io::Result<std::path::PathBuf> {
+fn write_prompt_rcfile(session_id: &str, identity: Option<&crate::account::Identity>) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = std::env::temp_dir().join(format!(".naswt-rc-{}", session_id));
+    let path = std::path::Path::new("/tmp").join(format!(".naswt-rc-{}", session_id));
     let body = format!(
         r#"# nas-webterm: AI 完成标记（会话 {sid}，勿手改）
 if [ -r "$HOME/.bashrc" ]; then
@@ -2444,25 +2465,26 @@ esac
     );
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    f.write_all(body.as_bytes())?;
+    let result = f.write_all(body.as_bytes()).and_then(|()|
+        if let Some(id) = identity { id.assign_rcfile(&f) } else { Ok(()) });
+    if let Err(e) = result { let _ = std::fs::remove_file(&path); return Err(e); }
     Ok(path)
 }
 
 /// 会话结束时删掉 rcfile。里面没有秘密，但没必要留垃圾文件。
 #[cfg(feature = "ai")]
 fn remove_prompt_rcfile(session_id: &str) {
-    let path = std::env::temp_dir().join(format!(".naswt-rc-{}", session_id));
+    let path = std::path::Path::new("/tmp").join(format!(".naswt-rc-{}", session_id));
     let _ = std::fs::remove_file(path);
 }
 
 /// 清理上次运行遗留的 rcfile（服务被 SIGKILL / OOM 时来不及逐个删）。
 #[cfg(feature = "ai")]
 fn cleanup_stale_prompt_rcfiles() {
-    let dir = std::env::temp_dir();
+    let dir = std::path::Path::new("/tmp");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -2471,10 +2493,11 @@ fn cleanup_stale_prompt_rcfiles() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(".naswt-rc-") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
+        let Some((seq, nonce)) = name.strip_prefix(".naswt-rc-s").and_then(|s| s.split_once('-')) else { continue };
+        if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) || nonce.len() != 32 ||
+            !nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue; }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+        if !meta.is_file() { continue; }
         let Ok(modified) = meta.modified() else { continue };
         if now.duration_since(modified).unwrap_or_default().as_secs() > 3600
             && std::fs::remove_file(entry.path()).is_ok()
@@ -3364,7 +3387,7 @@ mod prompt_rcfile_tests {
     #[test]
     fn rcfile_loads_user_bashrc_and_prepends_marker() {
         let sid = format!("s-test-rc-{}", std::process::id());
-        let path = write_prompt_rcfile(&sid).expect("应该能写出 rcfile");
+        let path = write_prompt_rcfile(&sid, None).expect("应该能写出 rcfile");
         let body = std::fs::read_to_string(&path).expect("读回 rcfile");
         // 用户自己的 bashrc 要先加载（提示符主题、别名、环境都不能丢）
         assert!(

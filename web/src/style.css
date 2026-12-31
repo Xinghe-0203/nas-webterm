@@ -615,6 +615,8 @@ html[data-theme="light"] #theme-toggle .icon-moon {
    ========================================================================== */
 
 .menu {
+  overflow-y: auto;
+  overscroll-behavior: contain;
   position: fixed;
   z-index: 60;
   min-width: 208px;

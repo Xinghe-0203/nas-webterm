@@ -42,6 +42,7 @@ const MAX_COLS: u16 = session::MAX_COLS;
 const MAX_ROWS: u16 = session::MAX_ROWS;
 
 pub struct AppState {
+    pub browser_proof: String,
     pub mgr: Arc<SessionManager>,
     pub cfg: Config,
     /// 进程启动时刻：用于 `/api/healthz` 返回真实的运行时长（秒）。
@@ -73,6 +74,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     // 而且 socket 是 0600 —— 能连上的本来只有 root/网关。
     let public = Router::new().route(&format!("{}/api/healthz", prefix), get(healthz));
     let api = Router::new()
+        .route(&format!("{}/api/browser-proof", prefix), get(browser_proof))
         .route(&format!("{}/api/config", prefix), get(app_config))
         .route(
             &format!("{}/api/sessions", prefix),
@@ -105,60 +107,92 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// A per-process secret for older browsers and cleartext LAN WebSockets. Never
+/// include it in URLs, logs, static HTML, response headers or public health data.
+pub fn new_browser_proof() -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|v| format!("{v:02x}")).collect())
+}
+
+async fn browser_proof(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
+    // Not a simple HTML request: foreign origins cannot set this header with
+    // browser JS unless an explicit CORS preflight succeeds; this app has no CORS.
+    if headers.get("x-nas-webterm-client").map(|h| h.as_bytes()) != Some(b"1") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    axum::Json(serde_json::json!({"proof":state.browser_proof})).into_response()
+}
+
+fn browser_origin_allowed(headers: &axum::http::HeaderMap, development: bool, ws: bool, proof: &str) -> bool {
+    for key in ["origin", "sec-fetch-site", "host", "x-nas-webterm-client", "sec-websocket-protocol"] {
+        if headers.get_all(key).iter().count() > 1 { return false; }
+    }
+    let site = headers.get("sec-fetch-site").map(|v| v.as_bytes());
+    if matches!(site, Some(v) if v != b"same-origin" && v != b"none") { return false; }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true; // Native Unix tools still require a trusted administrator marker.
+    };
+    let Ok(origin) = origin.to_str() else { return false };
+    let Ok(uri) = origin.parse::<Uri>() else { return false };
+    let Some(authority) = uri.authority() else { return false };
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || authority.as_str().contains('@')
+        || uri.path_and_query().is_some_and(|p| p.as_str() != "/") { return false; }
+    if site == Some(b"same-origin") { return true; } // Host may be rewritten by fnOS.
+    if development {
+        return uri.scheme_str() == Some("http") && headers.get(header::HOST).and_then(|h| h.to_str().ok())
+            .is_some_and(|h| h.eq_ignore_ascii_case(authority.as_str()));
+    }
+    // The Unix listener has no public scheme/authority; do not guess or trust
+    // arbitrary forwarded headers. Browser SOP proves access for the fallbacks.
+    if ws {
+        let Some(protocols) = headers.get("sec-websocket-protocol").and_then(|h|h.to_str().ok()) else { return false };
+        let mut fields = protocols.split(',').map(str::trim);
+        fields.next() == Some("nas-webterm.v1") && fields.next().and_then(|v| v.strip_prefix("nwt.")) == Some(proof)
+            && fields.next().is_none()
+    } else {
+        headers.get("x-nas-webterm-client").map(|h| h.as_bytes()) == Some(b"1")
+    }
+}
+
+/// 拒绝跨站/同站不同源的浏览器访问（包括 WebSocket 握手），并始终
+/// 在生产 Unix socket 上要求飞牛网关提供单一、明确的管理员标记。
 pub async fn admin_guard(State(state): State<Arc<AppState>>, req: axum::extract::Request, next: Next) -> Response {
     let headers = req.headers();
+    if !browser_origin_allowed(headers, state.cfg.dev_addr.is_some(), req.uri().path().ends_with("/api/ws"), &state.browser_proof) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"ok": false, "error": "拒绝跨来源终端请求"})),
+        ).into_response();
+    }
     let is_admin = headers.get("x-trim-isadmin");
-    let username = headers.get("x-trim-username");
-
-    let allowed = match is_admin {
-        Some(v) => v.as_bytes().eq_ignore_ascii_case(b"true") || v.as_bytes() == b"1",
-        None => {
-            if state.cfg.require_admin {
-                // 严格模式：网关注入的管理员标记缺失 → 无法证明身份 → 拒绝
-                false
-            } else {
-                // 非严格模式：只依赖网关自身的登录态与 isAdminOnly 规则兜底
-                true
-            }
-        }
-    };
+    let allowed = headers.get_all("x-trim-isadmin").iter().count() <= 1
+        && match is_admin {
+            Some(v) => v.as_bytes().eq_ignore_ascii_case(b"true") || v.as_bytes() == b"1",
+            None => state.cfg.dev_addr.is_some() && !state.cfg.require_admin,
+        };
 
     if !allowed {
-        let user = username
-            .map(|v| v.to_str().unwrap_or("<invalid>"))
-            .unwrap_or("-");
-        crate::log_warn!(
-            "拒绝请求：需要管理员权限 (username={}, isadmin={}, require_admin={})",
-            user,
-            is_admin
-                .map(|v| v.to_str().unwrap_or("<invalid>"))
-                .unwrap_or("<缺失>"),
-            state.cfg.require_admin
-        );
-        // 区分两种拒绝原因，方便用户自己判断该找谁：
-        // - 网关明确说「不是管理员」→ 换管理员账号登录；
-        // - 网关没注入这个头 → 多半是网关行为异常，可在设置里关闭严格校验。
-        let (error, hint) = match is_admin {
-            Some(_) => (
-                "需要管理员权限才能使用 Web 终端",
-                "当前账号不是管理员",
-            ),
-            None => (
-                "需要管理员权限才能使用 Web 终端",
-                "网关未注入 X-Trim-Isadmin 头；若确认当前账号是管理员，可在「设置」里关闭「严格校验管理员身份」",
-            ),
+        // 用户名和原始头值可能含敏感信息，不写入日志。
+        crate::log_warn!("拒绝请求：未通过管理员身份校验");
+        let hint = if is_admin.is_some() {
+            "当前账号未获管理员授权"
+        } else {
+            "飞牛网关未注入管理员标记；请通过飞牛管理员桌面入口访问并检查网关"
         };
         return (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
                 "ok": false,
-                "error": error,
+                "error": "需要管理员权限才能使用 Web 终端",
                 "hint": hint
             })),
-        )
-            .into_response();
+        ).into_response();
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// 首页只从同源模块加载脚本，无需为每个 HTTP / WebSocket 请求生成 nonce。
@@ -227,7 +261,10 @@ async fn app_config(State(state): State<Arc<AppState>>) -> Response {
         "data": {
             "appName": state.cfg.app_name,
             "displayName": state.cfg.display_name,
+            "workspaceSocket": crate::workspace::socket_label(),
             "version": state.cfg.version,
+            "terminalAccount": state.cfg.terminal_identity.as_ref().map(|a| &a.name),
+            "terminalUid": state.cfg.terminal_identity.as_ref().map(|a| a.uid),
             "shell": state.cfg.shell,
             "cwd": state.cfg.cwd,
             "startupCommand": state.cfg.startup_command,
@@ -366,6 +403,7 @@ async fn ws_handler(
     Query(query): Query<WsQuery>,
 ) -> Response {
     let ws = ws
+        .protocols(["nas-webterm.v1"]) // Only echo the public protocol, never the proof.
         .max_message_size(WS_MAX_MESSAGE)
         .max_frame_size(WS_MAX_MESSAGE);
     let cols = query.cols.unwrap_or(120).clamp(2, MAX_COLS);
@@ -787,6 +825,7 @@ fn render_index(mut template: &str, base: &str, cfg: &Config) -> String {
             Some(("BASE_RAW" | "BASE", rest)) => (base, rest),
             Some(("VERSION", rest)) => (cfg.version.as_str(), rest),
             Some(("APPNAME", rest)) => (cfg.app_name.as_str(), rest),
+            Some(("GATEWAY_PROOF", rest)) => (if cfg.dev_addr.is_none() { "required" } else { "off" }, rest),
             Some(("DISPLAY_NAME", rest)) => (cfg.display_name.as_str(), rest),
             _ => {
                 html.push_str("__FN_");
@@ -895,6 +934,47 @@ fn mime_for(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_requires_sop_proof_without_fetch_metadata() {
+        use axum::http::HeaderMap;
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("nas.local"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://nas.local"));
+        assert!(!browser_origin_allowed(&h, true, false, "secret")); // actual dev listener is HTTP
+        assert!(!browser_origin_allowed(&h, false, false, "secret"));
+        h.insert("x-nas-webterm-client", HeaderValue::from_static("1"));
+        assert!(browser_origin_allowed(&h, false, false, "secret"));
+        assert!(!browser_origin_allowed(&h, false, true, "secret"));
+        h.insert("sec-websocket-protocol", HeaderValue::from_static("nas-webterm.v1,nwt.secret"));
+        assert!(browser_origin_allowed(&h, false, true, "secret"));
+        assert!(!browser_origin_allowed(&h, false, true, "wrong"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!browser_origin_allowed(&h, false, true, "secret"));
+    }
+
+    #[test]
+    fn browser_origins_are_fail_closed_for_cross_origin_and_duplicate_headers() {
+        use axum::http::HeaderMap;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("nas.local:5666"));
+        assert!(browser_origin_allowed(&headers, true, false, "proof")); // authenticated native socket clients
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://nas.local:5666"));
+        assert!(browser_origin_allowed(&headers, true, false, "proof"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://other.local"));
+        assert!(!browser_origin_allowed(&headers, true, false, "proof"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(!browser_origin_allowed(&headers, true, false, "proof"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!browser_origin_allowed(&headers, true, false, "proof"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(browser_origin_allowed(&headers, true, false, "proof")); // proxy may rewrite Host internally
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!browser_origin_allowed(&headers, true, false, "proof"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://nas.local"));
+        headers.append(header::ORIGIN, HeaderValue::from_static("https://other.local"));
+        assert!(!browser_origin_allowed(&headers, true, false, "proof"));
+    }
 
     #[test]
     fn blank_shell_overrides_both_startup_sources() {

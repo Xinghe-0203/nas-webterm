@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from '../browser-proof';
 /**
  * AI Agent 的前端驱动。
  *
@@ -7,7 +8,7 @@
  * 两者在视觉上彻底分开，不会再叠在一起。
  */
 
-import { AiPanel, type PendingCommand, type StepView } from './panel';
+import { AiPanel, type Answer, type PendingCommand, type StepView } from './panel';
 import { withStreamDeadline } from './stream-deadline';
 import { withRequestTimeout } from '../requestTimeout';
 import { ToolFilter, stripProtocolTags } from './tool-filter';
@@ -18,6 +19,8 @@ export interface AgentHooks {
   base: string;
   /** 当前会话 id */
   getSid: () => string;
+  /** UI label only; authorization always uses sid.runId.step, never this value. */
+  getTargetLabel?: () => string;
   /** 右侧面板 */
   panel: AiPanel;
   /** 状态变化（顶栏按钮呼吸 / 面板头部状态） */
@@ -25,6 +28,51 @@ export interface AgentHooks {
 }
 
 const MAX_HISTORY = 12;
+// This is only the browser fallback, not the authoritative on-disk conversation.
+const MAX_CONTEXT_CHARS = 8192;
+const MAX_FRAME_CHARS = 4 * 1024 * 1024;
+function contextTail(s: string): string {
+  if (s.length <= MAX_CONTEXT_CHARS) return s;
+  let start = s.length - MAX_CONTEXT_CHARS + 1;
+  if (s.charCodeAt(start) >= 0xdc00 && s.charCodeAt(start) <= 0xdfff) start++;
+  return '…' + s.slice(start);
+}
+/** A reverse proxy may return its whole HTML login page on an error path.
+ * Read only the first bounded body; never render arbitrary HTML or retry a 4xx. */
+async function httpProblem(res: Response): Promise<string> {
+  const fallback = res.status === 401 || res.status === 403 ? '登录状态或权限不足，请重新打开飞牛应用。'
+    : res.status === 410 ? '任务回放已过期，请查看聊天记录；不会重新执行。' : '';
+  if (!res.body || res.headers.get('content-type')?.toLowerCase().includes('html')) return fallback;
+  const reader = res.body.getReader();
+  let text = '', size = 0;
+  const decoder = new TextDecoder();
+  try {
+    while (size < 2048) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      const part = value.subarray(0, 2048-size);
+      text += decoder.decode(part, {stream:true});
+      size += part.byteLength;
+    }
+    text += decoder.decode();
+  } catch { return fallback; }
+  finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  text = text.trim();
+  if (text.startsWith('<')) return fallback;
+  try {
+    const obj = JSON.parse(text);
+    return typeof obj?.error === 'string' ? obj.error.slice(0, 200) : fallback;
+  } catch {
+    return text.startsWith('{') || text.startsWith('[') ? fallback : text.slice(0, 200);
+  }
+}
+interface DecisionPayload {
+  decision: string; runId?: string; sid?: string; requestId?: string;
+  command?: string; step?: number; confirmToken?: string;
+}
+interface DecisionAck {
+  ok: boolean; confirmRequired?: boolean; token?: string; expiresAt?: number;
+}
 /** 当前会话 id 记在这里：刷新页面后自动恢复上一次聊到一半的对话。 */
 const CONV_KEY = 'nas-webterm.aiConversation';
 
@@ -59,6 +107,7 @@ export class AgentRunner {
   private abort: AbortController | null = null;
   private runId = '';
   private activeSid = '';
+  private targetLabel = '';
   /** 本次消息的请求 id：同一条消息的所有重试共用一个值 */
   private requestId = '';
   /** 已经收到的最后一条事件序号：断线重连时带上，服务端补发漏掉的 */
@@ -66,6 +115,11 @@ export class AgentRunner {
   /** 已经渲染过的事件序号：重连补发时跳过，避免同一段话出现两遍 */
   private renderedSeq = 0;
   private serverError = false;
+  private configuredReadOnly = false;
+  private taskReadOnly = false;
+  private maxSteps = 0;
+  private currentStep = 0;
+  private reconnect = '';
   /** 本轮实际显示在面板上的文字（已过滤协议标签）→ 本地历史用它 */
   private shown = '';
   private historyRevision = 0;
@@ -77,6 +131,32 @@ export class AgentRunner {
 
   constructor(hooks: AgentHooks) {
     this.hooks = hooks;
+  }
+
+  /** A completed read-only change revokes pending approvals; switching back
+   * to writable config cannot make an already-read-only turn executable. */
+  setReadOnly(value: boolean): void {
+    this.configuredReadOnly = value;
+    if (value && this.busy) {
+      this.taskReadOnly = true;
+      for (const view of this.steps.values()) view.blockReadOnly();
+    }
+    this.updateScope();
+  }
+
+  private updateScope(): void {
+    const text = [];
+    if (this.busy) {
+      text.push(this.taskReadOnly ? '只读分析' : '命令须审批');
+      if (this.currentStep && this.maxSteps) text.push('第 ' + this.currentStep + ' / ' + this.maxSteps + ' 步');
+      if (this.reconnect) text.push(this.reconnect);
+    } else if (this.configuredReadOnly) text.push('只读分析 · AI 不会执行命令');
+    this.hooks.panel.setScope(text.join(' · '));
+  }
+
+  private remember(role: ChatTurn['role'], content: string): void {
+    this.turns.push({role, content: contextTail(content)});
+    if (this.turns.length > MAX_HISTORY) this.turns.splice(0, this.turns.length - MAX_HISTORY);
   }
 
   get isBusy(): boolean {
@@ -114,10 +194,10 @@ export class AgentRunner {
   openConversation(conv: Conversation): void {
     this.historyRevision += 1;
     this.turns = [];
-    for (const turn of conv.turns) {
-      if (turn.user) this.turns.push({ role: 'user', content: turn.user });
+    for (const turn of conv.turns.slice(-MAX_HISTORY)) {
+      if (turn.user) this.remember('user', turn.user);
       const assistant = stripProtocolTags(turn.assistant ?? '');
-      if (assistant.trim()) this.turns.push({ role: 'assistant', content: assistant });
+      if (assistant.trim()) this.remember('assistant', assistant);
     }
     this.steps.clear();
     this.convId = conv.id;
@@ -167,8 +247,8 @@ export class AgentRunner {
       // 即使初次请求尚未收到 runId，也只取消这条已发出的请求，而非整个标签页。
       const requestId = this.requestId;
       const revision = this.historyRevision;
-      void this.sendDecision({ ...target, decision: 'stop' }).then((ok) => {
-        if (!ok && !this.busy && this.requestId === requestId && this.historyRevision === revision) {
+      void this.sendDecision({ ...target, decision: 'stop' }).then((ack) => {
+        if (!ack.ok && !this.busy && this.requestId === requestId && this.historyRevision === revision) {
           this.hooks.panel.addNotice('未收到服务端的停止确认，请查看任务状态。', 'error');
         }
       });
@@ -179,6 +259,7 @@ export class AgentRunner {
       this.busy = false;
       for (const view of this.steps.values()) view.markDone();
       this.steps.clear();
+      this.updateScope();
       this.hooks.panel.finish();
       this.hooks.panel.addNotice('已请求停止。');
       this.hooks.onState?.('idle');
@@ -198,7 +279,12 @@ export class AgentRunner {
     }
 
     this.busy = true;
+    this.taskReadOnly = this.configuredReadOnly;
+    this.currentStep = this.maxSteps = 0;
+    this.reconnect = '';
+    this.updateScope();
     this.activeSid = sid;
+    this.targetLabel = this.hooks.getTargetLabel?.().slice(0, 60) || '';
     this.historyRevision += 1;
     this.serverError = false;
     this.shown = '';
@@ -220,7 +306,7 @@ export class AgentRunner {
     // 本次请求由服务端单独拼进 messages；历史里只带之前的轮次，
     // 否则同一句话会出现两次（一次裸文本、一次带终端上下文），模型容易重复执行。
     const history = this.turns.slice(-MAX_HISTORY);
-    this.turns.push({ role: 'user', content: text });
+    this.remember('user', text);
 
     const { panel } = this.hooks;
     panel.addUser(text);
@@ -237,7 +323,7 @@ export class AgentRunner {
         // 这次请求没有拿到任何回复：本地历史里那条用户消息也撤回，
         // 否则下一轮的上下文里会留下一条「没有人回答」的问题。
         const last = this.turns[this.turns.length - 1];
-        if (last?.role === 'user' && last.content === text) this.turns.pop();
+        if (last?.role === 'user' && last.content === contextTail(text)) this.turns.pop();
         finishStatus = 'error';
         panel.addNotice(`AI 请求失败：${err.message}`, 'error');
       }
@@ -250,6 +336,7 @@ export class AgentRunner {
       this.shown = '';
       for (const view of this.steps.values()) view.markDone();
       this.steps.clear();
+      this.updateScope();
       panel.finish(this.serverError ? 'error' : finishStatus);
       this.hooks.onState?.('idle');
     }
@@ -283,7 +370,7 @@ export class AgentRunner {
     signal.throwIfAborted();
     touch();
     if (!res.ok || !res.body) {
-      const detail = await res.text().catch(() => '');
+      const detail = await httpProblem(res);
       const err = new Error(`HTTP ${res.status}${detail ? ` ${detail.slice(0, 200)}` : ''}`);
       // 4xx 是请求本身的问题（比如会话已有任务在跑 → 409），重试没用，
       // 只会让用户白等十几秒才看到错误。
@@ -309,6 +396,7 @@ export class AgentRunner {
       storeConversation(conv);
     }
 
+    if (this.reconnect) { this.reconnect = ''; this.updateScope(); }
     await this.consume(res.body, signal, touch);
   }
 
@@ -330,6 +418,10 @@ export class AgentRunner {
           // SSE allows CRLF and multiline data; id may appear after data. Wait
           // for a complete event before applying it or advancing the replay cursor.
           const sep = separator.exec(buf);
+          if ((sep?.index ?? buf.length) > MAX_FRAME_CHARS) {
+            const e = new Error('AI 单条事件超过 4 Mi 字符，已停止读取；请查看聊天记录。');
+            e.name = 'HttpClientError'; throw e;
+          }
           if (!sep) {
             // CRLF delimiters can straddle two reads; scan only the new tail.
             separator.lastIndex = Math.max(0, buf.length - 3);
@@ -396,7 +488,14 @@ export class AgentRunner {
         if (err.name === 'HttpClientError') throw e;
         if (attempt === maxAttempts - 1) throw e;
         // 退避后重试：网络抖动通常几秒就恢复
-        await new Promise((r) => window.setTimeout(r, 600 * (attempt + 1)));
+        this.reconnect = '正在恢复原任务 ' + (attempt + 1) + '/' + (maxAttempts - 1);
+        this.updateScope();
+        // Stop immediately during backoff. Never issue a fresh execution request.
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => { window.clearTimeout(timer); reject(signal.reason); };
+          const timer = window.setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, 600 * (attempt + 1));
+          signal.addEventListener('abort', abort, {once:true});
+        });
       }
     }
   }
@@ -411,7 +510,19 @@ export class AgentRunner {
         if (this.runId && this.runId !== ev.runId) throw new Error('AI 事件不属于当前任务');
         this.runId = ev.runId;
       }
-      if (type === 'start') return;
+      if (type === 'start') {
+        this.taskReadOnly ||= ev.readOnly === true;
+        const max = Number(ev.maxSteps);
+        if (Number.isSafeInteger(max) && max > 0) this.maxSteps = max;
+        this.updateScope();
+        return;
+      }
+    }
+    if (type === 'context_compacted') {
+      const removed = Number(ev.removed), clipped = Number(ev.clipped);
+      if (Number.isSafeInteger(removed) && removed >= 0 && Number.isSafeInteger(clipped) && clipped >= 0)
+        panel.addNotice('为适配模型窗口，本次请求省略 ' + removed + ' 条、截短 ' + clipped + ' 条上下文；不会删除聊天记录。');
+      return;
     }
     if (type === 'skipped') {
       if (Number.isSafeInteger(ev.step)) this.steps.get(Number(ev.step))?.markSkipped();
@@ -427,7 +538,7 @@ export class AgentRunner {
       // 工具标签（<execute_command>…</execute_command>）是协议，不显示给用户
       const safe = this.filter.push(delta);
       if (safe) {
-        this.shown += safe;
+        this.shown = contextTail(this.shown + safe);
         panel.startAssistant();
         panel.appendMarkdown(safe);
       }
@@ -435,7 +546,12 @@ export class AgentRunner {
     }
 
     if (type === 'thinking_start') {
-      panel.startThinking(Number(ev.step ?? 0));
+      const step = Number(ev.step ?? 0);
+      if (Number.isSafeInteger(step) && step >= 0 && step < this.maxSteps) {
+        this.currentStep = step + 1;
+        this.updateScope();
+      }
+      panel.startThinking(step);
       return;
     }
 
@@ -450,10 +566,17 @@ export class AgentRunner {
     }
 
     if (type === 'command') {
+      if (this.taskReadOnly) {
+        panel.addNotice('只读分析中收到命令事件，已拒绝显示可执行操作。', 'error');
+        this.serverError = true;
+        return;
+      }
       const cmd: PendingCommand = {
+        target: [this.targetLabel, this.activeSid.slice(0, 12)].filter(Boolean).join(' · '),
         command: String(ev.command ?? ''),
         purpose: String(ev.purpose ?? ''),
         danger: Boolean(ev.danger),
+        requiresSecondConfirmation: ev.requiresSecondConfirmation === true,
         reason: String(ev.reason ?? ''),
         needsApproval: Boolean(ev.needsApproval ?? !ev.auto),
       };
@@ -471,7 +594,7 @@ export class AgentRunner {
       // 命令卡片之前的说明文字先收尾
       const tail = this.filter.finish();
       if (tail) {
-        this.shown += tail;
+        this.shown = contextTail(this.shown + tail);
         panel.startAssistant();
         panel.appendMarkdown(tail);
       }
@@ -481,23 +604,37 @@ export class AgentRunner {
       // The panel is shared across terminal tabs. A run remains bound to its
       // original PTY even if another tab is now visible.
       const targetSid = this.activeSid;
-      const { view, answer } = panel.addCommand(cmd, step, auto, () =>
-        !!targetSid && this.hooks.getSid() === targetSid);
-      this.steps.set(step, view);
-
-      if (auto) return;
       const owner = this.abort;
       const runId = this.runId;
-      void answer.then(async (decided) => {
-        if (!decided || !owner || this.abort !== owner || this.sawDone || this.runId !== runId) return;
-        const ok = await this.decide(runId, decided.decision, decided.command, step);
-        if (this.abort !== owner || this.sawDone) return;
-        if (!ok) {
-          view.markError('审批未确认，请查看当前任务状态。');
-        } else if (decided.decision === 'skip') view.markSkipped();
-        else if (decided.decision === 'stop') view.markStopped();
-        // A successful approval response is not evidence that PTY write succeeded.
+      const sameTurn = () => !!owner && this.abort === owner && !this.sawDone && this.runId === runId;
+      const sameTarget = () => sameTurn() && !this.taskReadOnly && !!targetSid && this.hooks.getSid() === targetSid;
+      const { view, answer } = panel.addCommand(cmd, step, auto, sameTarget, async command => {
+        if (!sameTarget()) return;
+        const ack = await this.sendDecision({runId, step, decision: 'arm', command});
+        if (sameTarget() && ack.ok && ack.token && ack.expiresAt) return {token:ack.token, expiresAt:ack.expiresAt};
       });
+      this.steps.set(step, view);
+      if (auto) return;
+      const respond = async (first: Promise<Answer | null>): Promise<void> => {
+        let pending: Promise<Answer | null> | undefined = first;
+        while (pending) {
+          const decided = await pending;
+          if (!decided || !sameTurn() || (decided.decision === 'run' && !sameTarget())) return;
+          const ack = await this.sendDecision({runId, step, ...decided});
+          if (!sameTurn()) return;
+          if (ack.confirmRequired && !this.taskReadOnly) {
+            // The server positively rejected this attempt without writing to
+            // PTY. Never retry automatically after timeout, HTML or lost ACK.
+            pending = view.retryConfirmation();
+            continue;
+          }
+          if (!ack.ok) view.markError('审批结果未确认，不会自动重试。请查看终端，必要时停止任务。');
+          else if (decided.decision === 'skip') view.markSkipped();
+          else if (decided.decision === 'stop') view.markStopped();
+          break;
+        }
+      };
+      void respond(answer);
       return;
     }
 
@@ -541,7 +678,7 @@ export class AgentRunner {
       // 和界面不一致；服务端本来也会用自己保存的历史，这里只是兜底。
       const tail = this.filter.finish();
       if (tail) {
-        this.shown += tail;
+        this.shown = contextTail(this.shown + tail);
         panel.startAssistant();
         panel.appendMarkdown(tail);
       }
@@ -552,29 +689,31 @@ export class AgentRunner {
       const raw = this.shown;
       panel.endAssistant();
       // 出错 / 被停止时可能一个字都没显示：不要往本地历史塞空回复
-      if (raw.trim()) this.turns.push({ role: 'assistant', content: raw });
+      if (raw.trim()) this.remember('assistant', raw);
       return;
     }
   }
 
-  private decide(runId: string, decision: string, command?: string, step?: number): Promise<boolean> {
-    if (!runId) return Promise.resolve(false);
-    return this.sendDecision({ runId, decision, command, step });
-  }
-
-  private async sendDecision(payload: { decision: string; runId?: string; sid?: string; requestId?: string; command?: string; step?: number }): Promise<boolean> {
+  private async sendDecision(payload: DecisionPayload): Promise<DecisionAck> {
     try {
+      // Subtract request/response time from the grant's effective lifetime.
+      const requestedAt = Date.now();
       return await withRequestTimeout(async signal => {
         const response = await fetch(`${this.hooks.base}api/ai/agent/decide`, {
           method: 'POST', signal, credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
         });
-        if (!response.ok) return false;
-        // A login redirect can end at a 200 HTML page; that's not a server ACK.
-        return response.status === 204 || (await response.json()).ok === true;
+        if (response.status === 204) return {ok:payload.decision !== 'arm'};
+        const j = await response.json();
+        if (!response.ok || j?.ok !== true) return {ok:false, confirmRequired:
+          response.status === 409 && j?.ok === false && j?.code === 'confirm_required' && payload.decision === 'run'};
+        if (payload.decision !== 'arm') return {ok:true};
+        const token = j.data?.confirmToken, duration = j.data?.expiresInSeconds;
+        if (typeof token !== 'string' || !token || token.length > 512 || !Number.isFinite(duration) || duration <= 0) return {ok:false};
+        return {ok:true, token, expiresAt:requestedAt + Math.min(30, duration) * 1000};
       }, 15_000);
     } catch {
-      return false;
+      return {ok:false};
     }
   }
 }

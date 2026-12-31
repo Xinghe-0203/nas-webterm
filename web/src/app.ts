@@ -1,4 +1,8 @@
+import { apiFetch as fetch } from './browser-proof';
 import { ClipboardPanel, copyText } from './clipboard';
+import { openPersistentWorkspace } from './persistent-workspace';
+import { openSupportTools } from './support-tools';
+import { WorkspaceTools, safeLabel, type ShortcutAction } from './workspace-tools';
 import { TouchKeys } from './touch-keys';
 import { withRequestTimeout } from './requestTimeout';
 import { TerminalSession, type ConnState } from './terminal';
@@ -6,6 +10,8 @@ import { AI_BRIDGE, createAiBridge } from './variant-bridge';
 import type { AiBridge } from './ai/bridge';
 
 interface Tab {
+  group: string;
+  alias: string;
   id: number;
   session: TerminalSession;
   el: HTMLElement;
@@ -19,6 +25,8 @@ interface Tab {
 }
 
 interface PersistedTab {
+  group?: string;
+  alias?: string;
   sid: string | null;
   cmd: string | null;
   title: string;
@@ -67,6 +75,7 @@ export class App {
   private persistTimer: number | null = null;
   private maxSessions = 0;
   private shell = '';
+  private terminalAccountLabel = '';
   private cwd = '';
   /** 会话列表轮询定时器。 */
   private syncTimer: number | null = null;
@@ -107,6 +116,44 @@ export class App {
   private searchResult = document.getElementById('search-result') as HTMLElement;
   private searchInput = document.getElementById('search-input') as HTMLInputElement;
 
+  private searchTimer: number | undefined;
+  private splitIds: [number, number] | null = null;
+  private workspace = new WorkspaceTools({
+    entries: () => this.tabs.map(({id, title, group, alias}) => ({id, title, group, alias})),
+    activeId: () => this.tabs[this.activeIndex]?.id ?? -1,
+    identity: () => {
+      const t = this.tabs[this.activeIndex];
+      return t?.session.sid && t.session.connState === 'online' && !t.session.isExited ? t.id + ':' + t.session.sid : '';
+    },
+    organize: (id, group, alias) => {
+      const t = this.tabs.find(t => t.id === id); if (!t) return;
+      t.group = group; t.alias = alias; this.setTitle(id, t.title);
+    },
+    select: id => this.activate(this.tabs.findIndex(t => t.id === id)),
+    split: id => {
+      const active = this.tabs[this.activeIndex]; if (!active || active.id === id || !this.tabs.some(t => t.id === id)) return;
+      this.splitIds = [active.id, id]; this.activate(this.activeIndex);
+    },
+    unsplit: () => { this.splitIds = null; this.activate(this.activeIndex); },
+    isSplit: () => this.splitIds !== null,
+    stage: text => this.clipboard.open('请核对目标终端和文本，点击发送只粘贴文本，不附加回车。', text),
+    shortcutsChanged: () => this.refreshShortcutLabels(),
+  });
+
+  private refreshShortcutLabels(): void {
+    for (const key of document.querySelectorAll<HTMLElement>('[data-ws-action]')) {
+      const action = key.dataset.wsAction as ShortcutAction;
+      const binding = this.workspace.shortcut(action);
+      key.replaceChildren(...(binding || '已关闭').split('+').map(label => {
+        const kbd = document.createElement('kbd'); kbd.textContent = label; return kbd;
+      }));
+    }
+    for (const [id, title, action] of [['newtab', '新建标签页', 'new'], ['search-toggle', '搜索终端', 'find']] as const) {
+      const button = document.getElementById(id);
+      if (button) button.title = title + (this.workspace.shortcut(action) ? '（' + this.workspace.shortcut(action) + '）' : '');
+    }
+  }
+
   constructor(opts: AppOptions) {
     this.base = opts.base;
     this.fontSize = this.readSavedFontSize(opts.fontSize ?? 14);
@@ -117,6 +164,7 @@ export class App {
   start(): void {
     // 先把主题应用到 <html>，避免终端/标签栏出现一帧旧配色
     this.applyTheme(this.readSavedTheme(), false);
+    this.refreshShortcutLabels();
     this.bindGlobalEvents();
     // 暴露给自动化验证脚本（页面本身仅管理员可见）
     (window as unknown as { __webterm__?: App }).__webterm__ = this;
@@ -140,6 +188,11 @@ export class App {
     this.ai = createAiBridge({
       base: this.base,
       getSid: () => this.tabs[this.activeIndex]?.session.sid ?? '',
+      getTargetLabel: () => {
+        const t = this.tabs[this.activeIndex];
+        // An OSC title or startup command may contain secrets; never echo them into approvals.
+        return t ? [t.alias || '终端 #' + t.id, this.terminalAccountLabel].filter(Boolean).join(' · ') : '';
+      },
       sendRaw: (text: string) => this.writeActiveInput(text),
       onBlocked: (message: string) => {
         this.writeSystem(this.activeIndex, `\r\n\x1b[33m${message}\x1b[0m\r\n`);
@@ -205,7 +258,9 @@ export class App {
     const seen = new Set<string>();
     for (const t of restored) {
       if (!t.sid || !live.has(t.sid) || seen.has(t.sid)) continue;
-      this.createTab(t.cmd, t.sid, t.title);
+      const tab = this.createTab(t.cmd, t.sid, t.title);
+      tab.group = safeLabel(t.group, 40); tab.alias = safeLabel(t.alias, 60);
+      this.setTitle(tab.id, tab.title);
       seen.add(t.sid);
     }
 
@@ -249,6 +304,12 @@ export class App {
         this.startupCommand = String(json.data?.startupCommand ?? this.startupCommand);
         this.maxSessions = Number(json.data?.maxSessions ?? 0);
         this.shell = String(json.data?.shell ?? '');
+        const account = safeLabel(json.data?.terminalAccount, 64), uid = json.data?.terminalUid;
+        const badge = document.getElementById('stat-account');
+        if (badge && account && Number.isSafeInteger(uid) && uid >= 0) {
+          this.terminalAccountLabel = (uid === 0 ? '管理员 ' : '') + account + ' (UID ' + uid + ')';
+          badge.textContent = this.terminalAccountLabel;
+        }
         this.cwd = String(json.data?.cwd ?? '');
         this.updateStatusBar();
       }
@@ -479,6 +540,13 @@ export class App {
 
     const panel = document.createElement('div');
     panel.className = 'pane';
+    const selectPane = () => {
+      const index = this.tabs.findIndex(t => t.id === id);
+      if (this.splitIds?.includes(id) && index >= 0 && index !== this.activeIndex) this.activate(index, false);
+    };
+    // Keep keyboard, clipboard and status targets bound to the pane that actually drew focus.
+    panel.addEventListener('pointerdown', selectPane, true);
+    panel.addEventListener('focusin', selectPane);
     this.panes.appendChild(panel);
 
     const session = new TerminalSession({
@@ -508,6 +576,10 @@ export class App {
         this.persist();
       },
       onTitle: (t) => this.setTitle(id, t),
+      onSearch: (index, count) => {
+        if (this.searchEl.hidden || this.tabs[this.activeIndex]?.id !== id) return;
+        this.searchResult.textContent = count >= 128 ? '128+ 匹配' : count ? (index >= 0 ? (index + 1) + '/' : '') + count : '';
+      },
       onExit: (info) => {
         this.dotElOf(id)?.classList.add('on');
         const idx = this.tabs.findIndex((t) => t.id === id);
@@ -556,6 +628,7 @@ export class App {
       titleEl,
       dotEl,
       title: titleEl.textContent ?? '终端',
+      alias: '', group: '',
       cmd,
       pid: null,
     };
@@ -574,7 +647,9 @@ export class App {
     if (index < 0 || index >= this.tabs.length) return;
     // 搜索只针对当前标签页：切走后把搜索栏和高亮一起清掉，
     // 避免在 A 标签页查的词留在 B 标签页的界面上。
-    this.closeSearch();
+    this.closeSearch(false);
+    if (this.splitIds && !this.splitIds.includes(this.tabs[index].id)) this.splitIds = null;
+    this.panes.classList.toggle('split', !!this.splitIds);
     this.activeIndex = index;
     this.tabs.forEach((t, i) => {
       const on = i === index;
@@ -582,7 +657,14 @@ export class App {
       t.el.tabIndex = on ? 0 : -1;
       t.el.setAttribute('aria-selected', String(on));
       t.panel.classList.toggle('active', on);
+      const slot = this.splitIds?.indexOf(t.id) ?? -1;
+      if (slot < 0) delete t.panel.dataset.slot;
+      else t.panel.dataset.slot = String(slot);
     });
+    if (this.splitIds) {
+      const second = this.tabs.find(t => this.splitIds!.includes(t.id) && t.id !== this.tabs[index].id);
+      if (second) second.session.mount(second.panel);
+    }
     const active = this.tabs[index];
     if (active) {
       active.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -613,6 +695,8 @@ export class App {
     const wasActive = index === this.activeIndex;
     const sid = tab.session.sid;
     if (sid && deleteSession) this.closingSids.add(sid);
+    const wasSplit = this.splitIds?.includes(tab.id) ?? false;
+    if (wasSplit) { this.splitIds = null; this.panes.classList.remove('split'); }
     this.tabs.splice(index, 1);
     tab.el.remove();
     tab.panel.remove();
@@ -625,7 +709,8 @@ export class App {
       this.activate(Math.min(index, this.tabs.length - 1));
     } else {
       if (index < this.activeIndex) this.activeIndex -= 1;
-      this.updateStatusBar();
+      if (wasSplit) this.activate(this.activeIndex, false);
+      else this.updateStatusBar();
     }
     this.persist();
     try {
@@ -662,8 +747,8 @@ export class App {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) return;
     tab.title = title;
-    tab.titleEl.textContent = title;
-    tab.el.title = title;
+    tab.titleEl.textContent = tab.alias || title;
+    tab.el.title = [tab.group, tab.alias || title].filter(Boolean).join(' / ');
     this.persist();
   }
 
@@ -834,7 +919,19 @@ export class App {
         }
       });
     }
-    this.searchInput.addEventListener('input', () => this.runSearch(false, true));
+    this.searchInput.addEventListener('input', () => {
+      window.clearTimeout(this.searchTimer);
+      this.searchTimer = window.setTimeout(() => this.runSearch(false, true), 100);
+    });
+    for (const id of ['search-case', 'search-word']) {
+      const button = document.getElementById(id)!;
+      button.addEventListener('click', () => {
+        button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+        // xterm caches by text; explicitly invalidate when only the matching options change.
+        this.activeSession()?.searchClear();
+        this.runSearch(false, true);
+      });
+    }
     this.searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -904,26 +1001,16 @@ export class App {
             !!target.closest('dialog'));
         if (inInput) return;
 
-        // Windows Terminal 风格：Ctrl+Shift+T / W / C / V
-        if (e.ctrlKey && e.shiftKey && !e.altKey) {
-          const key = e.key.toLowerCase();
-          if (key === 't') {
-            claim();
-            if (!e.repeat) void this.newTab(this.defaultCommand());
-            return;
+        // User bindings only claim with an exact modifier match; copy/paste remain owned by xterm.
+        const action = this.workspace.action(e);
+        if (action) {
+          claim();
+          if (!e.repeat) {
+            if (action === 'new') void this.newTab(this.defaultCommand());
+            if (action === 'close') void this.closeTab(this.activeIndex);
+            if (action === 'find') this.openSearch();
           }
-          if (key === 'w') {
-            claim();
-            if (!e.repeat) void this.closeTab(this.activeIndex);
-            return;
-          }
-          if (key === 'f') {
-            claim();
-            this.openSearch();
-            return;
-          }
-          // 复制 / 粘贴由终端自己处理（web/src/terminal.ts 的自定义键处理）。
-          // 这里再处理一遍会导致一次按键被响应两次 —— 粘贴出来是双份内容。
+          return;
         }
 
         // Ctrl+Tab / Ctrl+Shift+Tab：切换标签页
@@ -1077,13 +1164,17 @@ export class App {
 
   /** 把菜单摆到视口内的合适位置（右下角会自动往回收，避免出界）。 */
   private placeMenu(x: number, y: number): void {
-    this.menuEl.style.maxWidth = `${Math.max(160, window.innerWidth - 16)}px`;
+    const viewport = window.visualViewport;
+    const width = viewport?.width ?? window.innerWidth, height = viewport?.height ?? window.innerHeight;
+    const x0 = viewport?.offsetLeft ?? 0, y0 = viewport?.offsetTop ?? 0;
+    this.menuEl.style.maxWidth = `${Math.max(80, width - 16)}px`;
+    this.menuEl.style.maxHeight = `${Math.max(60, height - 16)}px`;
     this.menuEl.hidden = false;
     const rect = this.menuEl.getBoundingClientRect();
-    const left = Math.min(x, window.innerWidth - rect.width - 8);
-    const top = Math.min(y, window.innerHeight - rect.height - 8);
-    this.menuEl.style.left = `${Math.max(8, left)}px`;
-    this.menuEl.style.top = `${Math.max(8, top)}px`;
+    const left = Math.min(x, x0 + width - rect.width - 8);
+    const top = Math.min(y, y0 + height - rect.height - 8);
+    this.menuEl.style.left = `${Math.max(x0 + 8, left)}px`;
+    this.menuEl.style.top = `${Math.max(y0 + 8, top)}px`;
   }
 
   private showMenu(anchor: HTMLElement): void {
@@ -1105,6 +1196,9 @@ export class App {
       this.addMenuItem('AI 设置', 'Ctrl+Alt+A', () => this.ai.openSettings());
     }
     this.addMenuSeparator();
+    this.addMenuItem('连接持久工作区', 'tmux', () => openPersistentWorkspace(cmd => this.newTab(cmd), this.base));
+    this.addMenuItem('诊断与设置备份', '', () => openSupportTools());
+    this.addMenuItem('终端工作台', '分组 / 分屏 / 收藏', () => this.workspace.open());
     this.addMenuItem('快捷键与帮助', '?', () => this.openHelp());
     const rect = anchor.getBoundingClientRect();
     this.placeMenu(rect.left, rect.bottom + 6);
@@ -1127,7 +1221,7 @@ export class App {
       if (sid) void copyText(sid);
     }));
     this.addMenuSeparator();
-    this.addMenuItem('关闭标签页（结束会话）', 'Ctrl+Shift+W', onTarget(current => void this.closeTab(current)), true);
+    this.addMenuItem('关闭标签页（结束会话）', this.workspace.shortcut('close'), onTarget(current => void this.closeTab(current)), true);
     this.placeMenu(e.clientX, e.clientY);
   }
 
@@ -1179,14 +1273,15 @@ export class App {
   }
 
   /** 关闭搜索栏并清掉高亮。 */
-  closeSearch(): void {
+  closeSearch(restoreFocus = true): void {
+    window.clearTimeout(this.searchTimer);
     if (this.searchEl.hidden) return;
     this.searchEl.hidden = true;
     this.searchToggle.setAttribute('aria-expanded', 'false');
     this.searchResult.textContent = '';
     this.searchInput.value = '';
-    for (const t of this.tabs) t.session.searchClear();
-    this.tabs[this.activeIndex]?.session.focus();
+    this.tabs[this.activeIndex]?.session.searchClear();
+    if (restoreFocus) this.tabs[this.activeIndex]?.session.focus();
   }
 
   /**
@@ -1198,14 +1293,20 @@ export class App {
   searchActive(query: string, backward = false, incremental = false): boolean {
     const tab = this.tabs[this.activeIndex];
     if (!tab || !query) return false;
-    return tab.session.searchFind(query, backward, incremental);
+    return tab.session.searchFind(query.slice(0, 256), backward, incremental,
+      document.getElementById('search-case')!.getAttribute('aria-pressed') === 'true',
+      document.getElementById('search-word')!.getAttribute('aria-pressed') === 'true');
   }
 
   private runSearch(backward: boolean, incremental = false): void {
+    window.clearTimeout(this.searchTimer);
+    if (this.searchEl.hidden) return;
     const query = this.searchInput.value;
     const found = this.searchActive(query, backward, incremental);
-    this.searchResult.textContent = query && !found ? '无匹配' : '';
-    if (!query || !found) this.tabs[this.activeIndex]?.session.searchClear();
+    if (!query || !found) {
+      this.tabs[this.activeIndex]?.session.searchClear();
+      this.searchResult.textContent = query ? '无匹配' : '';
+    }
   }
 
   // ------------------------------------------------------------------ 持久化
@@ -1233,6 +1334,7 @@ export class App {
         sid: t.session.sid,
         cmd: t.cmd,
         title: t.title,
+        ...(t.group ? { group: t.group } : {}), ...(t.alias ? { alias: t.alias } : {}),
       }));
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));

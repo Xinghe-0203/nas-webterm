@@ -24,6 +24,7 @@ pub struct Config {
     pub display_name: String,
     pub version: String,
 
+    pub terminal_identity: Option<crate::account::Identity>,
     /// 默认交互式 shell
     pub shell: String,
     /// 默认工作目录
@@ -70,6 +71,7 @@ impl Default for Config {
             app_name: "nas-webterm".to_string(),
             display_name: "Web 终端".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            terminal_identity: None,
             shell: "/bin/bash".to_string(),
             cwd: "/root".to_string(),
             startup_command: String::new(),
@@ -126,6 +128,7 @@ impl Config {
                 "--app-name" => cfg.app_name = value()?,
                 "--display-name" => cfg.display_name = value()?,
                 "--version" => cfg.version = value()?,
+                "--terminal-identity" => cfg.terminal_identity = Some(crate::account::Identity::resolve(&value()?)?),
                 "--shell" => cfg.shell = value()?,
                 "--cwd" => cfg.cwd = value()?,
                 "--startup-command" => cfg.startup_command = value()?,
@@ -204,6 +207,17 @@ impl Config {
                 Some(SocketAddr::new(ip, port))
             }
         };
+        if let Some(id) = &cfg.terminal_identity {
+            if !cfg.require_admin || cfg.socket_mode != 0o600 || cfg.socket_gid.is_some() || cfg.dev_addr.is_some() {
+                return Err("已选终端账户时只允许管理员网关和私有 0600 Unix socket".into());
+            }
+            if cfg.cwd == "~" || cfg.cwd.is_empty() { cfg.cwd = id.home.clone(); }
+            if cfg.shell == "@login" || cfg.shell.is_empty() { cfg.shell = id.login_shell.clone(); }
+            if !std::path::Path::new(&cfg.cwd).is_absolute() || !std::path::Path::new(&cfg.shell).is_absolute() ||
+                (id.uid == 0 && !crate::account::trusted_root_shell(std::path::Path::new(&cfg.shell))) {
+                return Err("终端目录须为绝对路径，root Shell 还须位于受信任的系统可执行目录".into());
+            }
+        }
         // 归一化：去掉末尾斜杠，便于做前缀剥离
         while cfg.gateway_prefix.len() > 1 && cfg.gateway_prefix.ends_with('/') {
             cfg.gateway_prefix.pop();
@@ -232,6 +246,7 @@ pub fn usage() -> &'static str {
      --app-name <name>          应用名\n\
      --display-name <name>      显示名\n\
      --version <ver>            版本号\n\
+     --terminal-identity <name:uid> 安装管理员固定的终端执行身份\n\
      --shell <path>             默认 shell\n\
      --cwd <path>               默认工作目录\n\
      --startup-command <cmd>    新会话自动键入的命令\n\

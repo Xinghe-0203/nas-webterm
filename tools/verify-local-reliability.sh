@@ -111,3 +111,9 @@ for test in agent-transport markdown-stream; do
     node --test "$LAB/$test.test.mjs"
 done
 case_run timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai
+
+# Fault/recovery + bounded-memory real PTY workload; a short CI sample is NOT a
+# substitute for a 24h/72h wall-clock run. See docs/qualification.md.
+node tools/soak-terminal.mjs --bin "$BIN" --seconds 15 --sessions 4 --rows 128 --interval 1
+node --test web/tests/support-data.test.ts
+python3 tools/verify-support-limits.py

@@ -383,6 +383,9 @@ stage_variant() {
     find "${dest}/cmd" "${dest}/config" "${dest}/wizard" -type f -exec chmod 644 {} +
     chmod 755 "${dest}"/cmd/*
     chmod 644 "${dest}/manifest" "${dest}"/ICON*.PNG "${dest}/LICENSE" 2>/dev/null || true
+    # The selected non-root terminal account must be able to execute the packaged
+    # workspace client. Only the program directories, never settings/home/var.
+    chmod 755 "${dest}/app" "${dest}/app/server"
     find "${dest}/app" -type f -exec chmod 644 {} +
     chmod 755 "${dest}"/app/server/* 2>/dev/null || true
 }
@@ -627,6 +630,12 @@ for OUT_FILE in "${PRODUCED[@]}"; do
             export TRIM_USERNAME="" TRIM_GID=""
             # 即使启动或 HTTP 检查失败，也先停止这个临时实例，再删除测试目录。
             trap '"${RUN_DIR}/cmd/main" stop >/dev/null 2>&1 || true' EXIT
+            if (( EUID == 0 )); then
+                export wizard_account_mode=root wizard_root_ack=ROOT
+            else
+                export wizard_account_mode=ordinary wizard_account_name="$(id -un)"
+            fi
+            "${RUN_DIR}/cmd/install_callback" || exit 1
             "${RUN_DIR}/cmd/main" start >/dev/null 2>&1 || exit 1
             curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
                 --unix-socket "${RUN_DIR}/target/app.sock" \

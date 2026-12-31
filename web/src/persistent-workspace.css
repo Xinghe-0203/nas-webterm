@@ -1,0 +1,14 @@
+#workspace-dialog { max-width: min(30rem, calc(100vw - 1.5rem)); }
+.workspace-card { display: grid; gap: .75rem; }
+.workspace-card .modal-head, .workspace-card p { margin: 0; }
+.workspace-card input {
+  width: 100%; min-height: 2.6rem; padding: .45rem .7rem;
+  background: var(--surface); color: inherit; border: 1px solid var(--glass-line-strong);
+  border-radius: .5rem; font: inherit;
+}
+.workspace-card small, .workspace-card summary { color: var(--muted); }
+.workspace-card details { line-height: 1.6; font-size: .9rem; }
+.workspace-card details p { margin-top: .55rem; }
+.workspace-card code { display: block; margin-top: .5rem; padding: .5rem; background: var(--accent-soft); user-select: all; overflow-wrap: anywhere; }
+.workspace-card [role=status]:empty { display: none; }
+.workspace-actions { display: flex; justify-content: flex-end; gap: .65rem; }

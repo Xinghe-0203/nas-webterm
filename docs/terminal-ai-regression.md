@@ -82,6 +82,15 @@ python3 tools/verify-codex-scroll.py
 - AI 表单浏览器 fixture 覆盖设置读取/提交/关闭重开竞态以及连接测试超时；独立 Markdown 流式渲染测试、全量会话与生命周期测试纳入 CI。
 - cargo test --locked --manifest-path rust/Cargo.toml --test gateway_lifecycle 验证真实 Linux Unix socket 监听、拒绝重复启动、异常退出恢复、管理员元数据及路径归属；必须在允许 AF_UNIX 的环境运行。正常构建自动运行普通/AI 版的安装/升级/启停真实进程回归（不连接实际 NAS）。
 
+## v1.3.8 全流程功能回归
+
+- 安装向导执行身份分离、真实 UID/GID/附加组和权限验证、故障时拒绝回退；同一应用的网关访问始终要求管理员身份。
+- 真实 HTTP/WebSocket 网关来源检查；管理员头重复、非同源浏览器访问、错误账号绑定必须拒绝。
+- tmux 外部工作区同账户附着与重启恢复（不跨 NAS 重启）、终端分屏及搜索、移动端组合键。
+- Agent 只读策略、二次确认、编辑绑定、策略变更和命令审计；双协议本地模拟与真实 PTY 测试。
+- 隔离 Linux 上使用实际 v1.3.7 两个旧包，到候选 FPK 的升级回归；真实 fnOS 应用中心及证书签名需要独立验收。
+- [长稳/性能与发行验收](qualification.md)：短 CI 冒烟、可选持续 24–72 小时脚本，不得将短测等同完整长稳验证。
+
 ## v1.3.7 可靠性新增回归
 
 - `verify-mobile-keys.py` 注入首次会话 API 失败，并检查恢复顺序、活动标签、新建默认 Shell、空白 Shell 跳过启动命令、快捷键不泄漏至 PTY，以及长按关闭快捷键不会影响后续会话。
@@ -92,7 +101,7 @@ python3 tools/verify-codex-scroll.py
 
 ## 安装包校验
 
-本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.7.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
+本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.8.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
 
 ## 覆盖范围
 

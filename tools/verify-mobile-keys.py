@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from contextlib import contextmanager
 from terminal_intent_fixture import check_intent, DEFAULT
+from terminal_workspace_fixture import check_workspace, WORKSPACE_SHELL
 from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
@@ -251,6 +252,8 @@ def run(home, server, base):
         received(b'!')
         wait_js("!window.__webterm__.activeSession().applicationCursorKeys")
         tap('ArrowUp'); received(b'\x1b[A')
+        tap('F1'); received(b'\x1bOP')
+        tap('Shift'); tap('F12'); received(b'\x1b[24;2~')
         # Inserting text via IME-style beforeinput, or a real hardware keyboard, works once.
         tap('Shift'); page.keyboard.insert_text('g'); received(b'G')
         tap('Ctrl'); page.keyboard.press('c'); received(b'\x03')
@@ -329,19 +332,21 @@ def run(home, server, base):
         # first-list recovery and that UI gestures have one destination only.
         with fixture(DEFAULT) as (other_home, _, other_base):
             check_intent(browser, other_base, other_home, eventually)
+        with fixture(shell_text=WORKSPACE_SHELL) as (work_home, _, work_base):
+            check_workspace(browser, work_base, work_home, eventually)
         browser.close()
         print('PASS: desktop/mobile default, manual statusbar toggle, layout, rotation and reload')
         print('PASS: real touch taps and single-shot chords, mode-aware navigation, real SIGINT, focus, text/paste, tab reset and last-row layout; PTY bytes:', seen.hex())
 
 
 @contextmanager
-def fixture(startup=''):
+def fixture(startup='', shell_text=RAW):
     if os.geteuid() == 0:
         raise SystemExit('Use an unprivileged Linux test account.')
     with tempfile.TemporaryDirectory(prefix='webterm-touch-') as d:
         home = Path(d)
         probe = home / 'test-shell'
-        probe.write_text(RAW, encoding='utf-8')
+        probe.write_text(shell_text, encoding='utf-8')
         probe.chmod(0o700)
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))

@@ -1148,3 +1148,23 @@ html[data-theme="light"] .ai-step-editor {
     grid-template-columns: 1fr;
   }
 }
+
+.ai-run-scope {
+  flex: 0 0 auto;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--glass-line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#ai-audit-list {
+  padding-inline-start: 20px;
+  margin: 0;
+  max-height: 12em;
+  overflow: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ai-history-older { align-self: center; margin: 0 auto 8px; }

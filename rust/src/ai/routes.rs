@@ -75,8 +75,19 @@ pub async fn ai_set_config(
                 .into_response()
         }
     };
-    match state.ai.update(&patch) {
-        Ok(cfg) => axum::Json(serde_json::json!({"ok": true, "data": cfg.public_view()})).into_response(),
+    let gate = state.ai.dispatch_gate.clone().write_owned().await;
+    let ai = state.ai.clone();
+    // The worker owns the gate even if the HTTP client disconnects mid-save.
+    match tokio::task::spawn_blocking(move || {
+        let _guard = gate;
+        ai.update(&patch)
+    })
+    .await
+    .unwrap_or_else(|_| Err("AI 设置保存任务中断".into()))
+    {
+        Ok(cfg) => {
+            axum::Json(serde_json::json!({"ok": true, "data": cfg.public_view()})).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({"ok": false, "error": e})),
@@ -423,7 +434,7 @@ async fn ai_agent_start(
             "ok": false, "error": "原任务已过期或不存在", "code": "expired"
         }))).into_response();
     }
-    let cfg = state.ai.get();
+    let (cfg, policy) = state.ai.for_run();
     if !cfg.enabled {
         return (
             StatusCode::BAD_REQUEST,
@@ -487,19 +498,26 @@ async fn ai_agent_start(
     } else { (None, None) };
     // 先建 SSE 响应（= 订阅事件总线），再启动任务：
     // 反过来的话任务可能已经跑完了，订阅才建立，中间的事件就漏了。
-    let resp = sse_response(&run.bus(), 0, Some((run.id.clone(), run.conversation_id.clone())));
+    let resp = sse_response(
+        &run.bus(),
+        0,
+        Some((run.id.clone(), run.conversation_id.clone())),
+    );
     tokio::spawn(crate::ai::agent::run_task(
         run,
-        cfg,
-        session,
-        payload.text,
-        history,
-        terminal_ctx,
-        memory,
-        memory_ticket,
-        history_store,
-        generation,
-        continued,
+        state.ai.clone(),
+        super::agent::TaskInput {
+            cfg,
+            policy,
+            session,
+            user_text: payload.text,
+            history,
+            terminal_context: terminal_ctx,
+            memory,
+            memory_ticket,
+            generation,
+            continued,
+        },
     ));
 
     resp
@@ -625,6 +643,8 @@ struct DecideBody {
     step: Option<usize>,
     #[serde(default)]
     command: Option<String>,
+    #[serde(default, rename = "confirmToken")]
+    confirm_token: Option<String>,
 }
 
 /// 用户对「待审批命令」的决定。
@@ -658,6 +678,33 @@ async fn ai_agent_decide(
         )
             .into_response();
     };
+    if matches!(payload.decision.as_str(), "arm" | "run") {
+        let cfg = state.ai.get();
+        if !cfg.enabled || cfg.read_only {
+            return (StatusCode::CONFLICT, axum::Json(serde_json::json!({"ok":false,"error":"AI 目前不允许执行命令","code":"read_only"}))).into_response();
+        }
+    }
+    if payload.decision == "arm" {
+        return match run.arm(payload.step, payload.command.as_deref()) {
+            Ok(token) => {
+                if state
+                    .ai
+                    .audit
+                    .record(&run.id, payload.step, super::audit::Action::Armed, None)
+                    .await
+                    .is_err()
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"ok":false,"error":"审计写入失败"})),
+                    )
+                        .into_response();
+                }
+                axum::Json(serde_json::json!({"ok":true,"data":{"confirmToken":token,"expiresInSeconds":30}})).into_response()
+            }
+            Err(code) => decision_error(code),
+        };
+    }
     let decision = match payload.decision.as_str() {
         "run" => crate::ai::agent::Decision::Run,
         "skip" => crate::ai::agent::Decision::Skip,
@@ -665,7 +712,9 @@ async fn ai_agent_decide(
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({"ok": false, "error": "decision 只能是 run/skip/stop"})),
+                axum::Json(
+                    serde_json::json!({"ok": false, "error": "decision 只能是 arm/run/skip/stop"}),
+                ),
             )
                 .into_response()
         }
@@ -674,6 +723,11 @@ async fn ai_agent_decide(
         // 「停止」任何时候都有效：哪怕当前没有待审批的命令，
         // 也要把整个任务叫停（模型流 / 等命令 / 宽限期都算）。
         run.cancel();
+        let _ = state
+            .ai
+            .audit
+            .record(&run.id, None, super::audit::Action::Stop, None)
+            .await;
 
         return axum::Json(serde_json::json!({
             "ok": true,
@@ -682,17 +736,36 @@ async fn ai_agent_decide(
         }))
         .into_response();
     }
-    if run.decide(payload.step, decision, payload.command) {
-        axum::Json(serde_json::json!({"ok": true})).into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({
-                "ok": false, "error": "没有待审批的命令（可能已超时）", "code": "no_pending",
-            })),
-        )
-            .into_response()
+    match run.decide_confirmed(
+        payload.step,
+        decision,
+        payload.command,
+        payload.confirm_token.as_deref(),
+    ) {
+        Ok(()) => axum::Json(serde_json::json!({"ok":true})).into_response(),
+        Err(code) => decision_error(code),
     }
+}
+
+fn decision_error(code: &'static str) -> Response {
+    let (status, message) = match code {
+        "confirm_required" => (
+            StatusCode::CONFLICT,
+            "本命令需要再次确认，确认已失效或命令已变动",
+        ),
+        "invalid_command" => (StatusCode::BAD_REQUEST, "修改后的命令无效或属于高危操作"),
+        "unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "无法安全分配确认标识"),
+        _ => (StatusCode::CONFLICT, "没有待审批的命令（可能已超时）"),
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({"ok":false,"error":message,"code":code})),
+    )
+        .into_response()
+}
+
+async fn ai_audit(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(serde_json::json!({"ok":true,"data":state.ai.audit.view()})).into_response()
 }
 
 /// 严格模式（`require_admin = true`，安装向导默认开启）下，
@@ -713,6 +786,7 @@ pub fn register_routes(
         &format!("{}/api/ai/config", prefix),
         get(ai_get_config).post(ai_set_config),
     )
+    .route(&format!("{}/api/ai/audit", prefix), get(ai_audit))
     .route(
         &format!("{}/api/ai/history", prefix),
         get(ai_history_list).delete(ai_history_clear),

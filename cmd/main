@@ -28,7 +28,7 @@ umask 077
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.3.6"
+APP_VERSION="1.3.8"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -72,6 +72,57 @@ check_env_owned_by_app() {
 check_env_owned_by_app TRIM_APPDEST "${PKG_DEST}" target
 check_env_owned_by_app TRIM_PKGVAR "${PKG_VAR}" var
 check_env_owned_by_app TRIM_PKGHOME "${PKG_HOME}" home
+# The selected terminal user must not be able to edit a root-launcher's
+# executable, settings, log or a file's parent and wait for a service restart.
+# System-owned sticky /tmp is permitted as an ancestor in disposable layouts;
+# world-writable non-sticky ancestors or user-owned symlinks are not.
+secure_root_chain() {
+    local path="$1" resolved current mode owner
+    ((EUID == 0)) || return 0
+    [[ -e "$path" || -L "$path" ]] || path="${path%/*}"
+    resolved="$(realpath -m -- "$path")" || return 1
+    for current in "$path" "$resolved"; do
+        while [[ -n "$current" ]]; do
+            # Uncreated ancestor: validate nearest existing parent before mkdir.
+            if [[ -e "$current" || -L "$current" ]]; then
+                read -r owner mode < <(stat -c '%u %a' -- "$current") || return 1
+                [[ "$owner" == 0 ]] || return 1
+                if [[ ! -L "$current" ]] && (( (8#$mode & 0022) != 0 )); then
+                    [[ -d "$current" && "$current" != "$path" && "$current" != "$resolved" ]] &&
+                        (( (8#$mode & 01000) != 0 )) || return 1
+                fi
+            fi
+            [[ "$current" != / ]] || break
+            current="${current%/*}"; [[ -n "$current" ]] || current=/
+        done
+    done
+}
+if ! secure_root_chain "$PKG_VAR" || ! secure_root_chain "$PKG_DEST"; then
+    echo '应用数据目录或程序目录不是受 root 控制的路径；已拒绝启动或修改设置。' >&2
+    exit 1
+fi
+# On an unprivileged test host the *actual* package owner, not UID 0, owns
+# the working data. Group/world-writable data directories are never accepted.
+if [[ -e "$PKG_VAR" ]]; then
+    read -r owner perm < <(stat -Lc '%u %a' -- "$PKG_VAR") || exit 1
+    if [[ ! -d "$PKG_VAR" || "$owner" != "$EUID" ]] || (( (8#$perm & 0022) != 0 )); then
+        echo '应用数据目录所有权或写权限不安全；请管理员检查，不会自动 chown。' >&2; exit 1
+    fi
+fi
+for state_path in "$PKG_VAR"/{settings.env,info.log,webterm.pid,webterm.sup.pid,ai.json,ai-history.json,ai-memory.md,ai-audit.jsonl,ai-audit.jsonl.1}; do
+    if [[ -L "$state_path" || ( -e "$state_path" && ! -f "$state_path" ) ]] || ! secure_root_chain "$state_path"; then
+        echo '应用配置、日志或 PID 路径所有权/类型异常；已拒绝操作。' >&2; exit 1
+    fi
+    if [[ -e "$state_path" ]]; then
+        read -r owner links perm < <(stat -c '%u %h %a' -- "$state_path") || exit 1
+        [[ "$owner" == "$EUID" && "$links" == 1 ]] && (( (8#$perm & 0022) == 0 )) || {
+            echo '应用状态文件的所有者、链接数或权限不安全；拒绝读写。' >&2; exit 1;
+        }
+        # Once owner, inode and protected parent are validated, narrow old
+        # read bits before reading any saved settings or starting the service.
+        [[ "$perm" == 600 ]] || chmod 600 -- "$state_path" || exit 1
+    fi
+done
 # Callbacks use the same package identity check before touching persistent state.
 if [[ "${1-}" == __check_paths ]]; then exit 0; fi
 SERVER_DIR="${PKG_DEST}/server"
@@ -87,6 +138,7 @@ SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
 # 安装/设置回调写入的是逐行 KEY=VALUE 数据，不是 Shell 脚本。
 # 仅识别配置项，原样保留第一个等号后的值（包括空值和带空格的命令）。
+TERMINAL_IDENTITY="" # never inherit an ambient identity; only read the pinned setting
 load_settings() {
     local line key value
     while IFS= read -r line || [ -n "${line}" ]; do
@@ -95,7 +147,7 @@ load_settings() {
                 key="${line%%=*}"
                 value="${line#*=}"
                 case "${key}" in
-                    DEFAULT_SHELL | DEFAULT_CWD | STARTUP_COMMAND | IDLE_MINUTES | MAX_SESSIONS | STRICT_ADMIN | SOCKET_MODE | SOCKET_GID | AI_DISABLED)
+                    TERMINAL_IDENTITY | DEFAULT_SHELL | DEFAULT_CWD | STARTUP_COMMAND | IDLE_MINUTES | MAX_SESSIONS | STRICT_ADMIN | SOCKET_MODE | SOCKET_GID | AI_DISABLED)
                         printf -v "${key}" '%s' "${value}"
                         ;;
                 esac
@@ -188,15 +240,26 @@ detect_arch() {
 }
 
 pick_binary() {
-    local arch candidate
+    local arch candidate owner perm links
     arch="$(detect_arch)"
+    # A package executable must be a real file in the real, protected server
+    # subtree. fnOS may link the installation's *target* into its volume, but
+    # stage_variant never creates links for server/ or either executable.
+    [[ -d "$SERVER_DIR" && ! -L "$SERVER_DIR" ]] && secure_root_chain "$SERVER_DIR" || return 1
+    read -r owner perm < <(stat -c '%u %a' -- "$SERVER_DIR") || return 1
+    [[ "$owner" == "$EUID" ]] && (( (8#$perm & 0022) == 0 )) || return 1
     for candidate in \
         "${SERVER_DIR}/nas-webterm-${arch}" \
         "${SERVER_DIR}/nas-webterm"; do
-        if [ -x "${candidate}" ]; then
-            printf '%s' "${candidate}"
-            return 0
-        fi
+        [[ -e "$candidate" || -L "$candidate" ]] || continue
+        # If the selected architecture file exists but is unsafe, do not
+        # silently fall back to another copy and conceal a damaged installation.
+        [[ -f "$candidate" && ! -L "$candidate" && -x "$candidate" ]] &&
+            secure_root_chain "$candidate" || return 1
+        read -r owner perm links < <(stat -c '%u %a %h' -- "$candidate") || return 1
+        [[ "$owner" == "$EUID" && "$links" == 1 ]] &&
+            (( (8#$perm & 06022) == 0 )) || return 1
+        printf '%s' "$candidate"; return 0
     done
     return 1
 }
@@ -387,7 +450,9 @@ release_lock() {
 
 # 构造服务参数（start 与 __supervise 共用）
 build_args() {
+    [[ -n "$TERMINAL_IDENTITY" ]] || { fail_msg "未确认终端账户；请在应用中心设置中选择普通账户或明确确认 root。"; return 1; }
     ARGS=(
+        --terminal-identity "$TERMINAL_IDENTITY"
         --socket "${APP_SOCKET}"
         --ui-dir "${UI_DIR}"
         --gateway-prefix "/app/${APP_NAME}"
@@ -399,8 +464,8 @@ build_args() {
         --startup-command "${STARTUP_COMMAND}"
         --idle-minutes "${IDLE_MINUTES}"
         --max-sessions "${MAX_SESSIONS}"
-        --socket-mode "${SOCKET_MODE}"
-        --require-admin "${STRICT_ADMIN}"
+        --socket-mode 600
+        --require-admin true
     )
     # 把日志文件交给服务自己管：服务会追加写并在超过阈值时轮转
     # （info.log → info.log.1 → info.log.2）。
@@ -412,21 +477,23 @@ build_args() {
     else
         ARGS+=(--ai-config "${PKG_VAR}/ai.json")
     fi
-    if [ -n "${SOCKET_GID}" ]; then
-        ARGS+=(--socket-gid "${SOCKET_GID}")
-    fi
+    # Packaged terminals are only accessible via the private administrator gateway.
+    return 0
 }
 
 prepare_binary() {
     if ! BINARY="$(pick_binary)"; then
-        fail_msg "未找到可执行文件（架构 $(detect_arch)），请重新安装 Web 终端。"
+        fail_msg "程序文件缺失或所有者、权限、链接状态不安全（架构 $(detect_arch)），请重新安装 Web 终端。"
         return 1
+    fi
+    if ! secure_root_chain "$BINARY" || ! secure_root_chain "${UI_DIR}/index.html"; then
+        fail_msg "应用程序所有权或写权限异常，拒绝作为 root 启动。"; return 1
     fi
     if [ ! -f "${UI_DIR}/index.html" ]; then
         fail_msg "前端资源缺失：${UI_DIR}/index.html，请重新安装 Web 终端。"
         return 1
     fi
-    build_args
+    build_args || return 1
     return 0
 }
 

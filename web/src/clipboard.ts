@@ -56,7 +56,7 @@ export class ClipboardPanel {
     this.dialog.close();
   }
 
-  open(note = ''): void {
+  open(note = '', initialDraft = ''): void {
     const target = this.active();
     if (!target || this.dialog.open) return;
     ++this.generation;
@@ -66,11 +66,11 @@ export class ClipboardPanel {
     const selected = target.getSelection();
     this.source.value = selected || target.viewportText();
     this.label.textContent = selected ? '终端选区（可再次选取）' : '当前可见屏幕（可选取片段）';
-    this.draft.value = '';
-    this.send.disabled = true;
+    this.draft.value = initialDraft;
+    this.send.disabled = !initialDraft;
     this.note.textContent = note;
     this.dialog.showModal();
-    this.source.focus();
+    (initialDraft ? this.draft : this.source).focus();
   }
 }
 

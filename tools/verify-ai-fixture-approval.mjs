@@ -14,9 +14,18 @@ export async function approveFixtureDiskCheck(base, event) {
       typeof event.runId !== 'string' || !event.runId || !Number.isSafeInteger(event.step)) {
     throw new Error('Unexpected mock command or missing approval identity; not approving.');
   }
-  const res = await fetch(new URL('api/ai/agent/decide', base), {
+  const decide = (extra) => fetch(new URL('api/ai/agent/decide', base), {
     method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ runId: event.runId, step: event.step, decision: 'run' }),
+    body: JSON.stringify({ runId: event.runId, step: event.step, ...extra }),
   });
+  let confirmToken;
+  if (event.danger || event.requiresSecondConfirmation) {
+    const response = await decide({decision:'arm'});
+    const grant = await response.json();
+    if (!response.ok || grant?.ok !== true || typeof grant.data?.confirmToken !== 'string' ||
+        !grant.data.confirmToken) throw new Error('Fixture confirmation unavailable');
+    confirmToken = grant.data.confirmToken;
+  }
+  const res = await decide({decision:'run', confirmToken});
   if (!res.ok || !(await res.json()).ok) throw new Error('Fixture approval failed.');
 }

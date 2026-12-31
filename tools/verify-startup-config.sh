@@ -8,6 +8,11 @@ trap 'rm -rf -- "${TMP}"' EXIT
 export TRIM_APPDEST="${TMP}/nas-webterm/target"
 export TRIM_PKGVAR="${TMP}/nas-webterm/var"
 export TRIM_PKGHOME="${TMP}/nas-webterm/home"
+if (( EUID == 0 )); then
+    export wizard_account_mode=root wizard_root_ack=ROOT
+else
+    export wizard_account_mode=ordinary wizard_account_name="$(id -un)"
+fi
 export NAS_WEBTERM_NO_SUPERVISE=1
 export ARG_CAPTURE="${TMP}/server-argv"
 mkdir -p "${TRIM_APPDEST}"/{server,ui} "${TRIM_PKGVAR}" "${TRIM_PKGHOME}"
@@ -40,17 +45,24 @@ printf '%s\n' 'DEFAULT_SHELL=/bin/bash' 'DEFAULT_CWD=/tmp/Project Space' \
     'STARTUP_COMMAND=example --mode=read-only' 'IDLE_MINUTES=7' \
     'MAX_SESSIONS=12' 'STRICT_ADMIN=false' 'SOCKET_MODE=660' 'UNUSED_SETTING=ignored' \
     > "${TRIM_PKGVAR}/settings.env"
-bash "${TMP}/cmd/main" start
+# Missing bindings refuse to start; old data may be migrated only during a
+# known pre-identity upgrade, preserving that package's process identity.
+if bash "${TMP}/cmd/main" start 2>/dev/null; then echo "missing account fell back"; exit 1; fi
+TRIM_OLD_APPVER=1.3.7 bash "${TMP}/cmd/upgrade_callback"
+expect_arg --terminal-identity "$(id -un):$(id -u)"
 expect_arg --startup-command 'example --mode=read-only'
 expect_arg --cwd '/tmp/Project Space'
 expect_arg --idle-minutes 7
 expect_arg --max-sessions 12
-expect_arg --require-admin false
-expect_arg --socket-mode 660
+expect_arg --require-admin true
+expect_arg --socket-mode 600
 
+# The fresh install must set a real ordinary user (or explicitly consent to root).
+# The settings form defaults to retaining the already selected user.
 # A fresh install also writes a complete command with arguments.
 install_command='example --profile "fresh install"'
 wizard_startup_command="${install_command}" bash "${TMP}/cmd/install_callback"
+unset wizard_account_mode wizard_account_name wizard_root_ack
 rm -f "${ARG_CAPTURE}"
 bash "${TMP}/cmd/main" start
 expect_arg --startup-command "${install_command}"
@@ -61,7 +73,7 @@ rm -f "${ARG_CAPTURE}"
 wizard_startup_command="${saved_command}" bash "${TMP}/cmd/config_callback"
 expect_arg --startup-command "${saved_command}"
 
-expect_arg --socket-mode 660
+expect_arg --socket-mode 600
 cp "${TRIM_PKGVAR}/settings.env" "${TMP}/saved-settings"
 rm -f "${ARG_CAPTURE}"
 if wizard_startup_command=$'first line\nsecond line' bash "${TMP}/cmd/config_callback"; then
@@ -156,6 +168,7 @@ MAX_SESSIONS=00029
 STRICT_ADMIN=YES
 SOCKET_MODE=660
 LEGACY
+printf 'TERMINAL_IDENTITY=%s:%s\n' "$(id -un)" "$(id -u)" >> "${TRIM_PKGVAR}/settings.env"
 printf '%s' 'UNUSED_SETTING=keep exactly' >> "${TRIM_PKGVAR}/settings.env"
 cp "${TRIM_PKGVAR}/settings.env" "${TMP}/legacy-ordered"
 chmod 644 "${TRIM_PKGVAR}/settings.env"

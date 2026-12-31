@@ -15,9 +15,11 @@ import type { Conversation, HistoryCommand } from './history';
 import './panel.css';
 
 export interface PendingCommand {
+  target?: string;
   command: string;
   purpose: string;
   danger: boolean;
+  requiresSecondConfirmation?: boolean;
   reason: string;
   /** 当前服务端每步均须审批；旧服务端可能上报 false。 */
   needsApproval: boolean;
@@ -28,6 +30,7 @@ export type Decision = 'run' | 'skip' | 'stop';
 export interface Answer {
   decision: Decision;
   command?: string;
+  confirmToken?: string;
 }
 
 export interface StepView {
@@ -39,6 +42,9 @@ export interface StepView {
   markStopped(): void;
   markError(message: string): void;
   markDone(): void;
+  /** Only an explicit server precondition rejection can reopen a submitted card. */
+  retryConfirmation(): Promise<Answer | null> | undefined;
+  blockReadOnly(): void;
 }
 
 export interface StepResult {
@@ -118,6 +124,8 @@ export class AiPanel {
   private thread: HTMLElement;
   private stateEl: HTMLElement;
   private dotEl: HTMLElement;
+  private scopeEl: HTMLElement;
+  private disarmCards = new Set<() => void>();
   private composer: HTMLFormElement;
   private input: HTMLTextAreaElement;
   private sendBtn: HTMLButtonElement;
@@ -140,8 +148,6 @@ export class AiPanel {
   private stick = true;
   /** 过滤程序设置 scrollTop 后延迟派发的 scroll，避免覆盖刚刚做出的阅读选择。 */
   private lastTop = 0;
-  /** 回显多轮对话时只在末尾做一次布局和贴底。 */
-  private restoring = false;
   /** 「跳到最新」提示：不跟随的时候露出来 */
   private jumpEl: HTMLButtonElement;
   /** 每一步的思考卡片（step → 卡片） */
@@ -217,7 +223,11 @@ export class AiPanel {
     this.modelButton.addEventListener('click', () => this.onOpenSettings?.());
     this.composer.append(this.input, this.modelButton, this.stopBtn, this.sendBtn);
 
-    this.root.append(head, this.thread, this.composer);
+    this.scopeEl = document.createElement('div');
+    this.scopeEl.className = 'ai-run-scope';
+    this.scopeEl.setAttribute('role', 'status');
+    this.scopeEl.hidden = true;
+    this.root.append(head, this.scopeEl, this.thread, this.composer);
 
     // 「跳到最新」：用户往上翻、或展开的卡片挡住新内容时露出来
     this.jumpEl = document.createElement('button');
@@ -278,20 +288,50 @@ export class AiPanel {
    */
   renderConversation(conv: Conversation): void {
     this.reset();
-    this.restoring = true;
-    try {
-      this.renderTurns(conv);
-    } finally {
-      this.restoring = false;
-      this.scrollToEnd();
-    }
+    // Parse and mount only the most recent page. Loading older turns prepends
+    // immutable history nodes; it never resets a live turn, draft or approval.
+    const pageSize = 8;
+    let cursor = conv.turns.length;
+    const more = this.actionButton('', 'ghost');
+    more.classList.add('ai-history-older');
+    const page = (older: boolean): void => {
+      if (!cursor) return;
+      const anchor = older ? more.nextElementSibling : null;
+      const top = anchor?.getBoundingClientRect().top;
+      const start = Math.max(0, cursor - pageSize);
+      const fragment = document.createDocumentFragment();
+      this.historyNodes(conv.turns.slice(start, cursor), fragment);
+      cursor = start;
+      if (cursor) more.textContent = '显示更早的 ' + Math.min(cursor, pageSize) + ' 轮（剩余 ' + cursor + ' 轮）';
+      if (!older) {
+        this.ensureThread();
+        if (cursor) this.thread.append(more);
+        this.thread.append(fragment);
+        this.scrollToEnd();
+      } else {
+        more.after(fragment);
+        if (!cursor) more.remove();
+        if (anchor && top !== undefined) this.thread.scrollTop += anchor.getBoundingClientRect().top - top;
+        this.trackScroll();
+      }
+    };
+    more.addEventListener('click', () => page(true));
+    page(false);
   }
 
-  private renderTurns(conv: Conversation): void {
-    this.ensureThread();
-    let stepIndex = 0;
-    for (const turn of conv.turns) {
-      if (turn.user) this.addUser(turn.user);
+  private historyNodes(turns: Conversation['turns'], fragment: DocumentFragment): void {
+    const message = (kind: 'user' | 'assistant', text: string) => {
+      const el = document.createElement('article');
+      el.className = 'ai-msg ai-msg-' + kind;
+      const body = document.createElement('div');
+      if (kind === 'user') { body.className = 'ai-user-text'; body.textContent = text; }
+      else { body.className = 'ai-md'; body.innerHTML = renderMarkdown(text); }
+      el.append(body);
+      fragment.append(el);
+    };
+    for (const turn of turns) {
+      let stepIndex = 0;
+      if (turn.user) message('user', turn.user);
       const blocks = turn.blocks?.length
         ? turn.blocks
         : [{ type: 'text' as const, text: turn.assistant }];
@@ -302,27 +342,25 @@ export class AiPanel {
           const filter = new ToolFilter();
           const safe = filter.push(String(block.text ?? '')) + filter.finish();
           hadToolText ||= filter.sawToolMarkup;
-          if (safe.trim()) {
-            this.startAssistant();
-            this.appendMarkdown(safe);
-            this.endAssistant();
-          }
+          if (safe.trim()) message('assistant', safe);
         } else if (block.type === 'thinking') {
           // 历史里的思考过程与实时展示同形：默认收起，点标题展开。
           const text = stripProtocolTags(String(block.text ?? ''));
-          if (text.trim()) this.addHistoryThinking(text, Number(block.seconds ?? 0));
+          if (text.trim()) this.addHistoryThinking(text, Number(block.seconds ?? 0), fragment);
         } else if (block.command?.command) {
           // 命令卡片要有命令本体；旧数据 / 损坏文件里的空块直接跳过
           hadCommand = true;
-          this.addHistoryCommand(block.command, stepIndex);
+          this.addHistoryCommand(block.command, stepIndex, fragment);
           stepIndex += 1;
         }
       }
       if (hadToolText && !hadCommand) {
-        this.addNotice('这条历史回复包含工具调用文本，但记录中没有实际执行的命令。');
+        const note = document.createElement('p');
+        note.className = 'ai-notice';
+        note.textContent = '这条历史回复包含工具调用文本，但记录中没有实际执行的命令。';
+        fragment.append(note);
       }
     }
-    this.setStatus('idle');
   }
 
   /** 开始一步「思考过程」。同一步重复收到事件时复用原卡片。 */
@@ -401,9 +439,7 @@ export class AiPanel {
   }
 
   /** 历史回显：一张默认收起的思考卡。 */
-  private addHistoryThinking(text: string, seconds: number): void {
-    this.ensureThread();
-    this.endAssistant();
+  private addHistoryThinking(text: string, seconds: number, fragment: DocumentFragment): void {
 
     const card = document.createElement('article');
     card.className = 'ai-think';
@@ -423,13 +459,11 @@ export class AiPanel {
     this.bindDisclosure(head, body);
 
     card.append(head, body);
-    this.thread.append(card);
+    fragment.append(card);
   }
 
   /** 历史会话里的命令卡片：只读，不出现「执行 / 编辑 / 跳过」。 */
-  private addHistoryCommand(cmd: HistoryCommand, step: number): void {
-    this.ensureThread();
-    this.endAssistant();
+  private addHistoryCommand(cmd: HistoryCommand, step: number, fragment: DocumentFragment): void {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
@@ -480,7 +514,7 @@ export class AiPanel {
     }
 
     card.append(head, body);
-    this.thread.append(card);
+    fragment.append(card);
     this.bindDisclosure(head, body);
   }
 
@@ -491,6 +525,7 @@ export class AiPanel {
   }
 
   setVisible(visible: boolean): void {
+    if (!visible) this.disarmApprovals();
     this.root.hidden = !visible;
     // display:none 时无法测量历史回显；重新打开时也要刷新回底提示。
     if (visible) this.maybeScrollToEnd();
@@ -501,6 +536,15 @@ export class AiPanel {
   }
 
   /** 模型是否已配置；空状态据此给出对应文案。 */
+  setScope(text: string): void {
+    if (this.scopeEl.textContent !== text) this.scopeEl.textContent = text;
+    this.scopeEl.hidden = !text;
+  }
+
+  disarmApprovals(): void {
+    for (const disarm of this.disarmCards) disarm();
+  }
+
   setReady(ready: boolean): void {
     this.ready = ready;
     if (this.emptyEl) this.renderEmpty();
@@ -525,6 +569,8 @@ export class AiPanel {
 
   /** 清空当前对话（只清界面，服务端历史由 agent.ts 重置）。 */
   reset(): void {
+    this.disarmApprovals();
+    this.disarmCards.clear();
     this.assistantEl = null;
     this.stableLast = null;
     this.assistantRaw = '';
@@ -549,7 +595,7 @@ export class AiPanel {
   addUser(text: string): void {
     // A click is not a submission: with no active PTY the runner rejects it.
     // Clear only the accepted live draft, never a history render.
-    if (!this.restoring && this.input.value.trim() === text) {
+    if (this.input.value.trim() === text) {
       this.input.value = '';
       this.autoGrow();
     }
@@ -599,15 +645,15 @@ export class AiPanel {
   }
 
   /** 新建一张命令卡片（可折叠）。 */
-  addCommand(cmd: PendingCommand, step: number, auto: boolean, isTargetVisible = () => true): StepResult {
+  addCommand(cmd: PendingCommand, step: number, auto: boolean, isTargetVisible = () => true,
+             arm?: (command?: string) => Promise<{token: string; expiresAt: number} | undefined>): StepResult {
     this.ensureThread();
     this.endAssistant();
 
     let settled = false;
     let resolveAnswer: (a: Answer | null) => void = () => undefined;
-    const answer = new Promise<Answer | null>((resolve) => {
-      resolveAnswer = resolve;
-    });
+    const newAnswer = () => new Promise<Answer | null>(resolve => { resolveAnswer = resolve; });
+    const answer = newAnswer();
 
     const card = document.createElement('article');
     card.className = 'ai-step';
@@ -619,16 +665,24 @@ export class AiPanel {
     body.className = 'ai-step-body';
     body.hidden = auto;
 
+    if (cmd.target) {
+      const target = document.createElement('p');
+      target.className = 'ai-step-note';
+      target.textContent = '仅在发起任务的终端执行 · ' + cmd.target.slice(0, 76);
+      body.append(target);
+    }
     if (cmd.purpose) {
       const purpose = document.createElement('p');
       purpose.className = 'ai-step-purpose';
       purpose.textContent = cmd.purpose;
       body.append(purpose);
     }
-    if (cmd.danger && cmd.reason) {
+    let doubleCheck = cmd.requiresSecondConfirmation === true || cmd.danger;
+    if (doubleCheck) {
       const warn = document.createElement('p');
       warn.className = 'ai-step-danger';
-      warn.textContent = `高危操作：${cmd.reason}`;
+      warn.textContent = cmd.danger ? '高风险命令 · ' + (cmd.reason || '请仔细核对原文') :
+        '此终端要求二次确认。先核对命令，再单独确认执行；第一步不会运行命令。';
       body.append(warn);
     }
 
@@ -669,16 +723,43 @@ export class AiPanel {
       stateEl.textContent = stateText;
     };
 
-    let armed = false;
-    const runBtn = this.actionButton('执行', 'primary');
+    const runLabel = () => doubleCheck ? '核对命令' : '执行';
+    const runBtn = this.actionButton(runLabel(), 'primary');
+    // Do not transform the first button under the pointer into the final
+    // approval: an ordinary double-click or repeated Enter is not two reviews.
+    const confirmBtn = this.actionButton('再次确认执行', 'danger');
+    confirmBtn.hidden = true;
+    let grant: {token: string; expiresAt: number} | undefined;
+    let candidate: string | undefined;
+    let requestGeneration = 0;
+    let armPending = false;
+    let expiryTimer = 0;
+    const disarm = (): void => {
+      requestGeneration++;
+      window.clearTimeout(expiryTimer);
+      grant = undefined;
+      armPending = false;
+      confirmBtn.hidden = true;
+      runBtn.textContent = runLabel();
+      runBtn.disabled = settled;
+    };
+    const dismissArm = (): void => {
+      const wasArmed = !!grant || armPending;
+      disarm();
+      if (wasArmed && !settled) stateEl.textContent = '确认已取消，请重新核对';
+    };
+    if (!auto) this.disarmCards.add(dismissArm);
     const editBtn = this.actionButton('编辑', 'ghost');
     const skipBtn = this.actionButton('跳过', 'ghost');
     const stopBtn = this.actionButton('停止', 'danger');
-    actions.append(runBtn, editBtn, skipBtn, stopBtn);
+    editBtn.hidden = cmd.danger;
+    actions.append(runBtn, editBtn, skipBtn, stopBtn, confirmBtn);
 
     const settle = (result: Answer | null): void => {
       if (settled) return;
       settled = true;
+      disarm();
+      this.disarmCards.delete(dismissArm);
       runBtn.disabled = true;
       editBtn.disabled = true;
       skipBtn.disabled = true;
@@ -704,27 +785,51 @@ export class AiPanel {
     const canRunHere = (): boolean => {
       if (settled) return false;
       if (isTargetVisible()) return true;
-      armed = false;
-      runBtn.textContent = '执行';
-      runBtn.classList.remove('armed');
+      disarm();
       stateEl.textContent = '请切回发起任务的终端标签页，再确认执行';
       return false;
     };
-    runBtn.addEventListener('click', () => {
-      if (!canRunHere()) return;
-      if (cmd.danger && !armed) {
-        armed = true;
-        runBtn.textContent = '再次确认执行';
-        runBtn.classList.add('armed');
+    // Phase one asks the server to bind a short-lived opaque grant to this
+    // exact proposal and edit; phase two *always* needs another real click.
+    const requestRun = async (confirm = false): Promise<void> => {
+      if (!canRunHere() || armPending) return;
+      if (confirm && (!grant || grant.expiresAt <= Date.now())) {
+        dismissArm(); return;
+      }
+      if (doubleCheck && !confirm) {
+        disarm();
+        const generation = requestGeneration;
+        armPending = true;
+        stateEl.textContent = '正在核对，尚未执行';
+        runBtn.disabled = true;
+        const response = await arm?.(candidate);
+        if (generation !== requestGeneration || settled) return;
+        armPending = false;
+        runBtn.disabled = false;
+        if (!canRunHere()) return;
+        if (!response || response.expiresAt <= Date.now()) {
+          stateEl.textContent = '未取得有效确认，请再核对一次或跳过';
+          return;
+        }
+        grant = response;
+        stateEl.textContent = '请在有效期内再次确认';
+        confirmBtn.hidden = false;
+        runBtn.disabled = true;
+        expiryTimer = window.setTimeout(() => {
+          if (settled || generation !== requestGeneration) return;
+          disarm();
+          stateEl.textContent = '确认已过期，尚未执行';
+        }, response.expiresAt - Date.now());
         return;
       }
-      submit({ decision: 'run' });
-      // 不收起：用户点「执行」就是想看这条命令跑出什么，
-      // 卡片保持展开，后续输出直接长在里面
+      submit({ decision: 'run', command: candidate, confirmToken: grant?.token });
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
       this.maybeScrollToEnd();
-    });
+    };
+    runBtn.addEventListener('click', () => { void requestRun(); });
+    confirmBtn.addEventListener('click', () => { if (!confirmBtn.hidden) void requestRun(true); });
+    head.addEventListener('click', () => { if (body.hidden) dismissArm(); });
     skipBtn.addEventListener('click', () => {
       submit({ decision: 'skip' });
     });
@@ -733,13 +838,16 @@ export class AiPanel {
     });
 
     editBtn.addEventListener('click', () => {
+      if (settled || cmd.danger) return;
+      disarm();
+      textarea.value = candidate ?? cmd.command;
       edit.hidden = false;
       actions.hidden = true;
       textarea.focus();
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     });
 
-    const saveBtn = this.actionButton('保存并执行', 'primary');
+    const saveBtn = this.actionButton(doubleCheck ? '核对修改后的命令' : '保存并执行', 'primary');
     const cancelBtn = this.actionButton('取消', 'ghost');
     editActions.append(saveBtn, cancelBtn);
     cancelBtn.addEventListener('click', () => {
@@ -755,10 +863,10 @@ export class AiPanel {
       }
       setCommand(next);
       cmdBlock.textContent = next;
-      submit({ decision: 'run', command: next });
-      body.hidden = false;
-      head.setAttribute('aria-expanded', 'true');
-      this.maybeScrollToEnd();
+      candidate = next;
+      edit.hidden = true;
+      actions.hidden = false;
+      void requestRun();
     });
 
     if (auto) {
@@ -775,6 +883,25 @@ export class AiPanel {
 
     let ackWarning: HTMLElement | undefined;
     const view: StepView = {
+      blockReadOnly: () => {
+        if (card.dataset.state !== 'pending') return;
+        lockActions();
+        setState('stopped', '已锁定', '只读分析，不可执行');
+      },
+      retryConfirmation: () => {
+        if (card.dataset.state !== 'submitting') return;
+        // A lost ACK is ambiguous: this path may only be reached for an
+        // explicit confirm_required (the server positively rejected the write).
+        settled = false;
+        doubleCheck = true;
+        disarm();
+        this.disarmCards.add(dismissArm);
+        actions.hidden = false;
+        editBtn.disabled = skipBtn.disabled = stopBtn.disabled = false;
+        saveBtn.textContent = '核对修改后的命令';
+        setState('pending', '请求执行', '确认无效或已过期，请重新核对');
+        return newAnswer();
+      },
       markRunning: (command?: string) => {
         if (!isActive()) return;
         ackWarning?.remove();
@@ -1116,7 +1243,7 @@ export class AiPanel {
     const safe = stripProtocolTags(this.assistantRaw);
     // 保留已完成段落的 DOM，避免长回复反复重排、丢失用户选区和表格横向滚动位置。
     while (el.lastChild && el.lastChild !== this.stableLast) el.lastChild.remove();
-    if (this.restoring || safe !== this.assistantRaw) {
+    if (safe !== this.assistantRaw) {
       // 过滤了协议标签时不能按清理后的偏移截断原文，保留整段尾部等下一片。
       el.insertAdjacentHTML('beforeend', renderMarkdown(safe));
     } else {
@@ -1172,14 +1299,13 @@ export class AiPanel {
   }
 
   private maybeScrollToEnd(): void {
-    if (this.restoring || !this.visible) return;
+    if (!this.visible) return;
     // 同一帧内先滚动后收到事件时，scroll 回调可能尚未执行。
     this.trackScroll();
     if (this.stick) this.scrollToEnd();
   }
 
   private scrollToEnd(): void {
-    if (this.restoring) return;
     this.stick = true;
     this.jumpEl.hidden = true;
     if (!this.visible) return;

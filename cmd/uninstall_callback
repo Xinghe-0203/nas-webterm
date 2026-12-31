@@ -24,11 +24,12 @@ case "${wizard_delete_data:-false}" in
         #    只删日志会让密钥一直裸在数据目录里。
         rm -f "${PKG_VAR}"/ai.json "${PKG_VAR}"/ai.json.tmp \
               "${PKG_VAR}"/ai-memory.md "${PKG_VAR}"/ai-memory.md.tmp \
+              "${PKG_VAR}"/ai-audit.jsonl "${PKG_VAR}"/ai-audit.jsonl.1 \
               "${PKG_VAR}"/ai-history.json "${PKG_VAR}"/ai-history.json.tmp 2>/dev/null
         # 崩溃可能发生在临时文件 rename 之前。只匹配程序生成的精确文件名，
         # 不递归遍历、不跟随链接，也不清除名称相似的用户备份文件。
-        for tmp in "${PKG_VAR}"/.ai-{history,memory}-*.tmp; do
-            [[ "${tmp##*/}" =~ ^\.ai-(history|memory)-[0-9a-f]{24}\.tmp$ ]] || continue
+        for tmp in "${PKG_VAR}"/.ai-{history,memory,config}-*.tmp; do
+            [[ "${tmp##*/}" =~ ^\.ai-(history|memory|config)-[0-9a-f]{24}\.tmp$ ]] || continue
             rm -f -- "${tmp}"
         done
         for tmp in "${PKG_VAR}"/.{settings,settings-rollback,upgrade-settings}.*; do

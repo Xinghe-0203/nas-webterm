@@ -32,6 +32,7 @@ function fixture() {
     appendMarkdown() {},
     endAssistant() {},
     setStatus() {},
+    setScope() {},
     startThinking() {},
     appendThinking() {},
     endThinking() {},

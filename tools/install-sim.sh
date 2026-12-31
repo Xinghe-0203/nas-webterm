@@ -82,7 +82,12 @@ export TRIM_APPVER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' "${SIM}/pk
 export TRIM_USERNAME=""
 export TRIM_GID=""
 
-# 安装向导默认值（模拟用户直接点下一步）
+# 模拟已明确选择当前测试账户的安装向导（不会替用户批准生产安装）
+if (( EUID == 0 )); then
+    export wizard_account_mode=root wizard_root_ack=ROOT
+else
+    export wizard_account_mode=ordinary wizard_account_name="$(id -un)"
+fi
 export wizard_default_shell="/bin/bash"
 export wizard_default_cwd="${HOME}"
 export wizard_startup_command=""

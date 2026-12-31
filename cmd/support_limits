@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Local administrator-only allowlisted quota export/preview/restore.
+Never export the actual settings file: it can contain command text, paths and other secrets.
+No network or daemon operation, no credential backup, no automatic restart.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+FORMAT = "nas-webterm.session-limits"
+KEYS = {"MAX_SESSIONS": ("maxSessions", 1, 64, 32), "IDLE_MINUTES": ("idleMinutes", 0, 10080, 0)}
+MAX_SETTINGS = 256 * 1024
+
+def check(obj):
+    if not isinstance(obj, dict) or set(obj) != {"format", "schema", "limits"} or obj["format"] != FORMAT or type(obj["schema"]) is not int or obj["schema"] != 1:
+        raise ValueError("不支持的备份格式")
+    d = obj["limits"]
+    if not isinstance(d, dict) or set(d) != {info[0] for info in KEYS.values()}:
+        raise ValueError("备份必须且只能包含空闲时限与会话上限")
+    for name, lo, hi, _ in KEYS.values():
+        if type(d[name]) is not int or not lo <= d[name] <= hi:
+            raise ValueError("会话限额无效")
+    return d
+
+def unique(pairs):
+    out = {}
+    for k,v in pairs:
+        if k in out: raise ValueError("备份含重复字段")
+        out[k]=v
+    return out
+
+def parse(raw):
+    current = {info[0]: info[3] for info in KEYS.values()}
+    # Match the actual shell settings reader: last value wins, empty -> default.
+    for line in raw.split(b"\n"):
+        key, sep, value = line.partition(b"=")
+        info = KEYS.get(key.decode("ascii", errors="replace"))
+        if sep and info:
+            if not re.fullmatch(rb"[0-9]{1,16}", value or b"0"): raise ValueError("现有限额格式无效")
+            current[info[0]]=int(value) if value else info[3]
+    return check({"format":FORMAT,"schema":1,"limits":current})
+
+def lock(fd):
+    end=time.monotonic()+10
+    while True:
+        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); return
+        except BlockingIOError:
+            if time.monotonic() >= end: raise ValueError("设置忙，请稍后重试")
+            time.sleep(.1)
+
+def run(action):
+    # Reuse the app lifecycle's edition-specific TRIM path ownership checks.
+    subprocess.run([str(Path(__file__).resolve().with_name("main")), "__check_paths"],check=True,stdout=subprocess.DEVNULL)
+    where=os.environ.get("TRIM_PKGVAR") or "/var/apps/nas-webterm/var"
+    with contextlib.ExitStack() as stack:
+        directory=os.open(where,os.O_RDONLY|os.O_DIRECTORY); stack.callback(os.close,directory)
+        st=os.fstat(directory)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022: raise ValueError("请以设置目录所有者身份运行；目录不能由其他用户写入")
+        lock(directory)
+        fd=os.open("settings.env",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022: raise ValueError("设置文件所有权或权限不安全")
+            raw=f.read(MAX_SETTINGS+1)
+        if len(raw)>MAX_SETTINGS: raise ValueError("设置文件过大")
+        old=parse(raw)
+        if action=="export":
+            print(json.dumps(dict(format=FORMAT,schema=1,limits=old),indent=2)); return
+        data=sys.stdin.buffer.read(4097)
+        if len(data)>4096: raise ValueError("备份过大（4 KiB 上限）")
+        try: new=check(json.loads(data,object_pairs_hook=unique))
+        except (UnicodeError, json.JSONDecodeError, RecursionError): raise ValueError("备份 JSON 无效") from None
+        if action=="preview": print(json.dumps({"current":old,"proposed":new},indent=2)); return
+        if new==old: print("设置相同，未写入或重启。"); return
+        remaining=set(KEYS); output=[]
+        parts=raw.split(b"\n")
+        for i,part in enumerate(parts):
+            # Preserve arbitrary bytes of every unrelated value, including CR.
+            line=part+(b"\n" if i<len(parts)-1 else b"")
+            if not line: continue
+            key=line.partition(b"=")[0].decode("ascii", errors="replace")
+            if key in KEYS:
+                output.append(f"{key}={new[KEYS[key][0]]}\n".encode()); remaining.discard(key)
+            else: output.append(line)
+        if remaining and output and not output[-1].endswith(b"\n"): output.append(b"\n")
+        for key in sorted(remaining): output.append(f"{key}={new[KEYS[key][0]]}\n".encode())
+        tmp=".support-limits-"+secrets.token_hex(12)
+        f=os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_WRONLY,0o600,dir_fd=directory)
+        try:
+            with os.fdopen(f,"wb") as f:
+                f.writelines(output); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp,"settings.env",src_dir_fd=directory,dst_dir_fd=directory); os.fsync(directory)
+        finally:
+            try: os.unlink(tmp,dir_fd=directory)
+            except FileNotFoundError: pass
+        print("已仅恢复两项限额。服务未重启，结束重要任务后请在应用中心手动重启。")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("action",choices=["export","preview","apply"])
+    a=p.parse_args()
+    try: run(a.action)
+    except (OSError,ValueError,subprocess.CalledProcessError) as e:
+        # No file contents, backup payload, or command environment in errors.
+        print("操作失败："+(str(e) if isinstance(e,ValueError) else type(e).__name__),file=sys.stderr);sys.exit(1)

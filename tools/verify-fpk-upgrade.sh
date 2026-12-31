@@ -107,8 +107,12 @@ retired "$old_pid"; retired "$old_pty"; [[ ! -S "$sock" ]]
 mv -- "$cmd" "$lab/old-cmd"; mv -- "$TRIM_APPDEST" "$lab/old-target"
 phase="new package with old persistent data"
 stage "$new"
+export TRIM_OLD_APPVER="$old_ver"
 "$cmd/upgrade_callback"; assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
-cmp "$lab/settings.before" "$TRIM_PKGVAR/settings.env"
+# One intentional migration: the fixed identity is the same OS user that ran
+# the previous package. Other saved settings remain byte-for-byte identical.
+grep -Fx "TERMINAL_IDENTITY=$(id -un):$(id -u)" "$TRIM_PKGVAR/settings.env"
+grep -v '^TERMINAL_IDENTITY=' "$TRIM_PKGVAR/settings.env" | cmp "$lab/settings.before" -
 grep -qx 'persistent home fixture' "$TRIM_PKGHOME/keep.txt"
 api sessions | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == []'
 if [[ "$app" == nas-webterm-ai ]]; then

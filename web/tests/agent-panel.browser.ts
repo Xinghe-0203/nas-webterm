@@ -1,6 +1,7 @@
 // Browser fixture: bundle with esbuild (--loader:.css=empty) and load in an empty page.
 import { AiPanel } from '../src/ai/panel';
 import { AgentRunner } from '../src/ai/agent';
+import { verifyAgentPolicy } from './ai-policy.browser';
 import { verifyProviderForm } from './provider-form.browser';
 import { verifyHistoryDialog } from './history-dialog.browser';
 
@@ -92,6 +93,23 @@ import { verifyHistoryDialog } from './history-dialog.browser';
   observer.disconnect();
   assert(redundantWrites === 0,'identical tokens repeatedly rewrote header/composer state: '+redundantWrites);
   emit('done'); await perf;
+  // Restoring archived messages must not remount an in-progress live turn.
+  runner.openConversation({id:'archive',title:'archive',updatedAt:0,createdAt:0,
+    turns:Array.from({length:23},(_,i)=>({user:'question '+i,assistant:'answer '+i,blocks:[],at:i}))});
+  assert(root.querySelectorAll('.ai-msg-user').length===8, 'mounted entire archive on open');
+  const newest=root.querySelector('.ai-msg-user');
+  const live=runner.run('live during archive pagination');
+  emit('md',{text:'live answer'});
+  await wait(()=>label.textContent==='回复中');
+  const earlier=root.querySelector<HTMLButtonElement>('.ai-history-older')!;
+  earlier.click();
+  assert(newest?.isConnected && root.querySelectorAll('.ai-msg-user').length===17 &&
+    label.textContent==='回复中' && runner.isBusy,'loading earlier messages disturbed live task');
+  earlier.click();
+  assert(!root.querySelector('.ai-history-older') && root.querySelectorAll('.ai-msg-user').length===24 &&
+    root.querySelector('.ai-msg-user')?.textContent==='question 0','older archive order incorrect');
+  emit('done'); await live;
+  await verifyAgentPolicy();
   await verifyProviderForm();
   await verifyHistoryDialog();
   console.log('PASS: card lifecycle, acknowledgment race and DSML fallback');
