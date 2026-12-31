@@ -56,6 +56,12 @@ const keys = [
 
 export class TouchKeys {
   private target: KeyTarget | null = null;
+  private hasTab = false;
+  // Primary touch input, not viewport width or a secondary touchscreen on a PC.
+  private mobile = matchMedia('(pointer: coarse) and (hover: none)');
+  // User's choice is per page; no surprise changes on rotation or tab switches.
+  private visibilityOverride: boolean | null = null;
+  private toggle = document.getElementById('touch-keys-toggle') as HTMLButtonElement;
   private mods = new Set<Modifier>();
   private root = document.getElementById('touch-keys')!;
   private row = document.getElementById('touch-key-row')!;
@@ -78,6 +84,12 @@ export class TouchKeys {
     for (const key of 'cadlzruwsebfghijkmnopqtvxy @[\\]^_') {
       add(this.letters, key, key === ' ' ? 'Space' : key.toUpperCase(), key === ' ' ? '空格' : key.toUpperCase());
     }
+    this.toggle.addEventListener('mousedown', e => e.preventDefault());
+    this.toggle.addEventListener('click', () => {
+      this.visibilityOverride = this.root.hidden;
+      this.reset();
+      this.render();
+    });
     // Keep the terminal textarea/IME focused for pointer input without blocking horizontal swipes.
     this.root.addEventListener('mousedown', e => e.preventDefault());
     this.root.addEventListener('click', e => {
@@ -99,7 +111,7 @@ export class TouchKeys {
     // Explicitly armed modifier + next physical key / simple soft keyboard insertion only.
     // Real modifier shortcuts (including copy), pasted text, and composition remain native.
     panes.addEventListener('keydown', e => {
-      if (!this.mods.size || e.target !== this.target?.textarea) return;
+      if (this.root.hidden || !this.mods.size || e.target !== this.target?.textarea) return;
       if (e.isComposing || e.keyCode === 229) return; // use cancellable beforeinput, or key strip
       if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || !e.cancelable) { this.reset(); return; }
       if (!this.send(e.key)) {
@@ -111,7 +123,7 @@ export class TouchKeys {
       e.stopImmediatePropagation();
     }, true);
     panes.addEventListener('beforeinput', e => {
-      if (!this.mods.size || e.target !== this.target?.textarea) return;
+      if (this.root.hidden || !this.mods.size || e.target !== this.target?.textarea) return;
       if (!e.isComposing && e.cancelable && e.inputType === 'insertText' && e.data && /^[ -~]$/.test(e.data)) {
         if (!this.send(e.data)) this.reset();
         e.preventDefault(); e.stopImmediatePropagation();
@@ -123,7 +135,10 @@ export class TouchKeys {
     });
     window.addEventListener('blur', () => this.reset());
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
-    matchMedia('(max-width: 640px), (any-pointer: coarse)').addEventListener('change', () => this.reset());
+    this.mobile.addEventListener('change', () => {
+      this.reset();
+      this.render();
+    });
     const app = this.root.closest<HTMLElement>('#app')!;
     // Keep the existing mobile clipboard notice above, not across, the last terminal row.
     new ResizeObserver(() => app.style.setProperty('--touch-keys-height', this.root.offsetHeight + 'px'))
@@ -141,8 +156,8 @@ export class TouchKeys {
   }
 
   setTarget(target: KeyTarget | null, hasTab: boolean): void {
-    if (this.target === target && this.root.hidden === !hasTab) return;
-    this.root.hidden = !hasTab;
+    if (this.target === target && this.hasTab === hasTab) return;
+    this.hasTab = hasTab;
     this.target = target;
     this.mods.clear();
     this.render();
@@ -164,6 +179,11 @@ export class TouchKeys {
   }
 
   private render(): void {
+    const visible = this.hasTab && (this.visibilityOverride ?? this.mobile.matches);
+    this.root.hidden = !visible;
+    this.toggle.disabled = !this.hasTab;
+    this.toggle.setAttribute('aria-expanded', String(visible));
+    this.toggle.title = visible ? '隐藏终端快捷键栏' : '显示终端快捷键栏';
     this.letters.hidden = this.mods.size === 0;
     this.label.textContent = [...this.mods].join('+') + ' +';
     for (const b of this.root.querySelectorAll<HTMLButtonElement>('[data-touch-key]')) {

@@ -56,7 +56,7 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 
 备用屏下，xterm.js 不应在无滚轮鼠标协议时偷偷合成方向键；有协议时保留 TUI 的原生鼠标报告。Codex 内联模式使用正常回滚区，适用于希望沿历史滚动的场景。重连需要在截断回放前恢复丢失的鼠标跟踪／编码设置，再播放实际保留输出；后续指令仍然可以重置模式。
 
-浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局；真实手机输入法及 fnOS 网关仍需单独验收。
+浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局，并验证电脑（含窄窗口）默认隐藏、触屏默认展开、底部状态栏开关、方向切换保持手动选择、组合键清除和终端尺寸恢复；真实手机输入法及 fnOS 网关仍需单独验收。
 
 ```bash
 # 已构建普通版或 AI 版前端和对应 Rust 二进制；Playwright 使用已有 Chromium。
@@ -76,7 +76,7 @@ python3 tools/verify-codex-scroll.py
 
 ## 安装包校验
 
-本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.4.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
+本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.5.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
 
 ## 覆盖范围
 

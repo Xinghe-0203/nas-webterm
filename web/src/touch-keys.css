@@ -1,41 +1,49 @@
-.touch-keys { display: none; }
 @media (max-width: 640px), (any-pointer: coarse) {
   #app { position: relative; max-height: var(--touch-viewport-height, 100dvh); }
-  .touch-keys {
-    display: block;
-    flex: none;
-    min-width: 0;
-    background: var(--chrome);
-    border-top: 1px solid var(--glass-line);
-    user-select: none;
-  }
-  .touch-keys .key-row {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 6px;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: thin;
-    overscroll-behavior-x: contain;
-  }
-  .touch-keys button {
-    flex: none;
-    min-width: 42px;
-    height: 38px;
-    padding-inline: 6px;
-    border: 1px solid var(--glass-line-strong);
-    border-radius: 7px;
-    color: var(--fg);
-    background: var(--glass);
-    font: 600 12px var(--font-mono);
-    touch-action: manipulation;
-  }
-  .touch-keys button[aria-pressed="true"] {
-    color: var(--accent);
-    border-color: currentColor;
-    background: var(--accent-soft);
-  }
-  .touch-keys button:disabled { opacity: .45; }
-  #touch-combo-label { color: var(--accent); flex: none; font: 600 12px var(--font-mono); }
+}
+.touch-keys {
+  display: block;
+  flex: none;
+  min-width: 0;
+  background: var(--chrome);
+  border-top: 1px solid var(--glass-line);
+  user-select: none;
+}
+.touch-keys .key-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+}
+.touch-keys button {
+  flex: none;
+  min-width: 42px;
+  height: 38px;
+  padding-inline: 6px;
+  border: 1px solid var(--glass-line-strong);
+  border-radius: 7px;
+  color: var(--fg);
+  background: var(--glass);
+  font: 600 12px var(--font-mono);
+  touch-action: manipulation;
+}
+.touch-keys button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: currentColor;
+  background: var(--accent-soft);
+}
+.touch-keys button:disabled { opacity: .45; }
+#touch-combo-label { color: var(--accent); flex: none; font: 600 12px var(--font-mono); }
+
+#touch-keys-toggle { flex: none; gap: 4px; }
+#touch-keys-toggle[aria-expanded="true"] { color: var(--accent); background: var(--accent-soft); }
+#touch-keys-toggle:disabled { opacity: .45; cursor: default; }
+@media (max-width: 640px) {
+  #touch-keys-toggle { padding: 6px; }
+  #touch-keys-toggle span { display: none; }
+  .status-right { gap: 3px; }
 }
