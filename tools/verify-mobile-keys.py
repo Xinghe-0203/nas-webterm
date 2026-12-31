@@ -115,11 +115,15 @@ def run(home, server, base):
         toggle = page.locator('#touch-keys-toggle')
         strip = page.locator('#touch-keys')
         assert toggle.get_attribute('aria-expanded') == 'true'
-        tap('Ctrl')
+        tap('Keyboard'); tap('Ctrl')
         toggle.tap()
         assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
         wait_js("document.querySelector('#app').style.getPropertyValue('--touch-keys-height') === '0px'")
         assert b('Ctrl').get_attribute('aria-pressed') == 'false'
+        # Keep the same focused PTY and type normally while the keyboard strip is closed.
+        assert page.locator('.pane.active .xterm-helper-textarea').evaluate("el=>document.activeElement===el")
+        page.keyboard.type('q')
+        received(b'q')
         page.set_viewport_size({'width': 740, 'height': 300})
         assert strip.is_hidden()
         page.set_viewport_size({'width': 390, 'height': 740})
@@ -185,6 +189,9 @@ def run(home, server, base):
         def rows():
             return desktop.evaluate("window.__webterm__.activeSession().term.rows")
         full_rows = rows()
+        desktop.locator('#status-help').click()
+        assert desktop.locator('#help-dialog').is_visible() and strip.is_hidden()
+        desktop.locator('#help-dialog').evaluate("el=>el.close()")
         toggle.click()
         strip.wait_for(state='visible')
         assert toggle.get_attribute('aria-expanded') == 'true'

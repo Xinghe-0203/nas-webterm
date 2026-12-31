@@ -111,7 +111,7 @@ export class TouchKeys {
     // Explicitly armed modifier + next physical key / simple soft keyboard insertion only.
     // Real modifier shortcuts (including copy), pasted text, and composition remain native.
     panes.addEventListener('keydown', e => {
-      if (!this.mods.size || e.target !== this.target?.textarea) return;
+      if (this.root.hidden || !this.mods.size || e.target !== this.target?.textarea) return;
       if (e.isComposing || e.keyCode === 229) return; // use cancellable beforeinput, or key strip
       if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || !e.cancelable) { this.reset(); return; }
       if (!this.send(e.key)) {
@@ -123,7 +123,7 @@ export class TouchKeys {
       e.stopImmediatePropagation();
     }, true);
     panes.addEventListener('beforeinput', e => {
-      if (!this.mods.size || e.target !== this.target?.textarea) return;
+      if (this.root.hidden || !this.mods.size || e.target !== this.target?.textarea) return;
       if (!e.isComposing && e.cancelable && e.inputType === 'insertText' && e.data && /^[ -~]$/.test(e.data)) {
         if (!this.send(e.data)) this.reset();
         e.preventDefault(); e.stopImmediatePropagation();
