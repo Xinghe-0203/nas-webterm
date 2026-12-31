@@ -116,11 +116,33 @@ grep -v '^TERMINAL_IDENTITY=' "$TRIM_PKGVAR/settings.env" | cmp "$lab/settings.b
 grep -qx 'persistent home fixture' "$TRIM_PKGHOME/keep.txt"
 api sessions | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == []'
 if [[ "$app" == nas-webterm-ai ]]; then
-    for f in ai.json ai-memory.md ai-history.json; do
+    # v1.3.8 intentionally changes the shipped prompt from root-only to the
+    # selected terminal account and persists the new read-only flag. Check the
+    # EXACT old/new factory prompt hashes and every other setting (including
+    # the actual API key) without logging secrets. History and memory remain
+    # byte-identical. Any other migration must be explicitly qualified.
+    python3 - "$lab/ai.json.before" "$TRIM_PKGVAR/ai.json" "$old_ver" "$new_ver" <<'PY_MIGRATE_AI'
+import hashlib, json, sys
+from pathlib import Path
+before = json.loads(Path(sys.argv[1]).read_bytes())
+after = json.loads(Path(sys.argv[2]).read_bytes())
+if sys.argv[3:] == ["1.3.7", "1.3.8"]:
+    digest = lambda prompt: hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    assert digest(before.pop("system_prompt")) == "9a1f791d9d93c273d89eefd2db2da29c9c1f9daf6304e14ac6eb851c9972b1cf", "unexpected old factory prompt"
+    assert digest(after.pop("system_prompt")) == "dea81e916ed6dfba493c3ead356dab97e56278164e953adfe3e87e55c93f452b", "unexpected new factory prompt"
+    assert "read_only" not in before and after.pop("read_only") is False, "new policy default"
+    assert after == before, "an unrelated persisted AI field changed"
+else:
+    assert after == before, "unexpected AI config migration"
+print("PASS: exact intentional factory-prompt/policy migration, all other AI settings including key preserved")
+PY_MIGRATE_AI
+    for f in ai-memory.md ai-history.json; do
         cmp "$lab/$f.before" "$TRIM_PKGVAR/$f"
+    done
+    for f in ai.json ai-memory.md ai-history.json; do
         [[ "$(stat -c %a "$TRIM_PKGVAR/$f")" == 600 ]]
     done
-    api ai/config | python3 -c 'import json,sys; c=json.load(sys.stdin)["data"]; assert c["model"]=="migration-test" and c["hasKey"] and not c["enabled"] and "apiKey" not in c'
+    api ai/config | python3 -c 'import json,sys; c=json.load(sys.stdin)["data"]; assert c["model"]=="migration-test" and c["hasKey"] and not c["enabled"] and not c.get("readOnly",False) and "apiKey" not in c'
     api ai/memory | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["text"].strip()=="回归验收"'
     api ai/history/upgrade-fixture | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["turns"][0]["assistant"]=="已保存"'
 fi

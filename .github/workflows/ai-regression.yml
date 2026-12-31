@@ -66,6 +66,15 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/touch-test-venv"
           "$RUNNER_TEMP/touch-test-venv/bin/pip" install --disable-pip-version-check playwright==1.62.0
           "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-workspace-ui.py
+          # Dedicated standard account on this disposable hosted runner only.
+          # The runner account belongs to sudo groups and ran standalone tmux checks.
+          # The real installer/PTY fixture must not share either its groups or socket.
+          test_user="nwt-ci-${GITHUB_RUN_ID: -8}-${GITHUB_RUN_ATTEMPT}"
+          if getent passwd "$test_user" >/dev/null; then
+            echo "Unexpected existing test account" >&2; exit 1
+          fi
+          sudo -n useradd --create-home --shell /bin/bash "$test_user"
+          trap 'sudo -n userdel --remove "$test_user"' EXIT
           # Test each edition with its own Rust feature set and production bundle.
           for edition in plain ai; do
             if [[ "$edition" = plain ]]; then
@@ -73,7 +82,7 @@ jobs:
             else
               cargo build --locked --manifest-path rust/Cargo.toml
             fi
-            sudo -n python3 tools/verify-terminal-account.py rust/target/debug/nas-webterm "$(id -un)" --edition "$edition" --tmux
+            sudo -n python3 tools/verify-terminal-account.py rust/target/debug/nas-webterm "$test_user" --edition "$edition" --tmux
             npm --prefix web run build -- --mode "$edition" --outDir "$RUNNER_TEMP/touch-ui-$edition"
             "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-browser-gateway-proof.py rust/target/debug/nas-webterm "$RUNNER_TEMP/touch-ui-$edition"
             WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-mobile-keys.py
