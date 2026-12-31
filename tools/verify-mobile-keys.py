@@ -110,6 +110,23 @@ def run(home, server, base):
                await new Promise(done=>t.write('\x1b[?1049l',done));
             }""")
         last_row_visible(); check_hints()
+        # The mobile default is on. Manual collapse releases space and disarms
+        # pending chords; opening again must not send any bytes by itself.
+        toggle = page.locator('#touch-keys-toggle')
+        strip = page.locator('#touch-keys')
+        assert toggle.get_attribute('aria-expanded') == 'true'
+        tap('Ctrl')
+        toggle.tap()
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
+        wait_js("document.querySelector('#app').style.getPropertyValue('--touch-keys-height') === '0px'")
+        assert b('Ctrl').get_attribute('aria-pressed') == 'false'
+        page.set_viewport_size({'width': 740, 'height': 300})
+        assert strip.is_hidden()
+        page.set_viewport_size({'width': 390, 'height': 740})
+        toggle.tap()
+        assert toggle.get_attribute('aria-expanded') == 'true'
+        last_row_visible()
+        assert f.read_bytes() == seen
         tap('Interrupt'); received(b'\x03')  # explicit interrupt, not copy
         tap('Escape'); received(b'\x1b')
         tap('Tab'); received(b'\t')
@@ -156,7 +173,47 @@ def run(home, server, base):
         assert b('Ctrl').get_attribute('aria-pressed') == 'false'
         last_row_visible()
         assert f.read_bytes() == seen
+        # A fresh desktop page starts with no keys even when its window is narrow.
+        # The same footer button can reveal the full desktop key strip and shrink/fit the PTY.
+        page.close()
+        desktop = browser.new_page(viewport={'width': 1280, 'height': 760})
+        desktop.goto(base)
+        eventually(lambda: desktop.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'desktop session online')
+        toggle = desktop.locator('#touch-keys-toggle')
+        strip = desktop.locator('#touch-keys')
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
+        def rows():
+            return desktop.evaluate("window.__webterm__.activeSession().term.rows")
+        full_rows = rows()
+        toggle.click()
+        strip.wait_for(state='visible')
+        assert toggle.get_attribute('aria-expanded') == 'true'
+        eventually(lambda: rows() < full_rows, 'desktop terminal resized to make room for bar')
+        desktop.locator('[data-touch-key="Ctrl"]').click()
+        toggle.click()
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
+        assert desktop.locator('[data-touch-key="Ctrl"]').get_attribute('aria-pressed') == 'false'
+        eventually(lambda: rows() == full_rows, 'desktop terminal reclaimed all rows')
+        desktop.set_viewport_size({'width': 390, 'height': 740})
+        assert strip.is_hidden() and toggle.is_visible()
+        toggle.focus(); desktop.keyboard.press('Enter')
+        strip.wait_for(state='visible')
+        assert toggle.get_attribute('aria-expanded') == 'true'
+        desktop.reload()
+        eventually(lambda: desktop.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'desktop session online')
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
+        # Closing all tabs disables the switch; reopening keeps the manual choice.
+        toggle.click()
+        strip.wait_for(state='visible')
+        for _ in range(desktop.locator('.tab .close').count()):
+            desktop.locator('.tab .close').first.click()
+        eventually(lambda: desktop.evaluate("window.__webterm__.tabCount === 0"), 'all tabs closed')
+        assert strip.is_hidden() and toggle.is_disabled()
+        desktop.locator('#empty-new').click()
+        eventually(lambda: desktop.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'new session online')
+        assert strip.is_visible() and toggle.get_attribute('aria-expanded') == 'true'
         browser.close()
+        print('PASS: desktop/mobile default, manual statusbar toggle, layout, rotation and reload')
         print('PASS: real touch taps and single-shot chords, mode-aware navigation, real SIGINT, focus, text/paste, tab reset and last-row layout; PTY bytes:', seen.hex())
 
 
