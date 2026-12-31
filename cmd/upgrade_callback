@@ -1,13 +1,16 @@
 #!/bin/bash
-# 升级完成：清理旧 socket、按用户选择迁移旧默认值，并尝试自动拉起应用
+# 升级完成：按用户选择迁移旧默认值，并自动拉起应用
 # （应用中心之后也会启动，重复启动是幂等的）。
 set -u
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
+umask 077
 
-PKG_DEST="${TRIM_APPDEST:-/var/apps/nas-webterm/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 SETTINGS="${PKG_VAR}/settings.env"
-mkdir -p "${PKG_VAR}" 2>/dev/null
-rm -f "${PKG_DEST}/app.sock" "${PKG_VAR}/webterm.pid" 2>/dev/null
+mkdir -p -- "${PKG_VAR}" || exit 1
+# 回调可能在启动后被重试。PID 归启动器管理，socket 的回收只由服务执行。
+action=start
 
 log_line() {
     local msg="$*"
@@ -29,14 +32,16 @@ if [ -e "${SETTINGS}" ] && [ "${#rules[@]}" -gt 0 ]; then
     [ -f "${SETTINGS}" ] || exit 1
     tmp="$(mktemp "${PKG_VAR}/.upgrade-settings.XXXXXX")" || exit 1
     trap 'rm -f -- "${tmp}"' EXIT
-    sed "${rules[@]}" "${SETTINGS}" > "${tmp}" &&
+    sed "${rules[@]}" "${SETTINGS}" > "${tmp}" || exit 1
+    if ! cmp -s -- "${tmp}" "${SETTINGS}"; then
         mv -fT -- "${tmp}" "${SETTINGS}" || exit 1
+        action=restart
+    fi
 fi
 
+if ! "${SCRIPT_DIR}/main" "${action}" >> "${PKG_VAR}/info.log" 2>&1; then
+    printf '升级后 Web 终端未能启动，请检查应用日志。\n' >&2
+    exit 1
+fi
 log_line "upgraded to ${TRIM_APPVER:-unknown}"
-
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ -x "${SCRIPT_DIR}/main" ]; then
-    "${SCRIPT_DIR}/main" start >> "${PKG_VAR}/info.log" 2>&1 || true
-fi
 exit 0

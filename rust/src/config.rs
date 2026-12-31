@@ -1,5 +1,6 @@
 //! 运行时配置：全部来自命令行参数，由 `cmd/main` 依据 fnOS 的 TRIM_* 变量注入。
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 // AI-ONLY-BEGIN ai-feature-const
@@ -41,8 +42,7 @@ pub struct Config {
     pub socket_gid: Option<u32>,
 
     /// 开发模式：监听 TCP 而不是 unix socket
-    pub dev_host: Option<String>,
-    pub dev_port: Option<u16>,
+    pub dev_addr: Option<SocketAddr>,
 
     /// 日志文件（追加写 + 自动轮转）
     pub log_file: Option<PathBuf>,
@@ -78,8 +78,7 @@ impl Default for Config {
             max_sessions: 32,
             socket_mode: 0o600,
             socket_gid: None,
-            dev_host: None,
-            dev_port: None,
+            dev_addr: None,
             log_file: None,
             log_max_bytes: 0,
             require_admin: true,
@@ -101,9 +100,8 @@ impl Config {
     ///
     /// 取值 = 应用名 + socket 路径（开发模式用监听地址），同一个安装每次启动都一致。
     pub fn instance_tag(&self) -> String {
-        if let Some(port) = self.dev_port {
-            let host = self.dev_host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-            return format!("{}|dev:{}:{}", self.app_name, host, port);
+        if let Some(addr) = self.dev_addr {
+            return format!("{}|dev:{}", self.app_name, addr);
         }
         format!("{}|{}", self.app_name, self.socket.display())
     }
@@ -111,6 +109,7 @@ impl Config {
     /// 解析命令行参数。未知参数一律报错，避免拼写错误被静默忽略。
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut cfg = Config::default();
+        let (mut dev_host, mut dev_port) = (None, None);
         let mut i = 0;
         while i < args.len() {
             let key = args[i].as_str();
@@ -152,9 +151,9 @@ impl Config {
                             .map_err(|_| "--socket-gid 需要数字".to_string())?,
                     );
                 }
-                "--host" => cfg.dev_host = Some(value()?),
+                "--host" => dev_host = Some(value()?),
                 "--port" => {
-                    cfg.dev_port = Some(
+                    dev_port = Some(
                         value()?
                             .parse()
                             .map_err(|_| "--port 需要数字".to_string())?,
@@ -181,6 +180,30 @@ impl Config {
             }
             i += 1;
         }
+        if cfg.socket_mode & !0o770 != 0 {
+            return Err("--socket-mode 不允许特殊权限或向其他用户开放；建议 600 或 660".into());
+        }
+        if cfg.socket_gid == Some(u32::MAX) {
+            return Err("--socket-gid 不能使用保留值".into());
+        }
+        // 先解析模式再构建服务：无效 TCP 参数绝不能退回生产 Unix socket。
+        cfg.dev_addr = match (dev_host, dev_port) {
+            (None, None) => None,
+            (Some(_), None) => return Err("--host 必须与 --port 一起指定".into()),
+            (host, Some(port)) => {
+                let host = host.as_deref().unwrap_or("127.0.0.1");
+                let ip = if host.eq_ignore_ascii_case("localhost") {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host)
+                        .parse::<IpAddr>().map_err(|_| "--host 需要回环 IP 或 localhost".to_string())?
+                };
+                if !ip.is_loopback() || port == 0 {
+                    return Err("开发服务仅支持回环地址和非零端口".into());
+                }
+                Some(SocketAddr::new(ip, port))
+            }
+        };
         // 归一化：去掉末尾斜杠，便于做前缀剥离
         while cfg.gateway_prefix.len() > 1 && cfg.gateway_prefix.ends_with('/') {
             cfg.gateway_prefix.pop();
@@ -216,7 +239,7 @@ pub fn usage() -> &'static str {
      --max-sessions <n>         最大并发会话数\n\
      --socket-mode <oct>        socket 权限（八进制，默认 600）\n\
      --socket-gid <gid>         socket 属组\n\
-     --host <h> --port <p>      开发模式：监听 TCP\n\
+     --host <h> --port <p>      开发模式：仅监听本机回环 TCP\n\
      --log-file <path>          日志文件（追加写，超限自动轮转）\n\
      --log-max-bytes <n>        日志轮转阈值（字节，默认 8MB）\n\
      --require-admin <bool>     是否要求管理员身份（默认 true）\n\
@@ -224,4 +247,40 @@ pub fn usage() -> &'static str {
      --ai-config <path>         AI 助手配置文件（JSON，含 API Key）\n\
      // AI-ONLY-END ai-config-help
 "
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cfg(args: &[&str]) -> Result<Config, String> {
+        Config::parse(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn dev_mode_rejects_invalid_tcp_options_instead_of_falling_back_to_socket() {
+        for args in [&["--host", "localhost"][..], &["--host", "not-an-ip", "--port", "8080"],
+                     &["--host", "0.0.0.0", "--port", "8080"], &["--port", "0"]] {
+            assert!(cfg(args).is_err());
+        }
+        assert!(cfg(&[]).unwrap().dev_addr.is_none());
+    }
+    #[test]
+    fn gateway_socket_permissions_preserve_private_and_group_access() {
+        for mode in ["600", "660"] {
+            assert!(cfg(&["--socket-mode", mode]).is_ok());
+        }
+        for mode in ["666", "777", "4600"] {
+            assert!(cfg(&["--socket-mode", mode]).is_err());
+        }
+        assert!(cfg(&["--socket-gid", "4294967295"]).is_err());
+    }
+    #[test]
+    fn dev_mode_normalizes_loopback_addresses_and_instance_tags() {
+        for (host, want) in [("localhost", "127.0.0.1:8080"), ("127.0.0.1", "127.0.0.1:8080"),
+                             ("::1", "[::1]:8080"), ("[::1]", "[::1]:8080")] {
+            let cfg = cfg(&["--port", "8080", "--host", host]).unwrap();
+            assert_eq!(cfg.dev_addr.unwrap().to_string(), want);
+            assert_eq!(cfg.instance_tag(), format!("nas-webterm|dev:{want}"));
+        }
+    }
 }

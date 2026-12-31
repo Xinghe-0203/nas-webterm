@@ -30,10 +30,6 @@ const REPLAY_TRIM_SLACK: usize = 64 * 1024;
 /// 回放缓冲区硬上限。处于备用屏幕时，为了保住「进入备用屏幕」那个起点，
 /// 允许在软上限之上继续保留，直到硬上限。
 const REPLAY_HARD_CAP: usize = 4 * 1024 * 1024;
-/// 进入备用屏幕（全屏 TUI）的序列
-const ALT_ENTER: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
-/// 离开备用屏幕的序列
-const ALT_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
 /// 限制每个客户端等候发送的字节数和帧数。允许短时间出现很多小块，
 /// 不会仅因 PTY 把几十 KiB 拆成几百帧就误断开正常客户端。
 const CLIENT_QUEUE: usize = 4096;
@@ -61,14 +57,111 @@ pub const MAX_COLS: u16 = 1000;
 pub const MAX_ROWS: u16 = 1000;
 /// 输入队列容量
 const INPUT_QUEUE: usize = 1024;
-/// 备用屏幕序列的最大长度（`ESC[?1049h` = 8 字节）。
-/// 跨读块边界时要把上一块尾部这么多字节带过来拼接。
-const MAX_ALT_SEQ_LEN: usize = 8;
+/// Shared by all clients of one PTY; count both queued bytes and the active write.
+const INPUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+struct QueuedInput {
+    data: Vec<u8>,
+    _budget: OwnedSemaphorePermit,
+}
+
+struct InputSlot<'a> {
+    slot: mpsc::Permit<'a, QueuedInput>,
+    budget: OwnedSemaphorePermit,
+}
+
+impl InputSlot<'_> {
+    fn send(self, data: Vec<u8>) {
+        debug_assert!(data.len() <= self.budget.num_permits());
+        self.slot.send(QueuedInput { data, _budget: self.budget });
+    }
+}
+
+/// Frame count bounds tiny keyboard events; byte budget bounds large pastes.
+/// Acquiring either permit is cancellation-safe and shares a single deadline.
+struct InputQueue {
+    tx: mpsc::Sender<QueuedInput>,
+    bytes: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl InputQueue {
+    fn new(frames: usize, capacity: usize) -> (Self, mpsc::Receiver<QueuedInput>) {
+        let (tx, rx) = mpsc::channel(frames);
+        (Self { tx, bytes: Arc::new(Semaphore::new(capacity)), capacity }, rx)
+    }
+
+    async fn reserve(&self, len: usize) -> Result<InputSlot<'_>, String> {
+        if len > self.capacity {
+            return Err("单次输入过大，请分段粘贴".into());
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let budget = self.bytes.clone().acquire_many_owned(len as u32).await
+                .map_err(|_| "会话已结束".to_string())?;
+            let slot = self.tx.reserve().await.map_err(|_| "会话已结束".to_string())?;
+            Ok(InputSlot { slot, budget })
+        }).await.map_err(|_| "终端输入阻塞：程序没有在读取输入".to_string())?
+    }
+}
+
 /// 会话数超限错误的固定前缀。
 ///
 /// HTTP 层靠它区分「容量满」和其它错误：容量满要给 429 + 明确文案，
 /// 前端据此停止重连（否则会无限指数重试，终端永远 offline）。
 pub const LIMIT_ERR_PREFIX: &str = "会话数已达上限";
+
+/// 记录备用屏入口在整个 PTY 输出中的绝对偏移；裁剪回放不需要重写入口。
+/// 复用已有的有界 VT 解析器，支持成组的 DECSET/DECRST、跨块 CSI 和 RIS。
+#[derive(Default)]
+struct AltScreenTracker {
+    parser: vte::Parser<16>,
+    modes: AltModes,
+}
+
+#[derive(Default)]
+struct AltModes {
+    escape_at: u64,
+    entered_at: Option<u64>,
+}
+
+impl AltScreenTracker {
+    fn feed(&mut self, mut data: &[u8], mut offset: u64) {
+        // Split only at ESC, not every byte. This gives the VT callback a precise
+        // sequence start without allocating or repeatedly rescanning the same tail.
+        while !data.is_empty() {
+            let from = usize::from(data[0] == 0x1b);
+            if from == 1 {
+                self.modes.escape_at = offset;
+            }
+            let end = data[from..].iter().position(|b| *b == 0x1b)
+                .map_or(data.len(), |i| i + from);
+            self.parser.advance(&mut self.modes, &data[..end]);
+            offset += end as u64;
+            data = &data[end..];
+        }
+    }
+}
+
+impl vte::Perform for AltModes {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore || intermediates != b"?" || !matches!(action, 'h' | 'l') {
+            return;
+        }
+        if params.iter().any(|p| matches!(p.first(), Some(47 | 1047 | 1049))) {
+            if action == 'h' {
+                self.entered_at.get_or_insert(self.escape_at);
+            } else {
+                self.entered_at = None;
+            }
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() && byte == b'c' {
+            self.entered_at = None; // RIS resets the terminal to the primary buffer.
+        }
+    }
+}
 
 /// 终端查询应答的等待窗口。
 ///
@@ -592,7 +685,7 @@ pub struct Session {
     #[cfg(feature = "ai")]
     input_state: Mutex<AgentInputState>,
     // AI-ONLY-END agent-input-state-field
-    input_tx: mpsc::Sender<Vec<u8>>,
+    input_tx: InputQueue,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     size: Mutex<PtySize>,
     /// 每个客户端一条队列，队列里放的是**已经打包好的完整帧**（含类型字节），
@@ -603,12 +696,7 @@ pub struct Session {
     // Acquired only with the replay mutex already held: snapshot and checkpoint are atomic.
     replay_mouse: Mutex<ReplayMouse>,
     exit: Mutex<Option<ExitInfo>>,
-    /// 当前是否处于备用屏幕（全屏 TUI 会切到备用屏幕）
-    alt_screen: AtomicBool,
-    /// 最近一次进入备用屏幕的位置（回放缓冲区内的下标）
-    alt_enter_idx: AtomicUsize,
-    /// 上一次读块尾部残留的字节（用于跨块识别转义序列）
-    alt_tail: Mutex<Vec<u8>>,
+    alt: Mutex<AltScreenTracker>,
     alive: AtomicBool,
     /// 顶层 shell 已回收，正在排空 PTY；期间拒绝写入，不关闭仍在排队的输出。
     draining: AtomicBool,
@@ -718,7 +806,7 @@ impl Session {
         let pid = child.process_id();
         let killer = child.clone_killer();
 
-        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+        let (input_tx, mut input_rx) = InputQueue::new(INPUT_QUEUE, INPUT_QUEUE_BYTES);
         // 读线程要用的 master fd：poll 用它等待「有数据可读」。
         // 注：reader 自己持有一份 dup，所以即使这里拿不到 fd 也不影响读取。
         let master_fd = pair.master.as_raw_fd().unwrap_or(-1);
@@ -741,9 +829,7 @@ impl Session {
             replay: Mutex::new(Vec::new()),
             replay_mouse: Mutex::new(ReplayMouse::default()),
             exit: Mutex::new(None),
-            alt_screen: AtomicBool::new(false),
-            alt_enter_idx: AtomicUsize::new(usize::MAX),
-            alt_tail: Mutex::new(Vec::new()),
+            alt: Mutex::new(AltScreenTracker::default()),
             alive: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
@@ -762,7 +848,7 @@ impl Session {
         // 写入线程：把输入队列的字节真正写进 PTY。
         tokio::task::spawn_blocking(move || {
             while let Some(data) = input_rx.blocking_recv() {
-                if writer.write_all(&data).is_err() {
+                if writer.write_all(&data.data).is_err() {
                     // 关闭输入队列，但只有 wait() 才能发布 shell 的真实退出码。
                     crate::log_debug!("会话的 PTY 写入端已关闭");
                     break;
@@ -847,7 +933,7 @@ impl Session {
                 match weak.upgrade() {
                     Some(s) => {
                         s.first_output.store(true, Ordering::Relaxed);
-                        s.push_output(Arc::new(buf[..n].to_vec()));
+                        s.push_output(&buf[..n]);
                     }
                     None => break,
                 }
@@ -894,8 +980,8 @@ impl Session {
     }
 
     /// 输出分发给所有客户端，并写入回放缓冲区。
-    fn push_output(self: &Arc<Self>, data: Arc<Vec<u8>>) {
-        self.track_terminal_queries(&data);
+    fn push_output(&self, data: &[u8]) {
+        self.track_terminal_queries(data);
         // 注册客户端和发布输出使用同一交接边界。否则 attach 可能既在回放快照
         // 中看到这一块，又在自己的实时队列中收到它，重复 CSI 或文本。
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -905,17 +991,25 @@ impl Session {
         }
         {
             let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-            replay.extend_from_slice(&data);
+            let chunk_start = self.total_out.load(Ordering::Relaxed);
+            let retained_start = chunk_start - replay.len() as u64;
+            let entered_at = {
+                let mut alt = self.alt.lock().unwrap_or_else(|e| e.into_inner());
+                alt.feed(data, chunk_start);
+                alt.modes.entered_at
+            };
+            replay.extend_from_slice(data);
             // 只在超过「软上限 + 滞后量」时裁剪一次，并裁回软上限附近。
             // 旧实现每读一块（16KB）就 drain 一次 16KB，等于每次都 memmove
             // 整个 1MB 缓冲区；大文件 cat / 编译输出时白烧几十倍 CPU。
             if replay.len() > REPLAY_CAP + REPLAY_TRIM_SLACK {
                 let excess = replay.len() - REPLAY_CAP;
-                let alt_idx = self.alt_enter_idx.load(Ordering::Relaxed);
                 // 裁掉就会丢掉「进入备用屏幕」那个起点：客户端就进不了备用屏幕，
                 // TUI 的重绘会画到主屏上，画面就乱了。
                 // 所以在硬上限之前先不裁，保留完整的一次 TUI 会话。
-                let alt_would_be_cut = alt_idx != usize::MAX && alt_idx < excess;
+                let alt_would_be_cut = entered_at.is_some_and(|at| {
+                    (retained_start..retained_start + excess as u64).contains(&at)
+                });
                 if !(alt_would_be_cut && replay.len() < REPLAY_HARD_CAP) {
                     // 裁剪点必须落在转义序列边界上，否则客户端会把半条序列
                     // 当成普通文本打印出来（README §7 承诺按序列边界裁剪）。
@@ -937,12 +1031,8 @@ impl Session {
                     .min(max_cut);
                     self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).discard(&replay[..cut]);
                     replay.drain(..cut);
-                    let idx = self.alt_enter_idx.load(Ordering::Relaxed);
-                    let new_idx = rebase_alt_entry(idx, cut);
-                    self.alt_enter_idx.store(new_idx, Ordering::Relaxed);
                 }
             }
-            let start = replay.len().saturating_sub(data.len());
             // 记录累计输出量：AI agent 用它给「命令执行前后的输出」打边界
             self.total_out
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -952,10 +1042,12 @@ impl Session {
                     .saturating_sub(replay.len() as u64),
                 Ordering::Relaxed,
             );
-            // 备用屏元数据与对应字节一起进入快照，裁剪不能插在二者之间。
-            self.detect_alt_screen(&data, start);
         }
-        let frame = Bytes::from(proto::frame(proto::S_OUTPUT, &data));
+        // An unattached background job only needs replay, not an unused network frame.
+        if clients.is_empty() {
+            return;
+        }
+        let frame = Bytes::from(proto::frame(proto::S_OUTPUT, data));
         // 队列满说明客户端消费不过来，直接断开让它重连并回放，避免拖慢其它标签页。
         let before = clients.len();
         clients.retain(|client| client.try_send(&frame));
@@ -967,74 +1059,6 @@ impl Session {
                 dropped
             );
         }
-    }
-
-    /// 扫描输出，跟踪是否进入了/离开了备用屏幕。
-    ///
-    /// 全屏 TUI 程序会切到备用屏幕并持续重绘。
-    /// 这些重绘字节如果原样回放，轻则画面错乱，重则被回放上限截断在
-    /// 转义序列中间，把终端状态彻底搞坏。所以必须知道当前处于哪种模式。
-    ///
-    /// **跨块处理**：`ESC[?1049h` 有 8 字节，PTY 一次读出来的块边界完全可能
-    /// 把它劈成两半。只在单块里扫会漏判备用屏幕状态，重连后 TUI 画面就乱/空白。
-    /// 所以这里把上一块尾部（最多 `MAX_ALT_SEQ_LEN - 1` 字节）带过来一起扫。
-    fn detect_alt_screen(&self, chunk: &[u8], base: usize) {
-        let tail = {
-            let mut t = self.alt_tail.lock().unwrap_or_else(|e| e.into_inner());
-            if t.is_empty() && !chunk.contains(&0x1b) {
-                // 快路径：整块输出里没有任何 ESC，不可能出现备用屏幕序列。
-                // 避免给每一块普通输出都额外分配 + 拷贝一次缓冲区。
-                return;
-            }
-            std::mem::take(&mut *t)
-        };
-        let tail_len = tail.len();
-        let mut buf: Vec<u8> = Vec::with_capacity(tail_len + chunk.len());
-        buf.extend_from_slice(&tail);
-        buf.extend_from_slice(chunk);
-
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            let mut hit: Option<(usize, usize, bool)> = None; // (位置, 长度, 是否进入)
-            for (seqs, entering) in [(ALT_ENTER, true), (ALT_LEAVE, false)] {
-                for seq in seqs {
-                    if let Some(i) = find_bytes(&buf[pos..], seq) {
-                        let at = pos + i;
-                        if hit.map_or(true, |(b, _, _)| at < b) {
-                            hit = Some((at, seq.len(), entering));
-                        }
-                    }
-                }
-            }
-            let Some((at, len, entering)) = hit else { break };
-            pos = at + len;
-            // 尾巴可能包含已经处理过的完整短序列（如 DEC 47），不要再扫一遍。
-            if pos <= tail_len {
-                continue;
-            }
-            if entering {
-                if self.alt_screen.swap(true, Ordering::Relaxed) {
-                    // 同一备用屏幕里重复启用模式不会建立新屏幕。保留首次入口；
-                    // 若首次入口已经丢失，也不能用后来的重复序列冒充它。
-                    continue;
-                }
-                // at 可能落在上一块残留的尾巴里，换算回回放缓冲区的绝对下标
-                let abs = if at >= tail_len {
-                    base + (at - tail_len)
-                } else {
-                    base.checked_sub(tail_len - at).unwrap_or(usize::MAX)
-                };
-                self.alt_enter_idx.store(abs, Ordering::Relaxed);
-            } else {
-                self.alt_screen.store(false, Ordering::Relaxed);
-                self.alt_enter_idx.store(usize::MAX, Ordering::Relaxed);
-            }
-        }
-
-        // 留住尾巴，下一块接着用
-        let keep = buf.len().min(MAX_ALT_SEQ_LEN - 1);
-        let mut t = self.alt_tail.lock().unwrap_or_else(|e| e.into_inner());
-        *t = buf[buf.len() - keep..].to_vec();
     }
 
     /// 子进程退出：记录退出码并通知客户端。
@@ -1050,6 +1074,7 @@ impl Session {
         }
         self.alive.store(false, Ordering::Relaxed);
         self.shutdown.store(true, Ordering::Relaxed);
+        self.input_tx.bytes.close();
 
         for ClientOutput { output, exited, .. } in clients.drain(..) {
             let _ = exited.send(info.clone());
@@ -1068,8 +1093,9 @@ impl Session {
         let (replay, alt_screen, need_alt_enter) = {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let buf = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-            let alt_screen = self.alt_screen.load(Ordering::Relaxed);
-            let has_entry = self.alt_enter_idx.load(Ordering::Relaxed) != usize::MAX;
+            let entered_at = self.alt.lock().unwrap_or_else(|e| e.into_inner()).modes.entered_at;
+            let alt_screen = entered_at.is_some();
+            let has_entry = entered_at.is_some_and(|at| at >= self.replay_dropped.load(Ordering::Relaxed));
             // 活会话的末尾可能是一个拆开的 UTF-8 字符或 ANSI 序列。
             // 下一片通过实时队列送给同一个解析器，必须保留它的前半片。
             let start = buf.iter().take_while(|b| (**b & 0xc0) == 0x80).count();
@@ -1131,7 +1157,7 @@ impl Session {
         if !self.accepts_input() {
             return Err("会话已结束".to_string());
         }
-        let slot = self.input_slot().await?;
+        let slot = self.input_slot(data.len()).await?;
         // AI-ONLY-BEGIN record-manual-input
         #[cfg(feature = "ai")]
         let mut state = self.input_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1142,12 +1168,9 @@ impl Session {
         Ok(())
     }
 
-    async fn input_slot(&self) -> Result<mpsc::Permit<'_, Vec<u8>>, String> {
-        match tokio::time::timeout(Duration::from_secs(2), self.input_tx.reserve()).await {
-            Ok(Ok(slot)) => Ok(slot),
-            Ok(Err(_)) => Err("会话已结束".into()),
-            Err(_) => Err("终端输入阻塞：程序没有在读取输入".into()),
-        }
+    async fn input_slot(&self, len: usize) -> Result<InputSlot<'_>, String> {
+        let slot = self.input_tx.reserve(len).await?;
+        if self.accepts_input() { Ok(slot) } else { Err("会话已结束".into()) }
     }
 
     // AI-ONLY-BEGIN agent-input-state-methods
@@ -1168,7 +1191,7 @@ impl Session {
     #[cfg(feature = "ai")]
     pub async fn write_agent_input(&self, data: Vec<u8>, expected: u64, require_shell: bool)
         -> Result<AgentInputState, String> {
-        let slot = self.input_slot().await?;
+        let slot = self.input_slot(data.len()).await?;
         let mut state = self.input_state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.accepts_input() || state.generation != expected
             || (require_shell && (state.partial || !self.top_shell_foreground())) {
@@ -1298,6 +1321,9 @@ impl Session {
             return Ok(());
         }
 
+        // A slow paste may hold the queue for a while. Check the query owner and
+        // expiry only *after* capacity is available, immediately before delivery.
+        let slot = self.input_slot(data.len()).await?;
         let current = self.foreground_identity();
         let now = Instant::now();
         let mut allowed = Vec::new();
@@ -1336,9 +1362,7 @@ impl Session {
         if allowed.is_empty() {
             return Ok(());
         }
-        // Terminal protocol replies are not user keystrokes/edits. Owner matching
-        // above already discarded unsolicited or stale replies.
-        let slot = self.input_slot().await?;
+        // Terminal protocol replies are not user keystrokes/edits.
         slot.send(allowed);
         Ok(())
     }
@@ -1399,6 +1423,7 @@ impl Session {
         self.alive.store(false, Ordering::Relaxed);
         // 先置 shutdown：读线程在 poll 超时后会自己退出（即使还有进程占着 slave）
         self.shutdown.store(true, Ordering::Relaxed);
+        self.input_tx.bytes.close();
 
         if let Some(pid) = self.pid {
             // 1) 先拿到整棵树的 pid 列表（扫描期间 shell 可能还在 fork，
@@ -1450,9 +1475,6 @@ impl Session {
         replay.drain(..cut);
         // 只在无人连接的回收路径缩容量，给随后的后台输出留一点空间，避免热路径反复分配。
         replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
-        let idx = self.alt_enter_idx.load(Ordering::Relaxed);
-        let new_idx = rebase_alt_entry(idx, cut);
-        self.alt_enter_idx.store(new_idx, Ordering::Relaxed);
         let total = self.total_out.load(Ordering::Relaxed);
         self.replay_dropped
             .store(total.saturating_sub(replay.len() as u64), Ordering::Relaxed);
@@ -1646,6 +1668,7 @@ impl Session {
 
     pub fn info(&self) -> SessionInfo {
         let (cols, rows) = self.size();
+        let alt_screen = self.alt.lock().unwrap_or_else(|e| e.into_inner()).modes.entered_at.is_some();
         SessionInfo {
             id: self.id.clone(),
             shell: self.shell.clone(),
@@ -1655,7 +1678,7 @@ impl Session {
             rows,
             clients: self.client_count(),
             alive: self.is_alive(),
-            alt_screen: self.alt_screen.load(Ordering::Relaxed),
+            alt_screen,
             created: self.created.elapsed().as_secs(),
             replay_bytes: self.replay_len(),
         }
@@ -2184,19 +2207,12 @@ fn parse_signal_from_debug(dbg: &str) -> Option<i32> {
 }
 
 /// 在字节串中查找子串，返回起始下标。
+#[cfg(feature = "ai")]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-/// 入口已被裁掉时，用哨兵值提示客户端补入备用屏，而不是误认它位于 0。
-fn rebase_alt_entry(index: usize, cut: usize) -> usize {
-    if index == usize::MAX {
-        return index;
-    }
-    index.checked_sub(cut).unwrap_or(usize::MAX)
 }
 
 /// 把回放内容裁到「安全边界」再交给客户端。
@@ -2794,7 +2810,7 @@ mod tests {
             std::thread::spawn(move || {
                 start.wait();
                 for i in 0..96 {
-                    session.push_output(Arc::new(format!("replay-fixture-{i:03}\n").into_bytes()));
+                    session.push_output(format!("replay-fixture-{i:03}\n").as_bytes());
                     std::thread::yield_now();
                 }
             })
@@ -2839,10 +2855,10 @@ mod tests {
             (&b"\x1b[31"[..], &b"m"[..]),
             (&b"\xe4\xb8"[..], &b"\xad"[..]),
         ] {
-            session.push_output(Arc::new(head.to_vec()));
+            session.push_output(head);
             let mut snapshot = session.attach();
             let has_head = snapshot.replay.ends_with(head);
-            session.push_output(Arc::new(tail.to_vec()));
+            session.push_output(tail);
             let frame = snapshot.rx.try_recv().unwrap();
             session.detach(snapshot.cid);
             if !has_head || proto::split(&frame.data) != Some((proto::S_OUTPUT, tail)) {
@@ -2862,18 +2878,17 @@ mod tests {
         };
         let session = Session::spawn(&cfg, format!("s-test-alt-{}", std::process::id()), 80, 24, None)
             .unwrap();
-        let push = |bytes: &[u8]| session.push_output(Arc::new(bytes.to_vec()));
+        let push = |bytes: &[u8]| session.push_output(bytes);
         // DEC 1047 enters the same alternate buffer. Split the first mode across PTY reads.
         push(b"\x1b[?10");
         push(b"47h");
         push(b"old alternate screen\r\n\x1b[?47h");
-        assert!(session.alt_screen.load(Ordering::Relaxed));
-        assert_eq!(session.alt_enter_idx.load(Ordering::Relaxed), 0);
+        assert_eq!(session.alt.lock().unwrap().modes.entered_at, Some(0));
 
         session.trim_replay(8);
         // The repeat sequence is still present, but its preceding screen history is not.
-        assert!(session.alt_screen.load(Ordering::Relaxed));
-        assert_eq!(session.alt_enter_idx.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(session.alt.lock().unwrap().modes.entered_at, Some(0));
+        assert!(session.replay_dropped.load(Ordering::Relaxed) > 0);
         push(b"new alternate text");
         let attached = session.attach();
         assert!(attached.alt_screen && attached.need_alt_enter);
@@ -2895,7 +2910,7 @@ mod tests {
         let cfg = Config { shell: "/bin/cat".into(), cwd: "/tmp".into(), ..Config::default() };
         let session = Session::spawn(&cfg, format!("s-test-wheel-{}", std::process::id()), 80, 24, None).unwrap();
         let _cleanup = Cleanup(session.clone());
-        let push = |data: &[u8]| session.push_output(Arc::new(data.to_vec()));
+        let push = |data: &[u8]| session.push_output(data);
         push(b"\x1b[?1000;1006h");
         // No per-read 1 MiB memmove: after crossing cap+slack, return to cap,
         // then retain the next PTY chunk without moving the truncation boundary.
@@ -2969,7 +2984,7 @@ mod tests {
         .unwrap();
         let mut client = session.attach();
         for _ in 0..CLIENT_QUEUE {
-            session.push_output(Arc::new(b"fixture\n".to_vec()));
+            session.push_output(b"fixture\n");
         }
         session.on_child_exit(ExitInfo {
             code: 23,
@@ -3015,16 +3030,16 @@ mod tests {
         .unwrap();
         let mut client = session.attach();
         // 包头加 1 字节，正好填满每个客户端的字节预算。
-        let chunk = Arc::new(vec![b'a'; READ_BUF - 1]);
+        let chunk = vec![b'a'; READ_BUF - 1];
         for _ in 0..(CLIENT_QUEUE_BYTES / READ_BUF) {
-            session.push_output(chunk.clone());
+            session.push_output(&chunk);
         }
         let sending = client
             .rx
             .try_recv()
             .expect("full-budget queue must stay attached");
         assert_eq!(session.client_count(), 1);
-        session.push_output(Arc::new(b"over budget".to_vec()));
+        session.push_output(b"over budget");
         assert_eq!(session.client_count(), 0);
         assert!(matches!(
             client.exited.try_recv(),
@@ -3034,12 +3049,44 @@ mod tests {
         session.kill();
     }
 
+    #[tokio::test]
+    async fn input_budget_covers_writer_queue_and_cancelled_reservations() {
+        let (input, mut receiver) = InputQueue::new(2, 8);
+        assert!(input.reserve(9).await.is_err());
+        input.reserve(8).await.unwrap().send(vec![1; 8]);
+        let writing = receiver.recv().await.unwrap();
+        // Dequeuing isn't completion; a blocked write must still hold its permits.
+        assert_eq!(input.bytes.available_permits(), 0);
+        assert!(tokio::time::timeout(Duration::from_millis(10), input.reserve(1)).await.is_err());
+        drop(writing);
+        let reserved = input.reserve(8).await.unwrap();
+        drop(reserved); // e.g. stale manual input generation on the AI path
+        assert_eq!(input.bytes.available_permits(), 8);
+
+        input.reserve(1).await.unwrap().send(vec![0]);
+        input.reserve(1).await.unwrap().send(vec![0]);
+        // A small write waiting on *frame* capacity must give its bytes back on cancellation.
+        assert!(tokio::time::timeout(Duration::from_millis(10), input.reserve(5)).await.is_err());
+        assert_eq!(input.bytes.available_permits(), 6);
+        drop(receiver);
+        assert_eq!(input.bytes.available_permits(), 8);
+        assert!(input.reserve(8).await.is_err());
+        assert_eq!(input.bytes.available_permits(), 8);
+    }
+
     #[test]
-    fn alternate_screen_entry_is_absent_after_pruning() {
-        assert_eq!(rebase_alt_entry(10, 5), 5);
-        assert_eq!(rebase_alt_entry(10, 10), 0);
-        assert_eq!(rebase_alt_entry(10, 11), usize::MAX);
-        assert_eq!(rebase_alt_entry(usize::MAX, 11), usize::MAX);
+    fn alternate_tracker_follows_grouped_modes_and_ris_across_every_split() {
+        let start = b"abc\x1b[?25;1049hcontent\x1b[?1047h";
+        for split in 0..=start.len() {
+            let mut tracker = AltScreenTracker::default();
+            tracker.feed(&start[..split], 500);
+            tracker.feed(&start[split..], 500 + split as u64);
+            assert_eq!(tracker.modes.entered_at, Some(503), "split {split}");
+            tracker.feed(b"\x1b[?1006;47l", 500 + start.len() as u64);
+            assert_eq!(tracker.modes.entered_at, None);
+            tracker.feed(b"\x1b[?1047h\x1bc", 600);
+            assert_eq!(tracker.modes.entered_at, None);
+        }
     }
 
     #[test]

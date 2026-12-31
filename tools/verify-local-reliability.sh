@@ -90,6 +90,8 @@ case_run() { reset_sessions; "$@"; }
 
 # Tabs, normal/alternate wheel routing and a fresh PTY after TAB close.
 case_run timeout 100s node tools/verify-tabs.mjs --url "$base/"
+case_run timeout 90s node tools/verify-sessions.mjs --url "$base/" --screenshot "$LAB"
+case_run timeout 100s node tools/verify-terminal-lifecycle.mjs "$base/"
 # Verify both browser shortcuts and the explicit clipboard fallback.
 case_run timeout 90s node tools/verify-shortcuts.mjs --url "$base/"
 case_run timeout 90s node tools/verify-shortcuts.mjs --url "$base/" --without-clipboard-api 1
@@ -102,7 +104,9 @@ case_run timeout 55s node tools/verify-websocket-heartbeat.mjs "$base/"
 case_run timeout 35s node tools/verify-agent-wait.mjs --url "$base/"
 timeout 100s python3 tools/verify-agent-protocol.py "$BIN"
 
-web/node_modules/.bin/esbuild web/tests/agent-transport.test.ts \
-    --bundle --platform=node --format=esm --outfile="$LAB/agent-transport.test.mjs"
-node --test "$LAB/agent-transport.test.mjs"
+for test in agent-transport markdown-stream; do
+    web/node_modules/.bin/esbuild "web/tests/$test.test.ts" \
+        --bundle --platform=node --format=esm --outfile="$LAB/$test.test.mjs"
+    node --test "$LAB/$test.test.mjs"
+done
 case_run timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai

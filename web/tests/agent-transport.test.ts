@@ -17,7 +17,7 @@ function wire(fn: (record: Request, init?: RequestInit) => Promise<Response>) {
   Object.defineProperty(globalThis, 'window', { configurable: true, value: globalThis });
   globalThis.fetch = async (input, init) => fn({
     path: new URL(String(input)).pathname,
-    payload: JSON.parse(String(init?.body)),
+    payload: init?.body ? JSON.parse(String(init.body)) : {},
   }, init);
   return () => {
     globalThis.fetch = oldFetch;
@@ -217,4 +217,37 @@ test('missing sequence numbers resume without applying later output or moving th
     await new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel}).run('test');
     assert.deepEqual(seen,['a','b','c']); assert.equal(calls[1].payload.afterSeq,1);
   }finally{restore();}
+});
+
+// An initial configuration read can be slower than starting a task through a
+// newly opened settings dialog. Restoring startup history must not reset its UI.
+test('late startup history recovery cannot replace an active task panel', async () => {
+  const calls: Request[] = [];
+  let historyDraws = 0;
+  const panel = new Proxy(fakePanel(), { get(obj, key) {
+    if (key === 'renderConversation') return () => { historyDraws++; };
+    return Reflect.get(obj, key);
+  }});
+  let body!: ReadableStreamDefaultController<Uint8Array>;
+  let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  const conv = { id:'fixture-conv', title:'fixture', turns:[], createdAt:0, updatedAt:0 };
+  const restore = wire(async req => {
+    calls.push(req);
+    if(req.path.includes('/history/')) return Response.json({ok:true,data:conv});
+    return new Response(new ReadableStream({start(c){body=c;ready();}}),
+      {headers:{'Content-Type':'text/event-stream','x-run-id':'r'}});
+  });
+  try {
+    const runner = new AgentRunner({base:'http://127.0.0.1/',getSid:()=>'s',panel});
+    runner.openConversation(conv);
+    const run=runner.run('test');
+    await started;
+    await runner.restoreLast();
+    assert.equal(calls.length,1);
+    assert.equal(historyDraws,1);
+    body.enqueue(new TextEncoder().encode(done));
+    body.close();
+    await run;
+  } finally {restore();}
 });

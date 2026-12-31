@@ -51,16 +51,16 @@ else
     no "指向本应用时正常执行" "返回 ${rc}: ${out}"
 fi
 
-# 2) 指向本应用的变体（nas-webterm-ai）→ 允许
+# 2) 普通版不能认领并存的 AI 实例
 out="$(TRIM_APPDEST="${LAB}/vol2/@appcenter/nas-webterm-ai" \
        TRIM_PKGVAR="${LAB}/vol2/@appdata/nas-webterm-ai" \
        TRIM_PKGHOME="${LAB}/vol2/@apphome/nas-webterm-ai" \
        bash "${MAIN}" status 2>&1)"
 rc=$?
-if [ "${rc}" -eq 3 ] || [ "${rc}" -eq 0 ]; then
-    ok "指向本应用的变体时正常执行（status 返回 ${rc}）"
+if [ "${rc}" -eq 1 ]; then
+    ok "拒绝普通版操作 AI 版目录"
 else
-    no "指向本应用的变体时正常执行" "返回 ${rc}: ${out}"
+    no "拒绝普通版操作 AI 版目录" "返回 ${rc}"
 fi
 
 # 3) 指向别的应用 → 必须拒绝，且不能写进别人的日志
@@ -103,6 +103,20 @@ if [ "${rc}" -eq 1 ] && [[ "${out}" == *不属于本应用* ]]; then
 else
     no "通配符路径不会被展开冒充本应用" "返回 ${rc}，本该拒绝"
 fi
+
+# 6) Every mutating callback must refuse a foreign data directory BEFORE logging,
+# clearing configuration, or asking the launcher to stop anything.
+for cb in install_init install_callback config_callback save_settings upgrade_init upgrade_callback uninstall_init uninstall_callback; do
+    if TRIM_APPDEST="${LAB}/var/apps/nas-webterm/target" \
+       TRIM_PKGVAR="${LAB}/vol2/@appdata/wx-vault" TRIM_PKGHOME="${LAB}/var/apps/nas-webterm/home" \
+       wizard_delete_data=true bash "${ROOT}/cmd/${cb}" >/dev/null 2>&1; then
+        no "${cb} 拒绝其它应用目录"
+    elif ! cmp -s "${LAB}/expected.log" "${LAB}/vol2/@appdata/wx-vault/info.log"; then
+        no "${cb} 不修改其它应用文件"
+    else
+        ok "${cb} 在第一次写入前拒绝其它应用目录"
+    fi
+done
 
 printf '\n结果：%d/%d 通过\n' "$((checks - failed))" "${checks}"
 [ "${failed}" -eq 0 ] || exit 1

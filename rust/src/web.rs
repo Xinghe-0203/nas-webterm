@@ -1,6 +1,5 @@
 //! HTTP / WebSocket 层：静态资源、REST 接口、终端数据通道。
 
-use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -493,6 +492,10 @@ async fn terminal_loop(
         }
     }
 
+    // A replay snapshot is per connection (up to 4 MiB); do not keep its
+    // allocation for the entire lifetime of the live WebSocket.
+    drop(info.replay);
+
     // 全屏 TUI：给前台进程发一个 SIGWINCH，程序会自己把整个界面重画一遍
     // （不少 TUI 会响应它）。这里**不能**再补一条「进入备用屏幕并清屏」的序列，
     // 否则刚回放好的画面会被擦掉。
@@ -872,13 +875,6 @@ fn mime_for(path: &Path) -> &'static str {
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
-}
-
-/// 开发模式监听地址。
-pub fn dev_addr(cfg: &Config) -> Option<SocketAddr> {
-    let port = cfg.dev_port?;
-    let host = cfg.dev_host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-    format!("{}:{}", host, port).parse().ok()
 }
 
 #[cfg(test)]

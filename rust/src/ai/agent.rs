@@ -615,7 +615,7 @@ fn stop_loop(recorder: &mut TurnRecorder, bus: &EventBus) {
 
 /// 跑一次 agent 任务；连接中断后可以续传，宽限期内不推送新输入。
 #[allow(clippy::too_many_arguments)]
-pub async fn run_task(
+pub(super) async fn run_task(
     run: Arc<AgentRun>,
     cfg: AiConfig,
     session: Arc<Session>,
@@ -623,7 +623,7 @@ pub async fn run_task(
     history: Vec<ChatMessage>,
     terminal_context: Option<String>,
     memory: Option<String>,
-    memory_path: std::path::PathBuf,
+    memory_ticket: Option<super::memory::MemoryTicket>,
     history_store: Arc<ChatHistory>,
     generation: u64,
     continued: bool,
@@ -893,15 +893,12 @@ pub async fn run_task(
         }
         // 模型可能用 <remember>…</remember> 记下跨会话的事实
         if cfg.memory_enabled && native_call.is_none() && source_start.is_none() {
-            for fact in ai::extract_memories(&acc) {
-                match ai::append_memory(&memory_path, &fact, cfg.memory_max_chars()) {
-                    Ok(()) => {
-                        mem_written = true;
-                        crate::log_info!(
-                            "AI 记下一条长期记忆：{}",
-                            crate::log::preview(&fact, 160)
-                        )
-                    }
+            let facts = ai::extract_memories(&acc);
+            if let Some(ticket) = memory_ticket.as_ref().filter(|_| !facts.is_empty()) {
+                match ticket.append(&facts, cfg.memory_max_chars()) {
+                    // A duplicate or superseded fact was handled too; don't run
+                    // another paid extraction for the same assistant response.
+                    Ok(_) => mem_written = true,
                     Err(e) => crate::log_warn!("长期记忆写入失败：{}", e),
                 }
             }
@@ -956,7 +953,7 @@ pub async fn run_task(
                     &cfg,
                     &user_text,
                     &acc,
-                    &memory_path,
+                    memory_ticket.as_ref(),
                     mem_written,
                     &run_id,
                     steps_used,
@@ -1246,7 +1243,7 @@ async fn finish_with_memory(
     cfg: &crate::ai::AiConfig,
     user_text: &str,
     answer: &str,
-    memory_path: &std::path::Path,
+    memory_ticket: Option<&super::memory::MemoryTicket>,
     mem_written: bool,
     run_id: &str,
     steps: usize,
@@ -1262,9 +1259,7 @@ async fn finish_with_memory(
     if mem_written || !cfg.memory_enabled || answer.trim().is_empty() {
         return;
     }
-    if memory_path.as_os_str().is_empty() {
-        return;
-    }
+    let Some(ticket) = memory_ticket.filter(|t| t.is_current()) else { return; };
 
     let mut probe_cfg = cfg.clone();
     probe_cfg.max_tokens = 256;
@@ -1321,12 +1316,8 @@ async fn finish_with_memory(
     {
         return;
     }
-    match crate::ai::append_memory(memory_path, fact, cfg.memory_max_chars()) {
-        Ok(()) => crate::log_info!(
-            "AI 记下一条长期记忆（自动提取）：{}",
-            crate::log::preview(&fact, 160)
-        ),
-        Err(e) => crate::log_warn!("长期记忆写入失败：{}", e),
+    if let Err(e) = ticket.append(&[fact.to_owned()], cfg.memory_max_chars()) {
+        crate::log_warn!("长期记忆写入失败：{}", e);
     }
 }
 

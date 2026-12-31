@@ -24,10 +24,11 @@
 # 便于在开发机上单独调试脚本。
 
 set -u
+umask 077
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.3.5"
+APP_VERSION="1.3.6"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -42,29 +43,12 @@ PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
 #
 # 这里识别不了自己的目录就**拒绝执行**：宁可启动失败，也不能
 # 动到别的应用的数据。
-# 路径的最后一段必须属于本应用（nas-webterm / nas-webterm-ai 都算）。
-#
-# 这里用「以本名开头」判断：fnOS 的应用目录名就是 appname，
-# 变体是 appname 加后缀（nas-webterm-ai）。别的应用（wx-vault 等）
-# 名字不以本名开头，一律拒绝。
+# 接受 fnOS 链接布局（<应用名>/target、var、home）或真实卷布局
+# （@appcenter/<应用名> 等）。普通版与 AI 版可同时安装，不能互相认领。
 env_path_is_ours() {
-    local path="$1" seg rest
-    # 路径里必须有一段是本应用名（nas-webterm / nas-webterm-ai）。
-    # /var/apps/<app>/target、/vol2/@appdata/<app>/… 都能匹配上。
-    # 按 / 逐段拆开时不要经过未加引号的变量展开：路径里带 * ? [ ]
-    # 时会被 shell 当成通配符，可能把别的目录「展开」成本应用的路径。
-    rest="${path#/}"
-    while [ -n "${rest}" ]; do
-        seg="${rest%%/*}"
-        case "${seg}" in
-            "${APP_NAME}" | "${APP_NAME}"-*) return 0 ;;
-        esac
-        if [ "${rest}" = "${seg}" ]; then
-            break
-        fi
-        rest="${rest#*/}"
-    done
-    return 1
+    local path="${1%/}" leaf="$2"
+    [[ "${path}" == /* && "/${path}/" != */../* && "/${path}/" != */./* ]] || return 1
+    [[ "${path}" == */"${APP_NAME}"/"${leaf}" || "${path}" == */"${APP_NAME}" ]]
 }
 
 # 把可能带换行的值压成一行写日志，避免伪造出额外的日志行。
@@ -78,16 +62,18 @@ log_value() {
 
 check_env_owned_by_app() {
     local kind="$1" path="$2"
-    if env_path_is_ours "${path}"; then
+    if env_path_is_ours "${path}" "$3"; then
         return 0
     fi
     printf '[%s] 环境变量 %s=%s 不属于本应用（%s），拒绝执行以免写坏别的应用的数据\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "${kind}" "$(log_value "${path}")" "${APP_NAME}" >&2
     exit 1
 }
-check_env_owned_by_app TRIM_APPDEST "${PKG_DEST}"
-check_env_owned_by_app TRIM_PKGVAR "${PKG_VAR}"
-check_env_owned_by_app TRIM_PKGHOME "${PKG_HOME}"
+check_env_owned_by_app TRIM_APPDEST "${PKG_DEST}" target
+check_env_owned_by_app TRIM_PKGVAR "${PKG_VAR}" var
+check_env_owned_by_app TRIM_PKGHOME "${PKG_HOME}" home
+# Callbacks use the same package identity check before touching persistent state.
+if [[ "${1-}" == __check_paths ]]; then exit 0; fi
 SERVER_DIR="${PKG_DEST}/server"
 UI_DIR="${PKG_DEST}/ui"
 APP_SOCKET="${PKG_DEST}/app.sock"
@@ -176,7 +162,7 @@ read_pid() {
     local file="$1" pid
     [ -r "${file}" ] || return 1
     pid="$(head -n 1 "${file}" 2>/dev/null | tr -d '[:space:]')"
-    [ -n "${pid}" ] && printf '%s' "${pid}"
+    [[ "${pid}" =~ ^[1-9][0-9]*$ && "${pid}" != 1 ]] && printf '%s' "${pid}"
 }
 
 # 等待 socket 出现：wait_socket <path> <seconds>
@@ -221,25 +207,44 @@ find_pattern_pids() {
     pgrep -f -- "${pattern}" 2>/dev/null || true
 }
 
-# 确认这个 pid 确实是我们的服务进程。
-# pid 文件可能过期（服务崩溃后 pid 被系统回收、又被别的进程复用），
-# 这时按 pid 杀进程会误杀同机上的无关程序。
+# PID 文件可能过时，不能仅凭 pid 或命令行的子串向进程发信号。
 is_webterm_pid() {
-    local pid="$1"
-    [ -n "${pid}" ] || return 1
-    [ -r "/proc/${pid}/cmdline" ] || return 1
-    # 命令行里带本应用独有的 socket 路径 = 一定是我们的服务；
-    # 兼容老版本（没有 --socket 参数时退回按二进制路径匹配）。
-    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null |
-        grep -q -e "${APP_SOCKET}" -e "${SERVER_DIR}/nas-webterm"
+    local pid="$1" i
+    local -a argv=()
+    mapfile -d '' -t argv 2>/dev/null < "/proc/${pid}/cmdline" || return 1
+    case "${argv[0]-}" in
+        "${SERVER_DIR}/nas-webterm"|"${SERVER_DIR}/nas-webterm-x86_64"|"${SERVER_DIR}/nas-webterm-aarch64"|"${SERVER_DIR}/nas-webterm-armv7l") ;;
+        *) return 1 ;;
+    esac
+    # A local diagnostic instance may use this same binary with a different socket.
+    for ((i = 1; i + 1 < ${#argv[@]}; i += 1)); do
+        [[ "${argv[i]}" == --socket && "${argv[i+1]}" == "${APP_SOCKET}" ]] && return 0
+    done
+    return 1
 }
 
-# 确认这个 pid 是我们的守护进程（避免 pid 复用时误杀）。
 is_supervisor_pid() {
     local pid="$1"
-    [ -n "${pid}" ] || return 1
-    [ -r "/proc/${pid}/cmdline" ] || return 1
-    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "__supervise"
+    local -a argv=()
+    mapfile -d '' -t argv 2>/dev/null < "/proc/${pid}/cmdline" || return 1
+    [[ "${argv[1]-}" == "${SELF}" && "${argv[2]-}" == "__supervise" ]]
+}
+
+# 文件存在并不代表自己的服务已 bind：可能是之前的残留、别人的监听器，
+# 或刚启动但尚未 bind 的子进程。内核的 socket inode 和文件系统 inode 不同；
+# 查本进程实际持有的描述符，比按 socket 路径做单次健康探测更可靠。
+owns_listener() {
+    local pid="$1" inode flags type state path found=""
+    while read -r _ _ _ flags type state inode path; do
+        [[ "${flags}" == 00010000 && "${type}" == 0001 && "${state}" == 01 &&
+           "${inode}" =~ ^[0-9]+$ && "${path}" == "${APP_SOCKET}" ]] || continue
+        # 已 unlink 的旧监听也可能暂时出现在内核表中；归属不唯一就不报就绪。
+        [[ -z "${found}" ]] || return 1
+        found="${inode}"
+    done 2>/dev/null < "/proc/${pid}/net/unix"
+    [[ -n "${found}" ]] || return 1
+    # 一次遍历描述符。不要为每个会话/连接的 fd 派生一个 readlink 进程。
+    [[ -n "$(find -L "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 -type s -inum "${found}" -print -quit 2>/dev/null)" ]]
 }
 
 kill_pid() {
@@ -331,12 +336,11 @@ stop_all() {
     # 2) 服务进程（守护进程被强杀时它还活着）
     pid="$(read_pid "${PID_FILE}" || true)"
     kill_pid "${pid}" "webterm"
-    rm -f "${PID_FILE}" "${APP_SOCKET}"
+    rm -f "${PID_FILE}"
 
     # 3) pid 文件丢失时按唯一路径兜底清理，避免残留进程占用 socket
     for extra in $(find_pattern_pids "${SERVER_DIR}/nas-webterm"); do
         kill_pid "${extra}" "webterm (orphan)"
-        rm -f "${APP_SOCKET}"
     done
 
     # 4) 守护进程兜底：pid 文件丢了（写盘失败 / 被误删）也要把它停掉，
@@ -359,8 +363,8 @@ is_running() {
     local pid
     pid="$(read_pid "${PID_FILE}" || true)"
     check_process "${pid}" || return 1
-    [ -S "${APP_SOCKET}" ] || return 1
-    return 0
+    [[ ! -L "${APP_SOCKET}" && -S "${APP_SOCKET}" ]] || return 1
+    is_webterm_pid "${pid}" && owns_listener "${pid}"
 }
 
 acquire_lock() {
@@ -368,11 +372,10 @@ acquire_lock() {
     while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
         # 上一次 start 被 kill -9 时会留下锁目录：超过 60 秒视为过期
         if [ -d "${LOCK_DIR}" ] && [ -n "$(find "${LOCK_DIR}" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-            rmdir "${LOCK_DIR}" 2>/dev/null || true
-            continue
+            if rmdir "${LOCK_DIR}" 2>/dev/null; then continue; fi
         fi
         waited=$((waited + 1))
-        [ "${waited}" -gt 100 ] && return 1
+        [ "${waited}" -gt 350 ] && return 1
         sleep 0.1
     done
     return 0
@@ -443,20 +446,25 @@ start_all() {
     fi
 
     if ! acquire_lock; then
-        log_msg "another start is in progress, skip"
-        exit 0
+        # A lock alone does not establish that a service became ready.
+        is_running && exit 0
+        fail_msg "等待另一次启动完成超时，服务尚未就绪。"
+        exit 1
     fi
     # shellcheck disable=SC2064
     trap 'release_lock' EXIT
-    trap 'release_lock; exit 1' INT TERM
+    trap 'exit 1' INT TERM
 
+    # Two starts can both see a stopped instance before either takes the lock.
+    # Recheck while owning it: stopping here would kill the first caller's fresh PTYs.
+    is_running && exit 0
     stop_all
 
     prepare_binary || exit 1
 
     if [ "${SUPERVISE}" = "1" ]; then
         # 排障模式：直接前台跑，不守护（进程退出 start 就结束）
-        log_msg "starting ${BINARY} (no supervise, arch=$(detect_arch), shell=${DEFAULT_SHELL}, cmd=${STARTUP_COMMAND:-none})"
+        log_msg "starting ${BINARY} (no supervise, arch=$(detect_arch), shell=${DEFAULT_SHELL})"
         # exec：让脚本进程直接被服务替换，pid 文件里的号才对应真正的服务进程，
         # stop / Ctrl+C 的 SIGTERM 才会打到服务自己（否则只杀掉了外层脚本）。
         release_lock
@@ -465,7 +473,7 @@ start_all() {
     fi
 
     rm -f "${STOP_FLAG}"
-    log_msg "starting supervisor (arch=$(detect_arch), shell=${DEFAULT_SHELL}, cmd=${STARTUP_COMMAND:-none})"
+    log_msg "starting supervisor (arch=$(detect_arch), shell=${DEFAULT_SHELL})"
     spawn_supervisor
 
     # 等服务真正可用：socket 出现 + 进程活着。
@@ -530,7 +538,7 @@ supervise_loop() {
             rc=$?
         fi
 
-        rm -f "${PID_FILE}" "${APP_SOCKET}"
+        rm -f "${PID_FILE}"
         uptime=$(($(date +%s) - started))
         # 稳定运行超过 60 秒说明不是启动即崩，退避归零
         if [ "${uptime}" -ge 60 ]; then

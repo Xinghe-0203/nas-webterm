@@ -74,9 +74,17 @@ python3 tools/verify-codex-scroll.py
 
 对支持鼠标的备用屏，`verify-reconnect-browser.mjs --wheel-fixture 1` 还会用超过回放上限的真实 PTY 输出，确认重连后上下滚轮都到达原前台程序。
 
+## v1.3.6 可靠性新增回归
+
+- verify-mobile-keys.py 同时覆盖活动标签 URI 握手同步、立即刷新保存顺序、右键菜单绑定原 PTY（包括菜单目标消失时的重启请求），以及延迟会话列表/AI 配置返回不夺取输入焦点。
+- verify-terminal-exit.mjs 验证组合 DECSET、RIS 与重连状态；Rust 测试覆盖有界回放、客户端输出队列和每 PTY 输入待写字节预算（含正在写入的帧）。
+- verify-agent-protocol.py 通过真实 HTTP/SSE 和 Bash PTY 回归无效长期记忆请求、旧任务写回与用户清空的竞争；Rust 测试验证多会话追加、UTF-8 容量及文件权限。
+- AI 表单浏览器 fixture 覆盖设置读取/提交/关闭重开竞态以及连接测试超时；独立 Markdown 流式渲染测试、全量会话与生命周期测试纳入 CI。
+- cargo test --locked --manifest-path rust/Cargo.toml --test gateway_lifecycle 验证真实 Linux Unix socket 监听、拒绝重复启动、异常退出恢复、管理员元数据及路径归属；必须在允许 AF_UNIX 的环境运行。正常构建自动运行普通/AI 版的安装/升级/启停真实进程回归（不连接实际 NAS）。
+
 ## 安装包校验
 
-本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.5.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
+本机生成的 FPK 可用 `bash tools/verify-fpk-regression.sh dist/nas-webterm-1.3.6.fpk x86_64`，同时确认完好包通过、损坏校验和或缺入口页面的副本被拒绝。构建脚本验证通过后才替换 `dist/` 里对应版本的 FPK 和 SHA-256 文件。显式传 `--no-test` 只跳过运行类冒烟，不跳过静态校验；这样的包仍需在支持 Unix socket 的环境验证启动，不应直接视为 NAS 实机验收。
 
 ## 覆盖范围
 
