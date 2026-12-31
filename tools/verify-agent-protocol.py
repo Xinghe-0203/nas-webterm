@@ -20,12 +20,13 @@ import threading
 import time
 
 import agent_anthropic_fixture as claude
+import agent_memory_fixture as memory
 
 
 CASES = ("legacy-xml", "native-run", "native-json", "dsml-ascii", "dsml-wide",
          "resume-once", "native-skip", "native-stop", "native-nonzero",
          "bad-close", "truncated", "multiple", "provider-error", "text-only",
-         "native-parallel", "native-cut", "native-bad-args", "native-loop", "native-python", "native-interrupt", "openai-probe") + claude.CASES
+         "native-parallel", "native-cut", "native-bad-args", "native-loop", "native-python", "native-interrupt", "openai-probe") + claude.CASES + memory.CASES
 INVALID = {"bad-close", "truncated", "multiple", "provider-error",
            "native-parallel", "native-cut", "native-bad-args"} | claude.INVALID
 NO_EXEC = INVALID | {"native-skip", "native-stop", "text-only", "anthropic-skip", "anthropic-refusal"}
@@ -132,6 +133,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.server.auth_ok.append(auth_ok)
         self.server.bodies.append(body)
         turn = len(self.server.bodies)
+        if case in memory.CASES:
+            memory.respond(self)
+            return
         if is_claude:
             claude.respond(self, case, body, turn, shell(case), RESULT)
             return
@@ -232,6 +236,8 @@ def run_case(port, provider, case, home):
                              "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1",
                              "model": "claude-test" if is_claude else "deepseek-flash",
                              "apiKey": "fixture-claude" if is_claude else "fixture-openai"})
+    if case in memory.CASES:
+        return memory.run(port, provider, case, api, request, events, check)
     if case.endswith("-probe"):
         origin = f"http://127.0.0.1:{provider.server_port}"
         # Settings accepts the usual base URL and also a complete Messages URL.

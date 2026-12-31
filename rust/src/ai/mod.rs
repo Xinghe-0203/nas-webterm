@@ -17,6 +17,7 @@
 pub mod routes;
 pub mod agent;
 pub mod history;
+mod memory;
 pub mod protocol;
 pub mod events;
 mod provider;
@@ -283,6 +284,7 @@ pub struct AiStore {
     cache: Mutex<AiConfig>,
     /// 聊天记录（会话历史）。和 ai.json 放同一个目录。
     history: Arc<history::ChatHistory>,
+    memory: Arc<memory::MemoryStore>,
 }
 
 impl AiStore {
@@ -306,6 +308,7 @@ impl AiStore {
             path.as_deref().map(history::history_path_for),
         ));
         let store = Self {
+            memory: Arc::new(memory::MemoryStore::new(path.as_deref())),
             path: path.unwrap_or_default(),
             cache: Mutex::new(cfg),
             history,
@@ -350,34 +353,11 @@ impl AiStore {
         }
     }
 
-    /// 长期记忆文件路径（跟 ai.json 同目录）。没配 --ai-config 时返回空路径。
-    pub fn memory_path(&self) -> PathBuf {
-        if self.path.as_os_str().is_empty() {
-            return PathBuf::new();
-        }
-        memory_path_for(&self.path)
-    }
-
-    /// 当前生效的长期记忆内容（未启用或未配置路径时为空）。
-    pub fn memory_text(&self) -> String {
-        let cfg = self.get();
-        if !cfg.memory_enabled {
-            return String::new();
-        }
-        let p = self.memory_path();
-        if p.as_os_str().is_empty() {
-            return String::new();
-        }
-        read_memory(&p, cfg.memory_max_chars())
-    }
-
-    /// 覆写长期记忆（设置窗里手动编辑）。
-    pub fn set_memory(&self, text: &str) -> Result<(), String> {
-        let p = self.memory_path();
-        if p.as_os_str().is_empty() {
-            return Err("未配置 AI 配置文件路径，无法保存记忆".to_string());
-        }
-        write_memory(&p, text)
+    /// Serialize ticket admission with changes to memoryEnabled. A request which
+    /// saw an older configuration must not obtain a fresh ticket after disable.
+    fn agent_memory(&self) -> (Option<memory::MemoryTicket>, Option<String>) {
+        let cfg = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cfg.memory_enabled { self.memory.snapshot(cfg.memory_max_chars()) } else { (None, None) }
     }
 
     pub fn get(&self) -> AiConfig {
@@ -452,6 +432,9 @@ impl AiStore {
 
         if !self.path.as_os_str().is_empty() {
             save_to(&self.path, &cfg)?;
+        }
+        if guard.memory_enabled && !cfg.memory_enabled {
+            self.memory.invalidate();
         }
         *guard = cfg.clone();
         Ok(cfg)
@@ -607,94 +590,6 @@ pub fn trim_agent_messages_to_budget(
 }
 
 // ---------------------------------------------------------------- 长期记忆
-
-/// 长期记忆文件跟 `ai.json` 放同一目录，名字固定。
-pub fn memory_path_for(config_path: &Path) -> PathBuf {
-    config_path.with_file_name("ai-memory.md")
-}
-
-/// 读长期记忆（尾部最多 `max_chars` 字符）。
-pub fn read_memory(path: &Path, max_chars: usize) -> String {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= max_chars {
-        return trimmed.to_string();
-    }
-    // 超了就保留最近的（后面的更重要）
-    let tail: String = chars[chars.len() - max_chars..].iter().collect();
-    format!("…（更早的记忆已省略）\n{}", tail)
-}
-
-/// 追加一条记忆。已存在的行不重复写，整体超长时丢掉最旧的行。
-pub fn append_memory(path: &Path, fact: &str, max_chars: usize) -> Result<(), String> {
-    let fact = fact.trim().replace('\n', " ");
-    if fact.is_empty() {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建记忆目录失败: {}", e))?;
-        }
-    }
-    let mut lines: Vec<String> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.iter().any(|l| l == &fact) {
-        return Ok(());
-    }
-    lines.push(fact);
-    // 超出容量就从最旧的开始丢
-    loop {
-        let joined = lines.join("\n");
-        if joined.chars().count() <= max_chars || lines.len() <= 1 {
-            break;
-        }
-        lines.remove(0);
-    }
-    let body = lines.join("\n");
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写入记忆失败: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("保存记忆失败: {}", e))?;
-    Ok(())
-}
-
-/// 整体覆写长期记忆（用户在设置里手动编辑时用）。空文本 = 清空。
-pub fn write_memory(path: &Path, text: &str) -> Result<(), String> {
-    let body = text.trim();
-    if body.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建记忆目录失败: {}", e))?;
-        }
-    }
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写入记忆失败: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("保存记忆失败: {}", e))?;
-    Ok(())
-}
 
 /// 从模型回复里抽出 `<remember>…</remember>` 的内容。
 pub fn extract_memories(text: &str) -> Vec<String> {

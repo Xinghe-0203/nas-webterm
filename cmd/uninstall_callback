@@ -1,6 +1,8 @@
 #!/bin/bash
 # 卸载完成：按用户选择决定是否删除本机日志与配置。
 set -u
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
 
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 

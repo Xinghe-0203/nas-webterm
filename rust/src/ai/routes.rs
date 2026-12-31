@@ -18,13 +18,11 @@ use crate::web::AppState;
 
 /// 读长期记忆（跨会话保留的事实）。
 pub async fn ai_get_memory(State(state): State<Arc<AppState>>) -> Response {
-    let path = state.ai.memory_path();
-    let text = if path.as_os_str().is_empty() {
-        String::new()
-    } else {
-        crate::ai::read_memory(&path, state.ai.get().memory_max_chars())
-    };
-    axum::Json(serde_json::json!({"ok": true, "data": {"text": text}})).into_response()
+    match state.ai.memory.read() {
+        Ok(text) => axum::Json(serde_json::json!({"ok": true, "data": {"text": text}})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": "无法读取长期记忆"}))).into_response(),
+    }
 }
 
 /// 覆写长期记忆（设置窗里手动编辑；传空文本 = 清空）。
@@ -39,12 +37,12 @@ pub async fn ai_set_memory(
         )
             .into_response();
     };
-    let text = payload
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    match state.ai.set_memory(&text) {
+    // Only an explicit empty string is a clear request, not a missing/mistyped field.
+    let Some(text) = payload.get("text").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"ok": false, "error": "text 必须是字符串"}))).into_response();
+    };
+    match state.ai.memory.replace(text, state.ai.get().memory_max_chars()) {
         Ok(()) => axum::Json(serde_json::json!({"ok": true, "data": {"text": text}})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -476,12 +474,9 @@ async fn ai_agent_start(
     };
     let continued = existing.is_some();
     // 长期记忆：跨会话保留的事实（模型用 <remember> 写入）
-    let memory = if cfg.memory_enabled {
-        Some(state.ai.memory_text()).filter(|m| !m.trim().is_empty())
-    } else {
-        None
-    };
-    let memory_path = state.ai.memory_path();
+    let (memory_ticket, memory) = if cfg.memory_enabled {
+        state.ai.agent_memory()
+    } else { (None, None) };
     // 先建 SSE 响应（= 订阅事件总线），再启动任务：
     // 反过来的话任务可能已经跑完了，订阅才建立，中间的事件就漏了。
     let resp = sse_response(&run.bus(), 0, Some((run.id.clone(), run.conversation_id.clone())));
@@ -493,7 +488,7 @@ async fn ai_agent_start(
         history,
         terminal_ctx,
         memory,
-        memory_path,
+        memory_ticket,
         history_store,
         generation,
         continued,

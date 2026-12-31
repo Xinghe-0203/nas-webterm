@@ -6,6 +6,7 @@
  */
 
 import { AiPanel } from './panel';
+import { withRequestTimeout } from '../requestTimeout';
 import { AgentRunner } from './agent';
 import { reasoningOptions, type AiPublicConfig, type ApiProtocol } from './config';
 import type { AiBridge } from './bridge';
@@ -39,7 +40,12 @@ export class AiBridgeImpl implements AiBridge {
   private historyRequest = 0;
   private openingConversation = '';
   private listRequest = 0;
-  private memoryRequest = 0;
+  // One dialog opening owns its draft, independently of any in-flight save.
+  private settingsSession = 0;
+  private configRead = 0;
+  private pendingSettingsWrite: Promise<void> | null = null;
+  private probe: AbortController | null = null;
+  private probeReported = false;
 
   private panel: AiPanel;
   private runner: AgentRunner | null = null;
@@ -113,18 +119,38 @@ export class AiBridgeImpl implements AiBridge {
     void panelRoot;
   }
 
+  // A stalled management request must not lock the editor indefinitely. Include
+  // response-body reads in the deadline; never automatically retry a write.
+  private settingsRequest<T>(path: 'config' | 'memory', patch?: object): Promise<T> {
+    return withRequestTimeout(async signal => {
+      const res = await fetch(`${this.deps.base}api/ai/${path}`, {
+        credentials: 'same-origin',
+        signal,
+        ...(patch ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) } : {}),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+      return json.data as T;
+    }, 15_000);
+  }
+
   /** 拉一次 AI 配置（面板状态与是否可用都依赖它）。 */
-  private async refreshConfig(): Promise<void> {
+  private async refreshConfig(): Promise<boolean> {
+    const read = ++this.configRead;
     try {
-      const res = await fetch(`${this.deps.base}api/ai/config`, { credentials: 'same-origin' });
-      const json = await res.json();
-      if (json?.ok) this.cfg = json.data as AiPublicConfig;
+      const cfg = await this.settingsRequest<AiPublicConfig>('config');
+      if (read !== this.configRead || !cfg) return false;
+      this.applyConfig(cfg);
+      return true;
     } catch {
-      /* 拉不到就当未配置 */
+      return false;
     }
-    this.panel.setModel(this.cfg?.model ?? '');
-    this.panel.setReady(Boolean(this.cfg?.enabled && this.cfg?.hasKey));
-    this.deps.onState('idle');
+  }
+
+  private applyConfig(cfg: AiPublicConfig): void {
+    this.cfg = cfg;
+    this.panel.setModel(cfg.model);
+    this.panel.setReady(Boolean(cfg.enabled && cfg.hasKey));
   }
 
   setVisible(visible: boolean): void {
@@ -368,7 +394,9 @@ export class AiBridgeImpl implements AiBridge {
     memory.disabled = true;
     memory.value = '';
     memory.placeholder = '正在读取长期记忆…';
-    const request = ++this.memoryRequest;
+    const session = ++this.settingsSession;
+    this.setSettingsLocked(true);
+    this.settingsStatus('正在读取设置…');
     this.bindWindowHint();
     if (typeof el.showModal === 'function') {
       el.showModal();
@@ -378,10 +406,67 @@ export class AiBridgeImpl implements AiBridge {
     // 先把最新配置拉回来，再回填表单。
     // 只 refresh 不回填的话，用户看到的永远是空表单。
     void (async () => {
-      await this.refreshConfig();
-      if (request !== this.memoryRequest || !el.open) return;
-      await this.fillAiSettings();
+      // Reopening during a committed write waits for that transaction before taking a new
+      // snapshot. A failed GET must not turn the previous cached form into writable defaults.
+      if (this.pendingSettingsWrite) await this.pendingSettingsWrite;
+      if (!this.currentSettings(session)) return;
+      const loaded = await this.refreshConfig();
+      if (!this.currentSettings(session)) return;
+      if (!loaded) {
+        this.settingsStatus('无法读取当前设置，请关闭后重试。', 'err');
+        return;
+      }
+      this.fillAiSettings();
+      this.setSettingsLocked(false);
     })();
+  }
+
+  private currentSettings(session: number): boolean {
+    return session === this.settingsSession && !!this.deps.settingsEl?.open;
+  }
+
+  private settingsStatus(message: string, kind = ''): void {
+    const status = document.getElementById('ai-cfg-status')!;
+    status.textContent = message;
+    status.className = 'ai-cfg-status' + (kind ? ' ' + kind : '');
+  }
+
+  // Keep Close/Escape usable while loading/saving; neither stale controls nor their
+  // keyboard shortcuts may submit before the current form is ready.
+  private setSettingsLocked(locked: boolean): void {
+    for (const section of this.deps.settingsEl!.querySelectorAll<HTMLElement>('.ai-form, .ai-form-actions')) {
+      section.inert = locked;
+      section.setAttribute('aria-busy', String(locked));
+    }
+  }
+
+  private canEditSettings(): boolean {
+    const el = this.deps.settingsEl;
+    return !!el?.open && !el.querySelector<HTMLElement>('.ai-form')!.inert;
+  }
+
+  private async writeSettings(write: (session: number) => Promise<void>): Promise<void> {
+    if (!this.canEditSettings() || this.pendingSettingsWrite) return;
+    const session = this.settingsSession;
+    this.cancelProbe();
+    this.setSettingsLocked(true);
+    const pending = write(session);
+    this.pendingSettingsWrite = pending;
+    try {
+      await pending;
+    } finally {
+      this.pendingSettingsWrite = null;
+      if (this.currentSettings(session)) this.setSettingsLocked(false);
+    }
+  }
+
+  private cancelProbe(): void {
+    if (!this.probe && !this.probeReported) return;
+    this.probe?.abort();
+    this.probeReported = false;
+    this.probe = null;
+    (document.getElementById('ai-cfg-test') as HTMLButtonElement).disabled = false;
+    this.settingsStatus('');
   }
 
   isVisible(): boolean {
@@ -395,6 +480,9 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    el.addEventListener('cancel', () => { this.invalidateSettings(); });
+    el.addEventListener('input', () => this.cancelProbe());
+    el.addEventListener('change', () => this.cancelProbe());
     document.getElementById('ai-cfg-protocol')?.addEventListener('change', () => {
       this.updateProtocolUi(true);
       this.refreshReasoning();
@@ -410,10 +498,10 @@ export class AiBridgeImpl implements AiBridge {
     }, true);
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
-      void this.saveSettingsUi();
+      void this.writeSettings(session => this.saveSettingsUi(session));
     });
     document.getElementById('ai-cfg-clear-key')?.addEventListener('click', () => {
-      void this.clearAiKeyUi();
+      void this.writeSettings(session => this.clearAiKeyUi(session));
     });
     document.getElementById('ai-cfg-test')?.addEventListener('click', () => {
       void this.testConnectionUi();
@@ -436,20 +524,33 @@ export class AiBridgeImpl implements AiBridge {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     const btn = $('ai-cfg-test') as HTMLButtonElement;
+    if (!this.canEditSettings() || this.probe) return;
     const patch = this.providerFields();
     if (!patch) return;
+    const probe = new AbortController();
+    this.probe = probe;
+    // The upstream probe is bounded to 20s, but the browser's connection to
+    // the gateway (including response-body delivery) can stall independently.
+    let timedOut = false;
+    const deadline = window.setTimeout(() => {
+      timedOut = true;
+      probe.abort();
+    }, 30_000);
     btn.disabled = true;
     status.textContent = '正在测试连接…';
     status.className = 'ai-cfg-status';
     try {
       const res = await fetch(`${this.deps.base}api/ai/test`, {
+        signal: probe.signal,
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
       const json = await res.json().catch(() => null);
-      if (!json?.ok) throw new Error(String(json?.error ?? `HTTP ${res.status}`));
+      if (this.probe !== probe) return;
+      probe.signal.throwIfAborted();
+      if (!res.ok || !json?.ok) throw new Error(String(json?.error ?? `HTTP ${res.status}`));
       const data = json.data as { latencyMs?: number; model?: string; limited?: boolean; warning?: string } | undefined;
       const detail = `（${data?.latencyMs ?? 0} ms，模型 ${data?.model ?? ''}）`;
       if (data?.limited) {
@@ -460,10 +561,18 @@ export class AiBridgeImpl implements AiBridge {
         status.className = 'ai-cfg-status ok';
       }
     } catch (e) {
-      status.textContent = `连接失败：${(e as Error).message}`;
+      if (this.probe !== probe) return;
+      status.textContent = timedOut
+        ? '连接测试超时，请检查网关和接口后重试。'
+        : `连接失败：${(e as Error).message}`;
       status.className = 'ai-cfg-status err';
     } finally {
-      btn.disabled = false;
+      window.clearTimeout(deadline);
+      if (this.probe === probe) {
+        this.probe = null;
+        this.probeReported = true;
+        btn.disabled = false;
+      }
     }
   }
 
@@ -495,9 +604,16 @@ export class AiBridgeImpl implements AiBridge {
     this.closeSettingsUi();
   }
 
+  private invalidateSettings(): void {
+    this.settingsSession++;
+    this.cancelProbe();
+    (document.getElementById('ai-cfg-key') as HTMLInputElement).value = '';
+  }
+
   private closeSettingsUi(): void {
     const el = this.deps.settingsEl;
-    if (!el) return;
+    if (!el?.open) return;
+    this.invalidateSettings();
     if (typeof el.close === 'function') el.close();
     else el.removeAttribute('open');
   }
@@ -509,7 +625,7 @@ export class AiBridgeImpl implements AiBridge {
    * 接口地址是 `ai-cfg-base`（不是 `ai-cfg-url`）——写错的话会传空串，
    * 服务端整包拒绝，用户看到的就是「模型保存不了」。
    */
-  private async saveSettingsUi(): Promise<void> {
+  private async saveSettingsUi(session: number): Promise<void> {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     const provider = this.providerFields();
@@ -527,41 +643,32 @@ export class AiBridgeImpl implements AiBridge {
       contextWindow: Number(($('ai-cfg-window') as HTMLInputElement).value),
       memoryEnabled: ($('ai-cfg-memory') as HTMLInputElement).checked,
     };
-    const btn = $('ai-cfg-save') as HTMLButtonElement;
-    btn.disabled = true;
+    const memory = $('ai-cfg-memory-text') as HTMLTextAreaElement;
+    const changedMemory = !memory.disabled && memory.value !== memory.defaultValue ? memory.value : undefined;
     status.textContent = '保存中…';
     status.className = 'ai-cfg-status';
     try {
-      const res = await fetch(`${this.deps.base}api/ai/config`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const json = await res.json().catch(() => null);
-      if (!json?.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
-
-      // 模型可能在对话期间追加了记忆。只提交用户实际改动过的内容。
-      const memory = $('ai-cfg-memory-text') as HTMLTextAreaElement;
-      if (!memory.disabled && memory.value !== memory.defaultValue) {
-        const saved = await fetch(`${this.deps.base}api/ai/memory`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: memory.value }),
-        }).catch(() => null);
-        const result = await saved?.json().catch(() => null);
-        if (!result?.ok) throw new Error('模型设置已保存，长期记忆保存失败，请重试。');
+      // The server returns its sanitized configuration. Always write the memory
+      // captured at submit, never another opening's draft after an await.
+      this.applyConfig(await this.settingsRequest<AiPublicConfig>('config', patch));
+      if (changedMemory !== undefined) {
+        try {
+          await this.settingsRequest('memory', { text: changedMemory });
+        } catch {
+          throw new Error('模型设置已保存，长期记忆保存未确认，请重试。');
+        }
       }
+      if (!this.currentSettings(session)) return;
       status.textContent = '已保存';
       status.className = 'ai-cfg-status ok';
-      await this.refreshConfig();
       this.closeSettingsUi();
     } catch (e) {
+      if (!this.currentSettings(session)) {
+        this.panel.addNotice('设置保存未完成：' + (e as Error).message, 'error');
+        return;
+      }
       status.textContent = (e as Error).message;
       status.className = 'ai-cfg-status err';
-    } finally {
-      btn.disabled = false;
     }
   }
 
@@ -643,7 +750,7 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   /** 填表（打开设置窗时调用）。 */
-  private async fillAiSettings(): Promise<void> {
+  private fillAiSettings(): void {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const cfg = this.cfg;
     if (!cfg) {
@@ -706,42 +813,39 @@ export class AiBridgeImpl implements AiBridge {
   private async loadMemoryText(): Promise<void> {
     const el = document.getElementById('ai-cfg-memory-text') as HTMLTextAreaElement | null;
     if (!el) return;
-    const request = ++this.memoryRequest;
+    const session = this.settingsSession;
     el.disabled = true;
     try {
-      const res = await fetch(`${this.deps.base}api/ai/memory`, { credentials: 'same-origin' });
-      const json = await res.json();
-      if (request !== this.memoryRequest) return;
-      if (!json?.ok) throw new Error();
-      el.value = String(json.data?.text ?? '');
+      const data = await this.settingsRequest<{ text: string }>('memory');
+      if (!this.currentSettings(session)) return;
+      el.value = String(data?.text ?? '');
       el.defaultValue = el.value;
       el.placeholder = 'AI 记下的要点，可直接编辑';
       el.disabled = false;
     } catch {
-      if (request !== this.memoryRequest) return;
+      if (!this.currentSettings(session)) return;
       el.value = '';
       el.placeholder = '读取失败，请重新打开设置后再编辑。';
     }
   }
 
   /** 清除 API Key。 */
-  private async clearAiKeyUi(): Promise<void> {
+  private async clearAiKeyUi(session: number): Promise<void> {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     try {
-      const res = await fetch(`${this.deps.base}api/ai/config`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: '-' }),
-      });
-      const json = await res.json().catch(() => null);
-      if (!json?.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+      this.applyConfig(await this.settingsRequest<AiPublicConfig>('config', { apiKey: '-' }));
+      if (!this.currentSettings(session)) return;
+      ($('ai-cfg-key') as HTMLInputElement).value = '';
+      $('ai-cfg-clear-key').hidden = true;
+      this.updateProtocolUi(false);
       status.textContent = 'Key 已清除';
       status.className = 'ai-cfg-status ok';
-      await this.refreshConfig();
-      await this.fillAiSettings();
     } catch (e) {
+      if (!this.currentSettings(session)) {
+        this.panel.addNotice('清除 Key 未确认：' + (e as Error).message, 'error');
+        return;
+      }
       status.textContent = (e as Error).message;
       status.className = 'ai-cfg-status err';
     }

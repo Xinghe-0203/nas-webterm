@@ -7,7 +7,7 @@ const base = new URL(process.argv[2] || 'http://127.0.0.1:18086/app/nas-webterm/
 assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname), 'use a loopback test server');
 base.pathname = base.pathname.replace(/\/+$/, '') + '/';
 
-function terminal(command, sid) {
+function terminal(command, sid, onOutput) {
   const url = new URL('api/ws', base);
   url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   if (sid) url.searchParams.set('sid', sid);
@@ -36,6 +36,7 @@ function terminal(command, sid) {
         if (command) ws.send(Buffer.from('\x01' + command + '\n'));
       } else if (kind === 1) {
         output.push(payload);
+        onOutput?.(ws, payload);
       } else if (kind === 2) {
         exits.push(JSON.parse(payload.toString()).code);
         exitMs = performance.now() - started;
@@ -95,3 +96,51 @@ try {
   await remove(background.ready?.sid);
 }
 console.log('PASS: disowned job did not delay exit delivery');
+
+// A TUI can change several DEC modes in one CSI, and RIS returns it to the
+// primary screen. Verify actual Bash -> PTY -> WebSocket -> reconnect metadata,
+// not just the byte parser. Shell echo contains printable escapes, not raw CSI.
+for (const [name, sequence, expected] of [
+  ['grouped DECSET', '\\033[?25;1049h', true],
+  ['terminal reset', '\\033[?1049h\\033c', false],
+]) {
+  const run = await terminal(`printf '${sequence}'; exit 0`);
+  try {
+    checkExit(run, 0);
+    const replay = await terminal(null, run.ready.sid);
+    checkExit(replay, 0);
+    assert.equal(replay.ready.altScreen, expected, name);
+    assert.equal(replay.ready.needAltEnter, false, 'untrimmed mode bytes remain in replay');
+    assert.equal(replay.output, run.output);
+  } finally {
+    await remove(run.ready?.sid);
+  }
+}
+console.log('PASS: grouped alternate-screen controls and RIS survive actual PTY reconnect');
+
+// A real foreground reader must still accept a large ordinary paste intact.
+{
+  const size = 128 * 1024;
+  let sent = false;
+  let tail = '';
+  const run = await terminal(
+    `stty -icanon -echo; printf '%s%s\\n' PASTE -READY; head -c ${size} | wc -c; exit 0`,
+    null,
+    (ws, bytes) => {
+      if (sent) return;
+      tail = (tail + bytes.toString()).slice(-256);
+      if (tail.includes('PASTE-READY')) {
+        sent = true;
+        ws.send(Buffer.concat([Buffer.from([1]), Buffer.alloc(size, 120)]));
+      }
+    },
+  );
+  try {
+    checkExit(run, 0);
+    assert.ok(sent);
+    assert.match(run.output, /^\s*131072\r?$/m);
+  } finally {
+    await remove(run.ready?.sid);
+  }
+}
+console.log('PASS: real foreground reader received the full 128 KiB paste');

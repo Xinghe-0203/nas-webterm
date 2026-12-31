@@ -1,10 +1,12 @@
 #!/bin/bash
 # 安装完成：校验并持久化安装向导选项。
 set -u
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
+umask 077
 
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 LOG_FILE="${PKG_VAR}/info.log"
-mkdir -p "${PKG_VAR}" 2>/dev/null
 
 log_msg() {
     local msg="$*"
@@ -14,30 +16,8 @@ log_msg() {
     printf '[%s] [install] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${msg:0:4096}" >> "${LOG_FILE}" 2>/dev/null
 }
 
-# 数值校验：非纯数字或越界直接失败，应用中心会把错误展示给用户
-for pair in "wizard_idle_minutes:${wizard_idle_minutes:-0}:0:10080" \
-            "wizard_max_sessions:${wizard_max_sessions:-32}:1:64"; do
-    name="${pair%%:*}"
-    rest="${pair#*:}"
-    value="${rest%%:*}"
-    rest="${rest#*:}"
-    min="${rest%%:*}"
-    max="${rest##*:}"
-    case "${value}" in
-        '' | *[!0-9]*)
-            printf '%s 必须是纯数字：%s\n' "${name}" "${value}" >&2
-            exit 1
-            ;;
-    esac
-    if [ "${value}" -lt "${min}" ] || [ "${value}" -gt "${max}" ]; then
-        printf '%s 必须在 %s-%s 之间：%s\n' "${name}" "${min}" "${max}" "${value}" >&2
-        exit 1
-    fi
-done
-
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 bash "${SCRIPT_DIR}/save_settings" || exit 1
 
-log_msg "installed: shell=${wizard_default_shell:-/bin/bash} cwd=${wizard_default_cwd:-/root} cmd=${wizard_startup_command-} idle=${wizard_idle_minutes:-0} max=${wizard_max_sessions:-32} strict_admin=${wizard_strict_admin:-true}"
+log_msg "installed: shell=${wizard_default_shell:-/bin/bash} cwd=${wizard_default_cwd:-/root} idle=${wizard_idle_minutes:-0} max=${wizard_max_sessions:-32} strict_admin=${wizard_strict_admin:-true}"
 
 exit 0

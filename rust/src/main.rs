@@ -17,26 +17,18 @@ mod log;
 mod proto;
 mod replay_mouse;
 mod session;
+mod socket;
 mod web;
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use config::Config;
 use session::SessionManager;
 use web::AppState;
-
-/// 退出时删除 socket 文件。
-struct SocketGuard(PathBuf);
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,14 +76,29 @@ fn main() {
     runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
+enum Listener {
+    Dev(tokio::net::TcpListener),
+    Gateway(tokio::net::UnixListener),
+}
+
 async fn run(cfg: Config) -> Result<(), String> {
+    // Acquire the endpoint before touching shared AI state or reaping old PTYs.
+    // Keep the Unix guard until every session of this process has shut down.
+    let (listener, _ownership) = if let Some(addr) = cfg.dev_addr {
+        let tcp = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("监听 {} 失败: {}", addr, e))?;
+        log_info!("开发模式监听 http://{}", addr);
+        (Listener::Dev(tcp), None)
+    } else {
+        let (unix, guard) = socket::bind(&cfg.socket).await
+            .map_err(|e| format!("无法取得 Unix socket {} 的独占监听权: {}", cfg.socket.display(), e))?;
+        apply_socket_mode(&cfg.socket, cfg.socket_mode, cfg.socket_gid)?;
+        log_info!("已监听 unix socket {} (mode={:o}, gid={:?})", cfg.socket.display(), cfg.socket_mode, cfg.socket_gid);
+        (Listener::Gateway(unix), Some(guard))
+    };
+
     let mgr = SessionManager::new(cfg.clone());
-    // 启动前清理上一次运行残留的终端进程。
-    // 服务被 panic / OOM / SIGKILL 干掉时（release 是 panic=abort，没有析构），
-    // PTY 里的 shell 与后台作业会变成孤儿继续跑：占内存、占端口、而且带着 root 权限。
-    // 这一步必须在拿到监听之后做（dev 模式是 TCP，socket 模式在下面），
-    // 否则同时启动两个实例时会把对方正在用的会话误杀。
-    //
     // AI 助手：普通版编译时就没有这个模块（--no-default-features），连配置都不碰；
     // AI 版被 --no-ai 关掉时也不读 ai.json（密钥文件只在真正启用时加载）。
     // AI-ONLY-BEGIN ai-store
@@ -121,84 +128,18 @@ async fn run(cfg: Config) -> Result<(), String> {
         }
     });
 
-    if let Some(addr) = web::dev_addr(&cfg) {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("监听 {} 失败: {}", addr, e))?;
-        log_info!("开发模式监听 http://{}", addr);
-        reap_orphans(&cfg);
-        serve_until_shutdown(
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(shutdown_bridge(mgr.clone())),
-        )
-        .await?;
-        log_info!("开发模式：服务已停止，正在清理会话");
-        mgr.kill_all();
-        return Ok(());
-    }
-
-    let socket_path = cfg.socket.clone();
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录 {} 失败: {}", parent.display(), e))?;
-        }
-    }
-    // 清掉上次残留的 socket。
-    // 注意：只删「确实是 socket」的东西——直接 remove_file 会把该路径上的
-    // 普通文件/符号链接目标一起删掉，配错了路径就可能误删用户文件。
-    match std::fs::symlink_metadata(&socket_path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-        Ok(meta) => {
-            if !meta.file_type().is_symlink() {
-                return Err(format!(
-                    "{} 已存在且不是 socket，拒绝启动",
-                    socket_path.display()
-                ));
-            }
-            // 符号链接：指向的必须也是 socket，否则同样拒绝。
-            match std::fs::metadata(&socket_path) {
-                Ok(target) if target.file_type().is_socket() => {
-                    let _ = std::fs::remove_file(&socket_path);
-                }
-                _ => {
-                    return Err(format!(
-                        "{} 已存在且不是 socket，拒绝启动",
-                        socket_path.display()
-                    ));
-                }
-            }
-        }
-        Err(_) => {}
-    }
-
-    let listener = tokio::net::UnixListener::bind(&socket_path)
-        .map_err(|e| format!("监听 {} 失败: {}", socket_path.display(), e))?;
-    let _guard = SocketGuard(socket_path.clone());
-
-    apply_socket_mode(&socket_path, cfg.socket_mode, cfg.socket_gid)?;
-    log_info!(
-        "已监听 unix socket {} (mode={:o}, gid={:?})",
-        socket_path.display(),
-        cfg.socket_mode,
-        cfg.socket_gid
-    );
-
-    // 监听已建立：可以确定本应用没有第二个实例在跑，现在清理上次的孤儿进程。
     reap_orphans(&cfg);
-
-    serve_until_shutdown(
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(shutdown_bridge(mgr.clone())),
-    )
-    .await?;
+    let app = app.into_make_service();
+    let shutdown = shutdown_bridge(mgr.clone());
+    let result = match listener {
+        Listener::Dev(tcp) => serve_until_shutdown(axum::serve(tcp, app).with_graceful_shutdown(shutdown)).await,
+        Listener::Gateway(unix) => serve_until_shutdown(axum::serve(unix, app).with_graceful_shutdown(shutdown)).await,
+    };
     // 先把会话全部收掉，再宣布停止：顺序反了的话，运行时会卡在等待
     // PTY 读写线程上，进程迟迟退不出去（fnOS 只能强杀）。
     mgr.kill_all();
     log_info!("nas-webterm 已停止");
-    Ok(())
+    result
 }
 
 
@@ -279,22 +220,18 @@ fn set_umask(mask: libc::mode_t) {
 /// 设置 socket 权限与属组。
 fn apply_socket_mode(path: &Path, mode: u32, gid: Option<u32>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)
-        .map_err(|e| format!("读取 socket 属性失败: {}", e))?
-        .permissions();
-    perms.set_mode(mode);
-    std::fs::set_permissions(path, perms)
-        .map_err(|e| format!("设置 socket 权限失败: {}", e))?;
     if let Some(gid) = gid {
         let c = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| "socket 路径含非法字符".to_string())?;
-        let rc = unsafe { libc::chown(c.as_ptr(), 0, gid) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            // 降权运行时 chown 会 EPERM，属预期情况，忽略即可
-            log_warn!("设置 socket 属组失败(已忽略): {}", err);
+        // Keep the actual owner (including non-root deployments). Apply
+        // group permissions only after assigning the intended group succeeds.
+        if unsafe { libc::lchown(c.as_ptr(), libc::uid_t::MAX, gid) } != 0 {
+            return Err(format!("设置 socket 属组失败: {}", std::io::Error::last_os_error()));
         }
     }
+    let perms = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| format!("设置 socket 权限失败: {}", e))?;
     Ok(())
 }
 

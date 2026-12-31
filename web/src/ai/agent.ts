@@ -127,6 +127,9 @@ export class AgentRunner {
    * 所以模型也「记得」之前聊过什么。
    */
   async restoreLast(): Promise<void> {
+    // A slow initial config read may finish after another UI action has
+    // already started a task. Never replace that task's live panel with history.
+    if (this.busy) return;
     const id = this.convId;
     if (!id) return;
     const revision = this.historyRevision;

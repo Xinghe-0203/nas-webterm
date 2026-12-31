@@ -47,6 +47,104 @@ def eventually(fn, message, timeout=10):
     raise AssertionError(message)
 
 
+def check_tab_identity(page):
+    """Real browser gestures against disposable PTYs: identity must survive list reordering."""
+    failures = []
+    def expect(condition, message):
+        if not condition:
+            failures.append(message)
+    def add():
+        old = page.evaluate("window.__webterm__.activeSid")
+        page.locator('#newtab').click()
+        eventually(lambda: page.evaluate("old => window.__webterm__.activeSid && window.__webterm__.activeSid !== old", old), "new tab ready")
+        return page.evaluate("window.__webterm__.activeSid")
+    def online():
+        eventually(lambda: page.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), "active PTY online")
+    def live():
+        # Inspect backend session membership, not just the tab count.
+        return set(page.evaluate("""async () => (await (await fetch('api/sessions')).json()).data
+            .filter(s => s.alive !== false).map(s => s.id)"""))
+    def closed(sid):
+        eventually(lambda: sid not in live(), f"session {sid} closed")
+    tabs = page.locator('.tab')
+    a = page.evaluate("window.__webterm__.activeSid")
+    original = [a, add(), add()]
+    c = original[-1]
+    expect(page.evaluate("location.hash.slice(1)") == c, 'new tab did not update URL at handshake')
+    page.reload()
+    online()
+    eventually(lambda: page.evaluate("window.__webterm__.tabCount === 3"), "three restored tabs")
+    expect(page.evaluate("window.__webterm__.activeSid") == c, 'reload restored a different terminal')
+    # Refresh immediately after ready, before the debounced session-order write.
+    ids = []
+    for i in range(3):
+        tabs.nth(i).click()
+        online()
+        ids.append(page.evaluate("window.__webterm__.activeSid"))
+    expect(ids == original, "immediate refresh discarded the local tab order")
+    a, b, c = ids
+    # Open B's menu and middle-close A; middle-click does not dismiss the open menu.
+    tabs.nth(1).click(button='right')
+    tabs.nth(0).click(button='middle')
+    closed(a)
+    page.locator('#menu button.danger').click()
+    eventually(lambda: len(live()) == 1, 'close menu action completed')
+    expect(live() == {c}, "B's menu closed the adjacent session after A disappeared")
+    # The target itself can vanish too. Its old menu must not restart its successor.
+    target, survivor = add(), add()
+    tabs.nth(1).click(button='right')
+    tabs.nth(1).click(button='middle')
+    closed(target)
+    menu = page.locator('#menu')
+    if menu.is_visible():
+        menu.locator('button').first.click()
+    # A fresh add/ready is a roundtrip, not a sleep; it cannot replace the survivor.
+    probe = add()
+    now = live()
+    expect(survivor in now and probe in now, 'stale restart replaced the successor PTY')
+    assert not failures, '; '.join(failures)
+    print('PASS: new-tab and reload identity, reordered close, stale restart; real disposable PTYs')
+
+
+def check_startup_focus(browser, base):
+    """A slow initial data load must not close or defocus an already-open AI composer."""
+    page = browser.new_page()
+    pending = {}
+    try:
+        def hold(name):
+            return lambda route: pending.setdefault(name, route)
+        page.route('**/api/ai/config', hold('config'))
+        page.route('**/api/sessions', hold('sessions'))
+        page.goto(base, wait_until='domcontentloaded')
+        eventually(lambda: page.evaluate('!!window.__webterm__'), 'production UI bootstrapped')
+        opener = page.locator('#ai-launcher')
+        if not opener.count():  # plain edition does not include this control
+            return
+        def requests_pending():
+            page.wait_for_timeout(10)  # service Playwright's network event loop
+            return len(pending) == 2
+        eventually(requests_pending, 'initial requests captured')
+        opener.click()
+        draft = page.locator('.ai-composer textarea')
+        draft.fill('尚未发送的草稿')
+        focus = lambda: draft.evaluate('el=>el===document.activeElement')
+        assert focus()
+        # Release actual responses, not mocked UI state or user input.
+        sessions = pending['sessions']
+        sessions.fulfill(response=sessions.fetch())
+        eventually(lambda: page.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'restored PTY ready')
+        session_focus_ok = focus()
+        config = pending['config']
+        config.fulfill(response=config.fetch())
+        # Wait for the config consumer to render even in an unconfigured instance.
+        eventually(lambda: bool(page.locator('.ai-model').text_content()), 'configuration displayed')
+        assert session_focus_ok and draft.is_visible() and focus() and draft.input_value() == '尚未发送的草稿', (
+            f'session restore kept focus={session_focus_ok}, config kept panel={draft.is_visible()}, focus={focus()}')
+        print('PASS: delayed session/config responses preserve the opened composer, focus and unsent draft')
+    finally:
+        page.close()
+
+
 def run(home, server, base):
     def ready():
         if server.poll() is not None:
@@ -219,6 +317,8 @@ def run(home, server, base):
         desktop.locator('#empty-new').click()
         eventually(lambda: desktop.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'new session online')
         assert strip.is_visible() and toggle.get_attribute('aria-expanded') == 'true'
+        check_tab_identity(desktop)
+        check_startup_focus(browser, base)
         browser.close()
         print('PASS: desktop/mobile default, manual statusbar toggle, layout, rotation and reload')
         print('PASS: real touch taps and single-shot chords, mode-aware navigation, real SIGINT, focus, text/paste, tab reset and last-row layout; PTY bytes:', seen.hex())

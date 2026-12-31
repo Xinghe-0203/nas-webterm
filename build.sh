@@ -436,6 +436,7 @@ done
 # ---------------------------------------------------------------------------
 step "7/10 冒烟测试"
 if [ "${RUN_SMOKE}" -eq 1 ]; then
+    bash "${ROOT}/tools/verify-env-ownership.sh" || fail "应用目录归属回归测试失败"
     bash "${ROOT}/tools/verify-startup-config.sh" || fail "启动配置回归测试失败"
     if [ "${CAN_RUN_PACKAGE}" -ne 1 ]; then
         echo "本轮产物不含本机架构 ${HOST_ARCH}，跳过需执行二进制的冒烟测试"
@@ -443,6 +444,9 @@ if [ "${RUN_SMOKE}" -eq 1 ]; then
         for variant in "${VARIANT_LIST[@]}"; do
             WT_BIN="${OUT_DIR}/${variant}/app/server/nas-webterm-${HOST_ARCH}" \
                 bash "${ROOT}/tools/smoke-test.sh" "${variant}" || fail "${variant} 冒烟测试失败"
+            bash "${ROOT}/tools/verify-package-lifecycle.sh" \
+                "${OUT_DIR}/${variant}/app/server/nas-webterm-${HOST_ARCH}" "${OUT_DIR}/${variant}/cmd" \
+                || fail "${variant} 打包启停/升级幂等回归失败"
         done
         # AI 版：提示符完成标记必须能扛住用户 .bashrc 覆盖 PROMPT_COMMAND
         # （否则 agent 会退回「输出安静 900ms」的猜测，把慢命令当成执行完成）。
@@ -611,11 +615,12 @@ for OUT_FILE in "${PRODUCED[@]}"; do
 
     # 解包启动也是冒烟测试。--no-test 仍完整校验包结构、校验和和变体隔离。
     if [ "${CAN_RUN_PACKAGE}" -eq 1 ] && [ "${RUN_SMOKE}" -eq 1 ]; then
-        RUN_DIR="${WORK}/run"
+        PREFIX_N="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${WORK}/manifest" | head -n1 | tr -d '[:space:]')"
+        case "${PREFIX_N}" in nas-webterm|nas-webterm-ai) ;; *) fail "${NAME} 的 appname 不正确" ;; esac
+        RUN_DIR="${TMP_DIR}/${PREFIX_N}"
         mkdir -p "${RUN_DIR}/target" "${RUN_DIR}/var" "${RUN_DIR}/home"
         cp -a "${WORK}/cmd" "${RUN_DIR}/cmd"
         tar -xzf "${WORK}/app.tgz" -C "${RUN_DIR}/target"
-        PREFIX_N="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${WORK}/manifest" | head -n1 | tr -d '[:space:]')"
         if ! AI_CODE="$(
             export TRIM_APPDEST="${RUN_DIR}/target" TRIM_PKGVAR="${RUN_DIR}/var"
             export TRIM_PKGHOME="${RUN_DIR}/home" TRIM_APPVER="${APP_VER}"

@@ -1,12 +1,11 @@
 #!/bin/bash
-# 安装前：创建应用数据目录并清理可能残留的 socket / pid 文件。
+# 安装前：创建应用数据目录；残留 socket / pid 由启动器和服务统一处理。
 set -u
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
 
-PKG_DEST="${TRIM_APPDEST:-/var/apps/nas-webterm/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/nas-webterm/home}"
 
-mkdir -p "${PKG_VAR}" "${PKG_HOME}" 2>/dev/null
-rm -f "${PKG_DEST}/app.sock" "${PKG_VAR}/webterm.pid" 2>/dev/null
-
-exit 0
+umask 077
+mkdir -p -- "${PKG_VAR}" "${PKG_HOME}"

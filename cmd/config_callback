@@ -1,11 +1,12 @@
 #!/bin/bash
 # 设置变更后：持久化新配置并重启应用使配置生效。
 set -u
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
 
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 LOG_FILE="${PKG_VAR}/info.log"
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-mkdir -p "${PKG_VAR}" 2>/dev/null
+umask 077
 
 bash "${SCRIPT_DIR}/save_settings" || exit 1
 

@@ -1,6 +1,38 @@
 #!/bin/bash
 # 安装和设置向导共用的逐行配置写入器。
 set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+bash "${SCRIPT_DIR}/main" __check_paths || exit 1
+# Validate the same values at both wizard preflight and the actual write boundary.
+# Compare only small canonical decimal numbers; shell integer overflow is not a valid range test.
+check_range() {
+    local name="$1" value="$2" min="$3" max="$4" digits
+    if [[ "$value" =~ ^0*([0-9]+)$ ]]; then
+        digits="${BASH_REMATCH[1]}"
+        if (( ${#digits} <= ${#max} )); then
+            if (( 10#$digits >= min && 10#$digits <= max )); then return 0; fi
+        fi
+    fi
+    printf '%s 必须是 %s 至 %s 的整数\n' "$name" "$min" "$max" >&2
+    return 1
+}
+
+check_range wizard_idle_minutes "${wizard_idle_minutes:-0}" 0 10080
+check_range wizard_max_sessions "${wizard_max_sessions:-32}" 1 64
+strict="${wizard_strict_admin:-true}"
+case "${strict,,}" in
+    1|true|yes|on) strict=true ;;
+    0|false|no|off) strict=false ;;
+    *) printf '管理员身份校验开关无效\n' >&2; exit 1 ;;
+esac
+for name in wizard_default_shell wizard_default_cwd wizard_startup_command; do
+    case "${!name-}" in
+        *$'\n'* | *$'\r'*) printf '%s 必须是单行值\n' "$name" >&2; exit 1 ;;
+    esac
+done
+
+if [[ "${1-}" == --check ]]; then exit 0; fi
+umask 077
 dir="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 mkdir -p -- "${dir}"
 target="${dir}/settings.env"
@@ -8,9 +40,6 @@ tmp="$(mktemp "${dir}/.settings.XXXXXX")"
 trap 'rm -f -- "${tmp}"' EXIT
 
 write_value() {
-    case "$2" in
-        *$'\n'* | *$'\r'*) printf '%s 必须是单行值\n' "$1" >&2; return 1 ;;
-    esac
     printf '%s=%s\n' "$1" "$2"
 }
 
@@ -30,6 +59,6 @@ write_value() {
     write_value STARTUP_COMMAND "${wizard_startup_command-}"
     write_value IDLE_MINUTES "${wizard_idle_minutes:-0}"
     write_value MAX_SESSIONS "${wizard_max_sessions:-32}"
-    write_value STRICT_ADMIN "${wizard_strict_admin:-true}"
+    write_value STRICT_ADMIN "${strict}"
 } > "${tmp}"
 mv -fT -- "${tmp}" "${target}"

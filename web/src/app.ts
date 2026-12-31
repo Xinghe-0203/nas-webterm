@@ -142,11 +142,11 @@ export class App {
       },
       onState: () => undefined,
     });
-    await this.ai.init();
-    // AI 版默认收起面板，只在右下角留一个圆点入口；
-    // 普通版的 bridge 是空实现，这里什么也不会发生。
+    // Set the initial state *before* any asynchronous configuration/restore.
+    // A delayed reply must not close a panel the user has already opened.
     this.ai.setVisible(false);
     this.updateClipboardNotice();
+    await this.ai.init();
   }
 
   /**
@@ -244,8 +244,8 @@ export class App {
     if (this.tabs.length > 0) {
       const wanted = this.tabFromHash();
       const idx = wanted >= 0 ? wanted : 0;
-      this.activate(Math.min(idx, this.tabs.length - 1));
-      window.setTimeout(() => this.tabs[this.activeIndex]?.session.focus(), 60);
+      // Sessions can arrive after the user starts typing in a dialog/composer.
+      this.activate(Math.min(idx, this.tabs.length - 1), document.activeElement === document.body);
     } else {
       this.showEmpty(true);
       this.updateStatusBar();
@@ -413,7 +413,7 @@ export class App {
         if (this.tabs.some((t) => t.session.sid === s.id)) continue;
         this.createTab(null, s.id, this.sessionTitle(s));
       }
-      if (before === 0 && this.tabs.length > 0) this.activate(0);
+      if (before === 0 && this.tabs.length > 0) this.activate(0, document.activeElement === document.body);
 
       this.updateStatusBar();
     } catch {
@@ -522,6 +522,9 @@ export class App {
         if (cur) {
           cur.pid = info.pid ?? null;
           cur.dotEl.classList.remove('on');
+          // A new tab has no sid at activation. Commit the URL when *this* tab's
+          // handshake completes; a late ready for a background tab must not steal it.
+          if (cur === this.tabs[this.activeIndex]) this.updateHash(cur);
         }
         // 如果 WS 就绪帧晚到，轮询可能已把同一 sid 发现为一个标签页。保留用户
         // 最初打开的页，只释放重复页的本地视图，不向服务端 DELETE 这份 PTY。
@@ -595,7 +598,7 @@ export class App {
     return tab;
   }
 
-  private activate(index: number): void {
+  private activate(index: number, focusTerminal = true): void {
     if (index < 0 || index >= this.tabs.length) return;
     // 搜索只针对当前标签页：切走后把搜索栏和高亮一起清掉，
     // 避免在 A 标签页查的词留在 B 标签页的界面上。
@@ -613,7 +616,7 @@ export class App {
       active.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       active.session.mount(active.panel);
       if (!active.session.sid && !active.session.isExited) active.session.connect();
-      active.session.focus();
+      if (focusTerminal) active.session.focus();
       this.updateHash(active);
       this.updateConnIndicator(active.session.connState);
       this.updateStatusBar();
@@ -643,6 +646,7 @@ export class App {
     tab.panel.remove();
     if (this.tabs.length === 0) {
       this.activeIndex = -1;
+      this.updateHash(null);
       this.showEmpty(true);
       this.setBlankFlag(true);
     } else if (wasActive) {
@@ -1026,8 +1030,14 @@ export class App {
       this.tabs[this.activeIndex]?.session.refreshSize();
     });
 
+    // Browsers can suspend timers in the background or discard the page before
+    // a delayed save fires. Flush only dirty state; never erase a pending restore.
+    window.addEventListener('pagehide', () => this.flushPersist());
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        this.flushPersist();
+        return;
+      }
       // 回到前台：先补一次会话同步（后台期间可能别的设备新建/关闭了会话），
       // 隐藏的标签没有可测量的尺寸，切换到它时再恢复渲染。
       void this.syncSessions();
@@ -1128,14 +1138,20 @@ export class App {
   private showTabMenu(e: MouseEvent, index: number): void {
     const tab = this.tabs[index];
     if (!tab) return;
+    // Polling and middle-clicks can remove tabs while this menu stays open.
+    // Resolve the original tab *and PTY* at click time, never its old array slot.
+    const sid = tab.session.sid;
+    const onTarget = (action: (current: number) => void) => () => {
+      const current = this.tabs.indexOf(tab);
+      if (current >= 0 && tab.session.sid === sid) action(current);
+    };
     this.menuEl.replaceChildren();
-    this.addMenuItem('重启会话', '重新申请 PTY', () => this.restartTab(index));
-    this.addMenuItem('复制会话 ID', tab.session.sid ? '' : '尚未建立', () => {
-      const sid = tab.session.sid;
+    this.addMenuItem('重启会话', '重新申请 PTY', onTarget(current => this.restartTab(current)));
+    this.addMenuItem('复制会话 ID', sid ? '' : '尚未建立', onTarget(() => {
       if (sid) void copyText(sid);
-    });
+    }));
     this.addMenuSeparator();
-    this.addMenuItem('关闭标签页（结束会话）', 'Ctrl+Shift+W', () => void this.closeTab(index), true);
+    this.addMenuItem('关闭标签页（结束会话）', 'Ctrl+Shift+W', onTarget(current => void this.closeTab(current)), true);
     this.placeMenu(e.clientX, e.clientY);
   }
 
@@ -1225,24 +1241,28 @@ export class App {
 
   private persist(): void {
     if (this.persistTimer !== null) window.clearTimeout(this.persistTimer);
-    this.persistTimer = window.setTimeout(() => {
-      this.persistTimer = null;
-      // 只持久化**已经拿到 sid** 的标签页。
-      // 刚建好、还没收到 S_READY 的标签页 sid 是 null：如果这时候刷新页面，
-      // 恢复时会新建一个会话，原来那个没人认领、也不会被回收，成了孤儿会话。
-      const data: PersistedTab[] = this.tabs
-        .filter((t) => !!t.session.sid)
-        .map((t) => ({
-          sid: t.session.sid,
-          cmd: t.cmd,
-          title: t.title,
-        }));
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      } catch {
-        /* 隐私模式下可能不可用 */
-      }
-    }, 400);
+    this.persistTimer = window.setTimeout(() => this.flushPersist(), 400);
+  }
+
+  private flushPersist(): void {
+    if (this.persistTimer === null) return;
+    window.clearTimeout(this.persistTimer);
+    this.persistTimer = null;
+    // 只持久化**已经拿到 sid** 的标签页。
+    // 刚建好、还没收到 S_READY 的标签页 sid 是 null：如果这时候刷新页面，
+    // 恢复时会新建一个会话，原来那个没人认领、也不会被回收，成了孤儿会话。
+    const data: PersistedTab[] = this.tabs
+      .filter((t) => !!t.session.sid)
+      .map((t) => ({
+        sid: t.session.sid,
+        cmd: t.cmd,
+        title: t.title,
+      }));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      /* 隐私模式下可能不可用 */
+    }
   }
 
   private restore(): PersistedTab[] {
@@ -1312,12 +1332,11 @@ export class App {
     this.ai.toggle();
   }
 
-  private updateHash(tab: Tab): void {
-    const sid = tab.session.sid;
-    if (!sid) return;
-    const next = `#${sid}`;
+  private updateHash(tab: Tab | null): void {
+    const sid = tab?.session.sid;
+    const next = sid ? `#${sid}` : '';
     if (location.hash !== next) {
-      history.replaceState(null, '', next);
+      history.replaceState(history.state, '', next || location.pathname + location.search);
     }
   }
 
