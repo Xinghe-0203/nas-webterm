@@ -684,6 +684,10 @@ pub struct Session {
     /// 环境标记值（写进所有子孙进程的 environ，用于结束会话时清理整棵进程树）
     marker: String,
     master: Mutex<Box<dyn MasterPty + Send>>,
+    // AI-ONLY-BEGIN prompt-rcfile-field
+    #[cfg(feature = "ai")]
+    prompt_rcfile: Mutex<Option<PromptRcfile>>,
+    // AI-ONLY-END prompt-rcfile-field
     // AI-ONLY-BEGIN agent-input-state-field
     #[cfg(feature = "ai")]
     input_state: Mutex<AgentInputState>,
@@ -789,13 +793,13 @@ impl Session {
         // starship / oh-my-posh / 用户 .bashrc 会把它覆盖，标记就没了。
         // （--no-default-features 编译时下面的 cfg 把它排除在二进制之外。）
         #[cfg(feature = "ai")]
-        let mut prompt_rcfile: Option<std::path::PathBuf> = None;
+        let mut prompt_rcfile: Option<PromptRcfile> = None;
         #[cfg(feature = "ai")]
         if shell_is_bash(&shell) {
             match write_prompt_rcfile(&id, cfg.terminal_identity.as_ref()) {
                 Ok(path) => {
                     cmd.arg("--rcfile");
-                    cmd.arg(&path);
+                    cmd.arg(&path.path);
                     prompt_rcfile = Some(path);
                 }
                 Err(e) => crate::log_warn!(
@@ -812,9 +816,7 @@ impl Session {
             Err(e) => {
                 // AI-ONLY-BEGIN prompt-rcfile-cleanup-spawn-err
                 #[cfg(feature = "ai")]
-                if let Some(path) = prompt_rcfile.as_deref() {
-                    let _ = std::fs::remove_file(path);
-                }
+                drop(prompt_rcfile);
                 // AI-ONLY-END prompt-rcfile-cleanup-spawn-err
                 return Err(format!("启动 shell 失败: {}", e));
             }
@@ -835,7 +837,7 @@ impl Session {
                 let _ = child.wait();
                 // AI-ONLY-BEGIN prompt-rcfile-cleanup-identity-error
                 #[cfg(feature = "ai")]
-                remove_prompt_rcfile(&id);
+                drop(prompt_rcfile);
                 // AI-ONLY-END prompt-rcfile-cleanup-identity-error
                 return Err("未能绑定 PTY 子进程身份，已取消创建".into());
             }
@@ -853,6 +855,10 @@ impl Session {
             pid,
             marker,
             master: Mutex::new(pair.master),
+            // AI-ONLY-BEGIN prompt-rcfile-init
+            #[cfg(feature = "ai")]
+            prompt_rcfile: Mutex::new(prompt_rcfile),
+            // AI-ONLY-END prompt-rcfile-init
             // AI-ONLY-BEGIN agent-input-state-init
             #[cfg(feature = "ai")]
             input_state: Mutex::new(AgentInputState::default()),
@@ -1109,6 +1115,10 @@ impl Session {
         self.alive.store(false, Ordering::Relaxed);
         self.shutdown.store(true, Ordering::Relaxed);
         self.input_tx.bytes.close();
+        // AI-ONLY-BEGIN prompt-rcfile-exit
+        #[cfg(feature = "ai")]
+        drop(self.prompt_rcfile.lock().unwrap_or_else(|e| e.into_inner()).take());
+        // AI-ONLY-END prompt-rcfile-exit
 
         for ClientOutput { output, exited, .. } in clients.drain(..) {
             let _ = exited.send(info.clone());
@@ -1466,7 +1476,7 @@ impl Session {
         }
         // AI-ONLY-BEGIN prompt-rcfile-kill
         #[cfg(feature = "ai")]
-        remove_prompt_rcfile(&self.id);
+        drop(self.prompt_rcfile.lock().unwrap_or_else(|e| e.into_inner()).take());
         // AI-ONLY-END prompt-rcfile-kill
         crate::log_info!(
             "会话 {} 已结束 (pid={}, replay={}KB)",
@@ -1800,10 +1810,6 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(cfg: Config) -> Arc<Self> {
-        // AI-ONLY-BEGIN prompt-rcfile-startup-cleanup
-        #[cfg(feature = "ai")]
-        cleanup_stale_prompt_rcfiles();
-        // AI-ONLY-END prompt-rcfile-startup-cleanup
         Arc::new(SessionManager {
             cfg,
             sessions: Mutex::new(HashMap::new()),
@@ -2442,11 +2448,35 @@ fn scan_prompt(
 ///
 /// 标记函数放在最前面，才能拿到上一条命令真实的退出码（`$?`）。
 #[cfg(feature = "ai")]
-fn write_prompt_rcfile(session_id: &str, identity: Option<&crate::account::Identity>) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+struct PromptRcfile {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
 
-    let path = std::path::Path::new("/tmp").join(format!(".naswt-rc-{}", session_id));
+#[cfg(feature = "ai")]
+impl Drop for PromptRcfile {
+    fn drop(&mut self) {
+        // Only files this session actually created. No prefix-based sweep of
+        // shared /tmp, which could delete another user's live Bash rcfile.
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(feature = "ai")]
+fn write_prompt_rcfile(session_id: &str, identity: Option<&crate::account::Identity>) -> std::io::Result<PromptRcfile> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::ffi::OsStringExt;
+
+    // Package TMPDIR may be root-only. A random private /tmp directory is
+    // created atomically instead; its visible name MUST NOT contain the
+    // bearer session ID. The pinned ordinary account only needs traversal.
+    let mut template = b"/tmp/.naswt-rcbox-XXXXXX\0".to_vec();
+    let p = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+    if p.is_null() { return Err(std::io::Error::last_os_error()); }
+    let dir = std::path::PathBuf::from(std::ffi::OsString::from_vec(template[..template.len()-1].to_vec()));
+    let rc = PromptRcfile { path: dir.join(format!(".naswt-rc-{}", session_id)), dir };
     let body = format!(
         r#"# nas-webterm: AI 完成标记（会话 {sid}，勿手改）
 if [ -r "$HOME/.bashrc" ]; then
@@ -2467,47 +2497,15 @@ esac
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)?;
-    let result = f.write_all(body.as_bytes()).and_then(|()|
-        if let Some(id) = identity { id.assign_rcfile(&f) } else { Ok(()) });
-    if let Err(e) = result { let _ = std::fs::remove_file(&path); return Err(e); }
-    Ok(path)
-}
-
-/// 会话结束时删掉 rcfile。里面没有秘密，但没必要留垃圾文件。
-#[cfg(feature = "ai")]
-fn remove_prompt_rcfile(session_id: &str) {
-    let path = std::path::Path::new("/tmp").join(format!(".naswt-rc-{}", session_id));
-    let _ = std::fs::remove_file(path);
-}
-
-/// 清理上次运行遗留的 rcfile（服务被 SIGKILL / OOM 时来不及逐个删）。
-#[cfg(feature = "ai")]
-fn cleanup_stale_prompt_rcfiles() {
-    let dir = std::path::Path::new("/tmp");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some((seq, nonce)) = name.strip_prefix(".naswt-rc-s").and_then(|s| s.split_once('-')) else { continue };
-        if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) || nonce.len() != 32 ||
-            !nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue; }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-        if !meta.is_file() { continue; }
-        let Ok(modified) = meta.modified() else { continue };
-        if now.duration_since(modified).unwrap_or_default().as_secs() > 3600
-            && std::fs::remove_file(entry.path()).is_ok()
-        {
-            removed += 1;
+        .open(&rc.path)?;
+    f.write_all(body.as_bytes())?;
+    if let Some(id) = identity {
+        id.assign_rcfile(&f)?;
+        if id.uid != unsafe { libc::geteuid() } {
+            std::fs::set_permissions(&rc.dir, std::fs::Permissions::from_mode(0o711))?;
         }
     }
-    if removed > 0 {
-        crate::log_info!("清理了 {} 个上次运行遗留的 bash rcfile", removed);
-    }
+    Ok(rc)
 }
 // AI-ONLY-END prompt-rcfile
 
@@ -3364,7 +3362,7 @@ mod ansi_tests {
 
 #[cfg(all(test, feature = "ai"))]
 mod prompt_rcfile_tests {
-    use super::{remove_prompt_rcfile, write_prompt_rcfile};
+    use super::write_prompt_rcfile;
 
     #[test]
     fn prompt_scan_resumes_across_every_split_and_ignores_other_owner() {
@@ -3387,7 +3385,10 @@ mod prompt_rcfile_tests {
     #[test]
     fn rcfile_loads_user_bashrc_and_prepends_marker() {
         let sid = format!("s-test-rc-{}", std::process::id());
-        let path = write_prompt_rcfile(&sid, None).expect("应该能写出 rcfile");
+        let rc = write_prompt_rcfile(&sid, None).expect("应该能写出 rcfile");
+        let path = rc.path.clone();
+        let dir = rc.dir.clone();
+        assert!(!dir.to_string_lossy().contains(&sid));
         let body = std::fs::read_to_string(&path).expect("读回 rcfile");
         // 用户自己的 bashrc 要先加载（提示符主题、别名、环境都不能丢）
         assert!(
@@ -3413,7 +3414,12 @@ mod prompt_rcfile_tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "rcfile 权限应为 0600: {mode:o}");
 
-        remove_prompt_rcfile(&sid);
-        assert!(!path.exists(), "会话结束后 rcfile 应被删除");
+        let dir_mode = std::fs::metadata(&dir).expect("stat directory").permissions().mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "private rcfile directory");
+        let other = write_prompt_rcfile(&sid, None).expect("independent rcfile");
+        assert_ne!(dir, other.dir);
+        drop(rc);
+        assert!(!path.exists() && !dir.exists(), "会话结束后 rcfile 与其目录应被删除");
+        assert!(other.path.exists(), "独立实例的脚本不应被删除");
     }
 }

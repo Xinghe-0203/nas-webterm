@@ -8,8 +8,12 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
     js = Path(tmp) / 'dialog.js'
     subprocess.run([str(root/'web/node_modules/.bin/esbuild'), str(root/'web/src/persistent-workspace.ts'),
         '--bundle', '--format=iife', '--global-name=Dialog', f'--outfile={js}'], check=True)
-    browser = p.chromium.launch(executable_path=os.environ.get('CHROME_BIN') or shutil.which('chromium'), headless=True,
-        args=['--no-sandbox','--disable-dev-shm-usage','--no-zygote','--disable-gpu','--single-process'])
+    args = ['--no-sandbox', '--disable-dev-shm-usage']
+    # The managed development sandbox may require a single process, but forcing
+    # it on native Chrome CI can crash GPU/renderer startup before the page.
+    if os.environ.get('WT_CHROME_SINGLE_PROCESS') == '1':
+        args += ['--no-zygote', '--disable-gpu', '--single-process']
+    browser = p.chromium.launch(executable_path=os.environ.get('CHROME_BIN') or shutil.which('chromium'), headless=True, args=args)
     try:
         page = browser.new_page()
         errors = []

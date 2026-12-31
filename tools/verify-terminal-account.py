@@ -106,6 +106,7 @@ dest=Path(sys.argv[1]); tmp=dest.with_suffix('.tmp'); tmp.write_text(json.dumps(
                     f'python3 {shlex.quote(str(inspector))} {shlex.quote(str(dest))} {shlex.quote(str(secret))} "$m"')
             status, session = api(sock,"POST","sessions",{"cmd":code})
             check(status==200, session); sid=session["data"]["id"]
+            rc = None
             try:
                 for _ in range(100):
                     if dest.is_file():
@@ -118,12 +119,26 @@ dest=Path(sys.argv[1]); tmp=dest.with_suffix('.tmp'); tmp.write_text(json.dumps(
                 check(not data["leaked"] and not data["tmp_leaked"] and data["tty_uid"]==uid, data)
                 check(data["can_read"]==(uid==0) and data["shell"]==which_shell, data)
                 check((data["marker"]=="loaded")==expect_ai_marker, data)
+                if expect_ai_marker:
+                    # Inspect the precise running Bash --rcfile rather than
+                    # enumerating other users' temporary files.
+                    argv = Path(f"/proc/{session['data']['pid']}/cmdline").read_bytes().split(b"\0")
+                    rc = Path(os.fsdecode(argv[argv.index(b"--rcfile")+1]))
+                    check(rc.parent.parent==Path("/tmp") and rc.parent.name.startswith(".naswt-rcbox-")
+                          and rc.name==f".naswt-rc-{sid}" and sid not in rc.parent.name, rc)
+                    f, d = rc.lstat(), rc.parent.lstat()
+                    check(stat.S_ISREG(f.st_mode) and f.st_nlink==1 and f.st_uid==uid
+                          and stat.S_IMODE(f.st_mode)==0o600 and stat.S_ISDIR(d.st_mode)
+                          and d.st_uid==0 and stat.S_IMODE(d.st_mode)==(0o700 if uid==0 else 0o711)
+                          and f"nas-webterm-prompt:{sid};" in rc.read_text(), "rcfile ownership/mode/session")
                 if uid != 0:
                     check(data["NoNewPrivs"] == [1] and not any(data["caps"].values()) and data["cwd"]==str(cwd), data)
                     check(set(data["Groups"])==set(os.getgrouplist(expected.pw_name,expected.pw_gid)), data)
                 return sid
             finally:
                 api(sock,"DELETE","sessions/"+sid)
+                if rc is not None:
+                    check(not rc.exists() and not rc.parent.exists(), "own Bash rcfile was not cleaned")
         # No unmanaged/development root server, including on loopback.
         bare=subprocess.run([str(exe), "--port", "18989"], env=args, capture_output=True, timeout=5)
         check(bare.returncode != 0, "unmanaged root service accepted")
