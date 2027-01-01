@@ -6,7 +6,7 @@ import { ThinkingTable } from './thinking-table';
  * 面板像聊天软件：助手消息带头像，思考过程做成和命令卡片一样的下拉卡片，
  * 命令本身仍是一张可折叠卡片。
  *
- * 视觉尺寸（宽度/高度）可拖动左上角调整，记忆在 localStorage。
+ * 桌面浮窗可从左上角调整大小并记忆尺寸；触屏手机用独立的半屏/全屏抽屉。
  */
 
 import { renderMarkdown, renderMarkdownParts } from './md-html';
@@ -57,9 +57,13 @@ export interface StepResult {
 
 type Status = 'idle' | 'thinking' | 'waiting' | 'running' | 'error';
 
+let nextDisclosure = 0;
 const SIZE_KEY = 'nas-webterm.aiBubble';
 const MIN_W = 320;
 const MIN_H = 340;
+// Use the primary pointer, not any-pointer: a desktop with a secondary touch
+// screen keeps its floating panel. Landscape phones have a wider CSS viewport.
+const SHEET_MEDIA = '(pointer: coarse) and (max-width: 1100px)';
 
 /** 进行中的步骤和历史记录使用相同的标题栏。 */
 function activityHeader(expanded: boolean, command?: { text: string; step: number }) {
@@ -114,6 +118,11 @@ const STATUS_TEXT: Record<Status, string> = {
 export class AiPanel {
   private root: HTMLElement;
   private thread: HTMLElement;
+  private sheetMode = matchMedia(SHEET_MEDIA);
+  private sheetHandle: HTMLButtonElement;
+  private sheetFull = false;
+  private closeSheet: (() => void) | null = null;
+  private cancelSheetDrag: () => void = () => {};
   private stateEl: HTMLElement;
   private dotEl: HTMLElement;
   private scopeEl: HTMLElement;
@@ -157,6 +166,11 @@ export class AiPanel {
     grip.setAttribute('aria-hidden', 'true');
     this.root.append(grip);
     this.bindResize(grip);
+
+    this.sheetHandle = this.makeSheetHandle();
+    this.root.append(this.sheetHandle);
+    this.sheetMode.addEventListener('change', () => this.syncSheetMode());
+    this.syncSheetMode();
 
     const head = document.createElement('div');
     head.className = 'ai-head';
@@ -262,6 +276,7 @@ export class AiPanel {
   /** 顶部三个按钮的回调。 */
   bindHeader(onNew: () => void, onSettings: () => void, onClose: () => void): void {
     this.onOpenSettings = onSettings;
+    this.closeSheet = onClose;
     this.root.querySelector('#ai-panel-new')?.addEventListener('click', onNew);
     this.root.querySelector('#ai-panel-settings')?.addEventListener('click', onSettings);
     this.root.querySelector('#ai-panel-close')?.addEventListener('click', onClose);
@@ -398,6 +413,7 @@ export class AiPanel {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
+    if (cmd.danger) card.dataset.risk = 'high';
     const unknown = typeof cmd.exitCode !== 'number';
     const failed = cmd.timedOut || (!unknown && cmd.exitCode !== 0);
     card.dataset.state = failed ? 'error' : unknown ? 'stopped' : 'done';
@@ -428,12 +444,14 @@ export class AiPanel {
     }
     const cmdBlock = document.createElement('pre');
     cmdBlock.className = 'ai-step-code';
+    cmdBlock.setAttribute('aria-label', '命令原文');
     cmdBlock.textContent = cmd.command;
     body.append(cmdBlock);
 
     if (cmd.output.trim()) {
       const output = document.createElement('pre');
       output.className = 'ai-step-output';
+      output.setAttribute('aria-label', '终端输出');
       output.textContent = cmd.output.trim();
       body.append(output);
     }
@@ -456,7 +474,11 @@ export class AiPanel {
   }
 
   setVisible(visible: boolean): void {
-    if (!visible) this.disarmApprovals();
+    if (!visible) {
+      this.cancelSheetDrag();
+      this.disarmApprovals(); // Hiding cancels an in-flight grant, never the proposal or the task.
+      this.setSheetSize(false);
+    }
     this.root.hidden = !visible;
     // display:none 时无法测量历史回显；重新打开时也要刷新回底提示。
     if (visible) this.maybeScrollToEnd();
@@ -590,6 +612,7 @@ export class AiPanel {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
+    if (cmd.danger) card.dataset.risk = 'high';
     card.dataset.state = auto ? 'queued' : 'pending';
 
     const { head, label, state: stateEl, setCommand } = activityHeader(!auto, { text: cmd.command, step });
@@ -613,7 +636,7 @@ export class AiPanel {
     const needsProof = cmd.requiresSecondConfirmation === true || cmd.danger;
     if (needsProof) {
       const warn = document.createElement('p');
-      warn.className = 'ai-step-danger';
+      warn.className = cmd.danger ? 'ai-step-danger' : 'ai-step-caution';
       warn.textContent = cmd.danger ? '高风险命令 · ' + (cmd.reason || '请仔细核对原文') :
         '管理员或身份未确认的终端。请核对命令；点击「确认执行」仅批准本条。';
       body.append(warn);
@@ -621,11 +644,13 @@ export class AiPanel {
 
     const cmdBlock = document.createElement('pre');
     cmdBlock.className = 'ai-step-code';
+    cmdBlock.setAttribute('aria-label', '命令原文');
     cmdBlock.textContent = cmd.command;
     body.append(cmdBlock);
 
     const output = document.createElement('pre');
     output.className = 'ai-step-output';
+    output.setAttribute('aria-label', '终端输出');
     output.hidden = true;
     body.append(output);
 
@@ -906,7 +931,114 @@ export class AiPanel {
 
   /** 让输入框拿到焦点。 */
   focusInput(): void {
-    this.input.focus();
+    this.input.focus({ preventScroll: true });
+  }
+
+  /** The opening gesture shouldn't launch a second (soft) keyboard over the chat. */
+  focusWhenOpened(): void {
+    if (this.useSheet) this.sheetHandle.focus({ preventScroll: true });
+    else this.focusInput();
+  }
+
+  private get useSheet(): boolean {
+    // fnOS can request a desktop-width document on a physical phone.
+    const shortSide = Math.min(screen.width, screen.height);
+    return this.sheetMode.matches || (navigator.maxTouchPoints > 0 && shortSide > 0 && shortSide <= 640);
+  }
+
+  private setSheetSize(full: boolean): void {
+    this.sheetFull = full;
+    this.root.dataset.sheetSize = full ? 'full' : 'half';
+    this.sheetHandle.setAttribute('aria-pressed', String(full));
+    this.sheetHandle.querySelector('.ai-sheet-action')!.textContent = full ? '半屏' : '全屏';
+  }
+
+  private syncSheetMode(): void {
+    this.cancelSheetDrag();
+    this.root.toggleAttribute('data-sheet', this.useSheet);
+    this.setSheetSize(false);
+  }
+
+  private makeSheetHandle(): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'ai-sheet-handle';
+    button.setAttribute('aria-label', '全屏显示 AI 助手');
+    button.setAttribute('aria-controls', this.root.id);
+    button.title = '轻点切换半屏和全屏；上拖展开，下拖收起';
+    for (const [cls, text] of [['ai-sheet-title', 'AI 助手'], ['ai-sheet-grip', ''], ['ai-sheet-action', '全屏']]) {
+      const span = document.createElement('span');
+      span.className = cls; span.textContent = text;
+      span.setAttribute('aria-hidden', 'true'); button.append(span);
+    }
+    // Resize only this absolute overlay, bounded by its workspace. The app
+    // already sizes that workspace to the visual viewport when the IME opens.
+    // Do not resize #app, the PTY, or observe our own changing dimensions.
+    let pointer = -1, startY = 0, startHeight = 0, limit = 0, distance = 0, frame = 0;
+    let suppressClick = false;
+    const clear = () => {
+      const id = pointer; pointer = -1;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      if (id >= 0 && button.hasPointerCapture(id)) button.releasePointerCapture(id);
+      this.root.style.removeProperty('--sheet-drag-height');
+      this.root.removeAttribute('data-sheet-drag');
+    };
+    this.cancelSheetDrag = clear;
+    button.addEventListener('pointerdown', e => {
+      if (!this.useSheet || pointer >= 0 || !e.isPrimary || e.button !== 0) return;
+      suppressClick = false;
+      pointer = e.pointerId; startY = e.clientY; distance = 0;
+      const box = this.root.getBoundingClientRect();
+      startHeight = box.height;
+      limit = Math.max(1, box.bottom - (this.root.parentElement?.getBoundingClientRect().top ?? 0) - 4);
+      button.setPointerCapture(pointer);
+      // A resize must not move focus away from a draft or bring up the IME.
+      e.preventDefault();
+    });
+    button.addEventListener('pointermove', e => {
+      if (e.pointerId !== pointer) return;
+      distance = e.clientY - startY;
+      if (!suppressClick && Math.abs(distance) < 7) return;
+      suppressClick = true;
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        this.root.setAttribute('data-sheet-drag', '');
+        this.root.style.setProperty('--sheet-drag-height', Math.max(64, Math.min(limit, startHeight - distance)) + 'px');
+      });
+    });
+    button.addEventListener('pointerup', e => {
+      if (e.pointerId !== pointer) return;
+      const delta = e.clientY - startY;
+      const threshold = Math.min(64, Math.max(28, startHeight * 0.12));
+      const snapped = Math.abs(delta) >= threshold;
+      suppressClick ||= snapped;
+      clear();
+      if (!snapped) {
+        if (e.pointerType === 'touch' && !suppressClick) {
+          suppressClick = true;
+          this.setSheetSize(!this.sheetFull); // handle taps even after Android's post-swipe click suppression
+        }
+        return;
+      }
+      if (delta < 0) this.setSheetSize(true);
+      else if (this.sheetFull) this.setSheetSize(false);
+      else this.closeSheet?.();
+    });
+    const cancel = (e: PointerEvent) => { if (e.pointerId === pointer) { suppressClick = true; clear(); } };
+    button.addEventListener('pointercancel', cancel);
+    button.addEventListener('lostpointercapture', cancel);
+    // The touchend target remains this handle even if the geometry changed
+    // at pointerup. Suppress a delayed compatibility click on the new target.
+    button.addEventListener('touchend', e => {
+      if (suppressClick && e.cancelable) e.preventDefault();
+    }, {passive:false});
+    button.addEventListener('click', e => {
+      // A browser may synthesize a click after a swipe. Do not let that click
+      // immediately reverse the snap. Keyboard activation has detail zero.
+      if (e.detail && suppressClick) { suppressClick = false; return; }
+      this.setSheetSize(!this.sheetFull);
+    });
+    return button;
   }
 
   // ------------------------------------------------------------------ 内部
@@ -1160,6 +1292,8 @@ export class AiPanel {
 
   /** 实时卡片和历史卡片共用同一种开合行为。返回事件收尾时的处理函数。 */
   private bindDisclosure(head: HTMLButtonElement, body: HTMLElement): () => void {
+    if (!body.id) body.id = 'ai-panel-detail-' + (++nextDisclosure);
+    head.setAttribute('aria-controls', body.id);
     let touched = false;
     const setExpanded = (open: boolean) => {
       body.hidden = !open;

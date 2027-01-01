@@ -105,8 +105,11 @@ jobs:
             "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-browser-gateway-proof.py rust/target/debug/nas-webterm "$RUNNER_TEMP/touch-ui-$edition"
             WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-mobile-keys.py
             WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-clipboard-iframe.py
+            WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-footer-theme.py
+            WT_TEST_WEBGL=1 WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-viewport-switch.py
             if [[ "$edition" = ai ]]; then
               WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-thought-table.py
+              WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-ai-sheet.py
               WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-agent-policy-ui.py
             fi
           done

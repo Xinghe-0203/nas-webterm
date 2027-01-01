@@ -113,3 +113,10 @@ python3 tools/verify-codex-scroll.py
 - 本轮并未验证真实模型服务、实际 fnOS 安装和多日挂起。云端无法进行 Unix socket 冒烟，因此回环 HTTP/WS 结果不代替安装包实机验收。
 
 参考：[xterm.js 6.0.0 发布说明](https://github.com/xtermjs/xterm.js/releases/tag/6.0.0)、[xterm.js 流量控制](https://xtermjs.org/docs/guides/flowcontrol/)、[DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。
+
+### v1.3.11 追加浏览器回归
+
+- 模拟飞牛宿主尺寸变化、桌面模式、真实缩放和 WebGL 上下文丢失，检查同一 PTY 与终端末行；不代表实体飞牛 App 的验收。
+- 手机 AI 三档面板（半屏、全屏、收起）、触摸拖动、键盘与无障碍按钮，保留草稿与任务、审批状态。
+- 深浅色和跟随系统主题、窄屏底栏路径截断及完整详情、默认键栏收起。
+- 实时和历史思考表格的两层折叠、状态与滚动位置。

@@ -16,4 +16,4 @@ micro_app             = true
 checkport             = false
 disable_authorization_path = true
 ctl_stop              = true
-changelog             = 1.3.11：AI 命令一次确认、无效命令安全纠错、默认新会话与移动键栏收起、思考过程逐轮表格。
+changelog             = 1.3.11：AI 命令一次确认与安全纠错、思考逐轮表格、手机可拖动 AI 面板、飞牛桌面模式重排、响应式底栏与主题。

@@ -100,7 +100,30 @@ export class AiBridgeImpl implements AiBridge {
   async init(): Promise<void> {
     const { base, getSid, settingsEl, onState } = this.deps;
 
-    document.getElementById('ai-launcher')?.addEventListener('click', () => this.toggle());
+    const opener = document.getElementById('ai-launcher');
+    if (opener) {
+      const open = () => { if (!this.panel.visible) this.toggle(); };
+      opener.addEventListener('click', open); // native keyboard/assistive tech and fine pointers
+      // Android WebViews can suppress the compatibility click immediately after
+      // a sheet swipe even though a complete, stationary touchscreen tap arrived.
+      let tap: {id: number; x: number; y: number} | undefined;
+      opener.addEventListener('touchstart', e => {
+        const finger = e.touches[0];
+        tap = e.touches.length === 1 ? {id:finger.identifier,x:finger.clientX,y:finger.clientY} : undefined;
+      }, {passive:true});
+      opener.addEventListener('touchcancel', () => { tap = undefined; });
+      opener.addEventListener('touchend', e => {
+        const start = tap; tap = undefined;
+        const end = e.changedTouches[0];
+        if (!start || !end || start.id !== end.identifier || e.touches.length || !e.cancelable ||
+            Math.hypot(end.clientX-start.x, end.clientY-start.y) > 8 ||
+            !opener.contains(document.elementFromPoint(end.clientX,end.clientY))) return;
+        // The launcher is hidden on open; do not let a delayed synthetic click
+        // hit the neighbouring footer control that just moved into this slot.
+        e.preventDefault();
+        open();
+      }, {passive:false});
+    }
     this.panel.bindHeader(
       () => this.reset(),
       () => this.openSettings(),
@@ -167,6 +190,7 @@ export class AiBridgeImpl implements AiBridge {
 
   setVisible(visible: boolean): void {
     const launcher = document.getElementById('ai-launcher');
+    const opening = visible && !this.panel.visible;
     const returnFocus = !visible && this.deps.panelRoot.contains(document.activeElement);
     if (!visible && this.panel.visible) this.resumeOnOpen = !!this.runner?.isBusy;
     if (visible) this.resumeOnOpen = false;
@@ -175,8 +199,8 @@ export class AiBridgeImpl implements AiBridge {
       launcher.hidden = visible;
       launcher.setAttribute('aria-expanded', String(visible));
     }
-    if (visible) this.panel.focusInput();
-    else if (returnFocus) launcher?.focus();
+    if (opening) this.panel.focusWhenOpened();
+    else if (returnFocus) launcher?.focus({ preventScroll: true });
   }
 
   /** 任务进行时，右下角的圆点呈呼吸动效。 */
@@ -214,7 +238,7 @@ export class AiBridgeImpl implements AiBridge {
     this.runner?.stop();
     this.runner?.reset();
     this.panel.reset();
-    this.panel.focusInput();
+    this.panel.focusWhenOpened();
   }
 
   /** 打开「聊天记录」：列出服务端保存的所有会话。 */
@@ -393,9 +417,9 @@ export class AiBridgeImpl implements AiBridge {
     }
     this.runner?.stop();
     this.runner?.openConversation(conv);
-    this.setVisible(true);
-    this.panel.focusInput();
     this.closeHistory();
+    this.setVisible(true);
+    this.panel.focusWhenOpened();
   }
 
   /** 清空全部聊天记录。 */

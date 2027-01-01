@@ -144,14 +144,29 @@ export class TouchKeys {
     // Keep the existing mobile clipboard notice above, not across, the last terminal row.
     new ResizeObserver(() => app.style.setProperty('--touch-keys-height', this.root.offsetHeight + 'px'))
       .observe(this.root);
-    // Some mobile browsers resize only the visual viewport when their IME appears.
+    // CSS dvh is authoritative, including inside the fnOS desktop iframe. Only
+    // constrain it for an unzoomed visual viewport smaller than its own layout
+    // viewport (e.g. the Android IME). Never carry those pixels through zoom,
+    // desktop-site mode, orientation changes or a page restored from cache.
     const vv = window.visualViewport;
+    let viewportFrame: number | null = null;
     const fitKeyboard = () => {
-      if (vv && Math.abs(vv.scale - 1) < .01) {
-        app.style.setProperty('--touch-viewport-height', Math.floor(vv.height) + 'px');
+      viewportFrame = null;
+      const { clientWidth: w, clientHeight: h } = document.documentElement;
+      const value = vv && Math.abs(vv.scale - 1) < .01 && Math.abs(vv.width - w) < 2 &&
+        vv.height > 0 && vv.height + 1 < h ? Math.floor(vv.height) + 'px' : '';
+      if (app.style.getPropertyValue('--touch-viewport-height') !== value) {
+        if (value) app.style.setProperty('--touch-viewport-height', value);
+        else app.style.removeProperty('--touch-viewport-height');
       }
     };
-    vv?.addEventListener('resize', fitKeyboard);
+    const scheduleViewport = () => {
+      if (viewportFrame === null) viewportFrame = requestAnimationFrame(fitKeyboard);
+    };
+    vv?.addEventListener('resize', scheduleViewport);
+    window.addEventListener('resize', scheduleViewport);
+    window.addEventListener('pageshow', scheduleViewport);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleViewport(); });
     fitKeyboard();
     this.render();
   }
