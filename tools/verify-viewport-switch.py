@@ -33,7 +33,13 @@ while True:
 GEOMETRY = """() => {
   const app = document.getElementById('app'), s = window.__webterm__.activeSession(), t = s.term;
   const g = e => Math.round(e.getBoundingClientRect().height);
+  const screen = t.element.querySelector('.xterm-screen').getBoundingClientRect();
+  const parent = getComputedStyle(t.element.parentElement), element = getComputedStyle(t.element);
+  const fit = s.fitAddon.proposeDimensions();
   return {h: g(app), layout: document.documentElement.clientHeight, w: app.clientWidth, c: t.cols, r: t.rows,
+    fitC: fit?.cols, fitR: fit?.rows, screenW: screen.width, screenH: screen.height,
+    paneW: parseFloat(parent.width) - parseFloat(element.paddingLeft) - parseFloat(element.paddingRight),
+    paneH: parseFloat(parent.height) - parseFloat(element.paddingTop) - parseFloat(element.paddingBottom),
     inset: app.style.getPropertyValue('--touch-viewport-height'), sid: s.sid, top: t.buffer.active.viewportY,
     end: t.buffer.active.baseY, first: t.buffer.active.getLine(0)?.translateToString(true)};
 }"""
@@ -53,10 +59,41 @@ def check(home, base, browser):
     frame = page.frame(name='naswindow')
     eventually(lambda: frame.evaluate("window.__webterm__?.activeBufferText().includes('line-0199')"),
                'initial real PTY output')
-    initial = frame.evaluate(GEOMETRY)
-    def wait_h(height):
-        eventually(lambda: abs(frame.evaluate(GEOMETRY)['h'] - height) < 2,
-                   f'expected app height {height}: {frame.evaluate(GEOMETRY)}', 5)
+    def wait_geometry(width, height, wide_of=None):
+        # Layout style changes synchronously, but the real resize observer/RAF
+        # and an asynchronous font or WebGL renderer update may come later.
+        # Requiring the CSS box alone lets us sample the OLD PTY column count.
+        def ready(g):
+            if abs(g['h'] - height) >= 2 or abs(g['w'] - width) >= 2:
+                return False
+            if g['c'] < 3 or g['r'] < 2 or (g['c'], g['r']) != (g.get('fitC'), g.get('fitR')):
+                return False
+            if wide_of and not (g['c'] > wide_of['c'] and g['r'] > wide_of['r'] and not g['inset']):
+                return False
+            # Independent DOM check: rendered cells must fill the available
+            # pane (integer cells, scrollbar, fractional/device pixels).
+            return (g['paneW'] > 0 and g['paneH'] > 0 and
+                .9 * g['paneW'] <= g['screenW'] <= g['paneW'] + 2 and
+                .85 * g['paneH'] <= g['screenH'] <= g['paneH'] + 2)
+
+        # Poll real renderer after layout, not a fixed delay or the number
+        # of frames needed on this workstation. Report the last dimensions
+        # if the screen never converges.
+        last, result = None, None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            last = frame.evaluate(GEOMETRY)
+            fingerprint = tuple(last.get(k) for k in ('w', 'h', 'c', 'r', 'screenW', 'screenH', 'paneW', 'paneH'))
+            if ready(last):
+                if fingerprint == result:
+                    return last
+                result = fingerprint
+            else:
+                result = None
+            time.sleep(.05)
+        raise AssertionError(f'app, terminal fit and rendered pane did not converge to {width}x{height}: {last}')
+
+    initial = wait_geometry(390, 800)
     def ack():
         f = home / 'winsize'
         def matches():
@@ -76,7 +113,8 @@ def check(home, base, browser):
       Object.defineProperty(vv,'height',{configurable:true,get:()=>316});
       vv.dispatchEvent(new Event('resize'));
     }""")
-    wait_h(316)
+    wait_geometry(390, 316)
+    assert ack() == old_pid
     # fnOS shell enlarges its embedded window while the child reports a scaled
     # visual viewport. Old code left the 316px cap applied indefinitely.
     frame.evaluate("""() => {
@@ -84,8 +122,7 @@ def check(home, base, browser):
       visualViewport.dispatchEvent(new Event('resize'));
     }""")
     page.locator('iframe').evaluate("e=>{e.style.width='980px';e.style.height='920px'}")
-    wait_h(920)
-    wide = frame.evaluate(GEOMETRY)
+    wide = wait_geometry(980, 920, initial)
     assert wide['c'] > initial['c'] and wide['r'] > initial['r'] and not wide['inset'], wide
     assert ack() == old_pid
     # Restore genuine VisualViewport. Ordinary frame resizes/refits and hide/show
@@ -97,18 +134,19 @@ def check(home, base, browser):
     }""")
     for width, height in [(398, 680), (1024, 800), (390, 720)]:
         page.locator('iframe').evaluate("(e,[w,h])=>{e.style.width=w+'px';e.style.height=h+'px'}", [width, height])
-        wait_h(height)
-        eventually(lambda: frame.evaluate(GEOMETRY)['w'] == width, 'iframe follows width')
-        g = frame.evaluate(GEOMETRY)
+        g = wait_geometry(width, height)
         assert g['sid'] == initial['sid'] and g['top'] < g['end'] and g['first'] == initial['first'], g
+        assert ack() == old_pid
+        frame.evaluate("window.__webterm__.activeSession().term.scrollToTop()")
     page.locator('iframe').evaluate("e=>e.style.display='none'")
     page.wait_for_timeout(80)
     page.locator('iframe').evaluate("e=>e.style.display='block'")
-    wait_h(720)
+    wait_geometry(390, 720)
     assert ack() == old_pid
     page.reload()
     frame = page.frame(name='naswindow')
     eventually(lambda: frame.evaluate("window.__webterm__?.activeSession()?.connState === 'online'"), 'restored same PTY')
+    wait_geometry(390, 800)
     assert ack() == old_pid
     # A real renderer can be reset while the shell switches display mode.
     # Only inject a loss for xterm's actual, already-created WebGL context.
@@ -132,6 +170,7 @@ def check(home, base, browser):
         elapsed = time.monotonic() - lost_at
         eventually(lambda: frame.evaluate("window.viewportTestNextTaskDom !== undefined"), 'loss callback delivered')
         assert frame.evaluate('window.viewportTestNextTaskDom'), 'mobile renderer still blank on task following loss event'
+        wait_geometry(390, 800)
         assert ack() == old_pid
         print(f'PASS actual WebGL loss -> DOM rows ({elapsed:.2f}s) + same live PTY')
     else:
