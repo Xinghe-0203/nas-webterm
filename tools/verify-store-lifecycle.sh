@@ -59,6 +59,7 @@ deny hook "$cmd/install_init"; deny hook "$cmd/install_callback"; deny hook "$cm
 grep -qx 'legacy evidence' "$var/settings.env"; [[ ! -e "$state" ]]; rm "$var/settings.env"
 deny hook TRIM_RUN_UID=0 "$cmd/install_callback"
 deny hook wizard_account_mode=root wizard_account_value=ROOT "$cmd/install_callback"
+deny hook wizard_idle_minutes=not-a-number "$cmd/install_callback"; [[ ! -e "$state" ]]
 hook "$cmd/install_callback"; hook "$cmd/install_callback"
 [[ $(stat -c '%u:%a' "$state" "$state/home" | sort -u) == "$uid:700" ]]
 [[ $(stat -c '%u:%a' "$state/profile") == "$uid:600" ]]

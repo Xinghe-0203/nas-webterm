@@ -69,7 +69,7 @@ legacy_guard() {
 }
 profile_text="store-v1:$app:$uid:$gid"
 verify_state() {
-    owned_dir "$state" && owned_dir "$home" && safe_file "$state/profile" &&
+    owned_dir "$state" && owned_dir "$home" && safe_file "$state/profile" && safe_file "$state/limits" &&
         [[ $(stat -c '%s' -- "$state/profile") == "$((${#profile_text}+1))" && $(cat -- "$state/profile") == "$profile_text" ]] || fail "$legacy_error"
 }
 # Pre-apply hooks never create final directories. In particular an upgrade from
@@ -80,13 +80,21 @@ if [[ "$mode" == upgrade_init ]]; then
 fi
 base_dir "$var" && [[ -w "$var" ]] || fail "$path_error"
 legacy_guard
+limit_values() {
+    [[ $1 =~ ^(0|[1-9][0-9]{0,4})$ && $2 =~ ^[1-9][0-9]?$ ]] &&
+        (( 10#$1 <= 10080 && 10#$2 <= 64 ))
+}
+limits_error='NWT-S106：空闲时间须为 0 至 10080 分钟，并发会话须为 1 至 64；未应用无效设置。'
 if [[ "$mode" == install_callback && ! -e "$state" ]]; then
+    initial_idle=${wizard_idle_minutes:-60}; initial_max=${wizard_max_sessions:-8}
+    limit_values "$initial_idle" "$initial_max" || fail "$limits_error"
     # Commit a complete profile atomically. On failure before rename, never touch
     # pre-existing data. A non-empty/unrecognized directory blocks migration.
     tmp=$(mktemp -d -- "$var/.store-install.XXXXXXXX") || fail "$path_error"
-    trap 'rm -f -- "$tmp/profile"; rmdir -- "$tmp/home" "$tmp" 2>/dev/null || :' EXIT
+    trap 'rm -f -- "$tmp/profile" "$tmp/limits"; rmdir -- "$tmp/home" "$tmp" 2>/dev/null || :' EXIT
     mkdir -m 700 -- "$tmp/home"
     printf '%s\n' "$profile_text" > "$tmp/profile"
+    printf '%s %s\n' "$initial_idle" "$initial_max" > "$tmp/limits"
     mv -Tn -- "$tmp" "$state"
     [[ ! -d "$tmp" ]] || fail "$legacy_error"
     trap - EXIT
@@ -101,11 +109,7 @@ if [[ $mode != __supervise ]]; then
     exec 9>>"$state/lock"
     flock -x -w 20 9 || fail 'NWT-S105：另一项安装或启停操作仍在运行，请稍后重试。'
 fi
-limit_values() {
-    [[ $1 =~ ^(0|[1-9][0-9]{0,4})$ && $2 =~ ^[1-9][0-9]?$ ]] &&
-        (( 10#$1 <= 10080 && 10#$2 <= 64 ))
-}
-limits_error='NWT-S106：空闲时间须为 0 至 10080 分钟，并发会话须为 1 至 64；未应用无效设置。'
+
 idle=60; max=8
 if [[ -e "$state/limits" ]]; then
     (( $(stat -c %s -- "$state/limits") <= 32 )) || fail "$limits_error"
@@ -118,7 +122,7 @@ set_limits() {
     { printf '%s %s\n' "$1" "$2" > "$t" && mv -T -- "$t" "$state/limits"; } || { rm -f -- "$t"; return 1; }
 }
 case "$mode" in
-    install_callback) [[ -f "$state/limits" ]] || set_limits "$new_idle" "$new_max"; exit 0 ;;
+    install_callback) exit 0 ;;
     upgrade_callback|uninstall_callback|config_init) exit 0 ;;
     upgrade_init|uninstall_init) mode=stop ;;
 esac
