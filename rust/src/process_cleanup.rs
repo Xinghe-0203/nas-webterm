@@ -169,12 +169,32 @@ mod tests {
         struct Fixture(std::process::Child);
         impl Drop for Fixture { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
         let key = format!("nwt-orphan-fixture-{}", std::process::id());
-        let spawn = |app: &str| Fixture(std::process::Command::new("sleep")
-            .arg("10").env("NAS_WEBTERM_APP", app).spawn().unwrap());
+        let spawn = |app: &str| {
+            let mut fixture = Fixture(std::process::Command::new("sleep")
+                .arg("10").env("NAS_WEBTERM_APP", app).spawn().unwrap());
+            // spawn() may return before the kernel exposes the child's new
+            // environment through /proc during exec. An orphan fixture is
+            // meaningful only once the exact marker is visible to our reader.
+            // Wait for each owned child, never retry or weaken kill_orphans.
+            let process = Process::open(fixture.0.id()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(fixture.0.try_wait().unwrap().is_none(),
+                        "orphan fixture exited before its marker was visible");
+                if process.env_value(b"NAS_WEBTERM_APP=").as_deref() == Some(app.as_bytes()) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline,
+                        "orphan fixture marker did not become visible");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fixture
+        };
         let mut owned = spawn(&key);
         let mut other = spawn(&format!("{key}-other"));
         assert_eq!(kill_orphans(&key), 1);
-        assert!(owned.0.wait().is_ok());
+        use std::os::unix::process::ExitStatusExt;
+        assert!(matches!(owned.0.wait().unwrap().signal(), Some(libc::SIGTERM | libc::SIGKILL)));
         assert!(other.0.try_wait().unwrap().is_none());
     }
 }
