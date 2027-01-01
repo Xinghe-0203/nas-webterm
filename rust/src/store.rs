@@ -16,13 +16,25 @@ pub fn identity(home: &Path) -> Result<Identity, String> {
     if [0, 65534, u32::MAX].contains(&uid) || [0, 65534, u32::MAX].contains(&gid) {
         return Err("商店版必须由独立、非特权的应用账号启动，拒绝 root 或匿名身份".into());
     }
+    let mut id = Identity::lookup(name(), uid, true)?;
+    // In fnOS 1.2.1202's native App Center callbacks, passwd reports
+    // AppUsers as the NSS primary group, but all actual GIDs and supplementary
+    // groups use ONLY the edition-specific group. Do not grant AppUsers
+    // access to ordinary shell processes just because passwd mentions it.
+    let own_group = named_group(name())?.ok_or("找不到应用专用用户组")?;
+    let platform_group = named_group("AppUsers")?;
+    if Some(own_group) == platform_group
+        || !permitted_group(id.gid, &[Some(own_group), platform_group])
+        || gid != own_group
+    {
+        return Err("商店版进程必须使用本应用专属用户组，不可使用 AppUsers 共享组".into());
+    }
     let status =
         std::fs::read_to_string("/proc/self/status").map_err(|_| "不能验证应用账号权限")?;
-    validate_status(&status, uid, gid)?;
-    let mut id = Identity::lookup(name(), uid, true)?;
-    if id.gid != gid {
-        return Err("应用账号的主组不匹配".into());
-    }
+    validate_status(&status, uid, gid, &[Some(own_group)])?;
+    // Terminal launch cannot call setgroups/setgid. Preserve the verified
+    // edition-specific group as selected by the App Center, never change it.
+    id.gid = gid;
     // /var/apps/<id>/var can itself be a platform-managed symlink; the private
     // directory immediately underneath it must be a real, owned directory.
     let meta = home
@@ -51,7 +63,53 @@ pub fn identity(home: &Path) -> Result<Identity, String> {
     Ok(id)
 }
 
-fn validate_status(status: &str, uid: u32, gid: u32) -> Result<(), String> {
+fn permitted_group(gid: u32, allowed: &[Option<u32>]) -> bool {
+    ![0, 65534, u32::MAX].contains(&gid) && allowed.contains(&Some(gid))
+}
+
+fn named_group(name: &str) -> Result<Option<u32>, String> {
+    use std::ffi::{CStr, CString};
+    let input = CString::new(name).map_err(|_| "应用组名无效")?;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut gr = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(
+                input.as_ptr(),
+                gr.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err("无法确认应用用户组".into());
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        let gr = unsafe { gr.assume_init() };
+        if gr.gr_name.is_null()
+            || unsafe { CStr::from_ptr(gr.gr_name) } != input.as_c_str()
+            || [0, 65534, u32::MAX].contains(&gr.gr_gid)
+        {
+            return Err("应用用户组非法或特权过高".into());
+        }
+        return Ok(Some(gr.gr_gid));
+    }
+}
+
+fn validate_status(
+    status: &str,
+    uid: u32,
+    gid: u32,
+    allowed: &[Option<u32>],
+) -> Result<(), String> {
     let tokens = |name: &str| {
         status
             .lines()
@@ -63,9 +121,11 @@ fn validate_status(status: &str, uid: u32, gid: u32) -> Result<(), String> {
             .map(|v| v.parse::<u32>().ok())
             .collect::<Option<Vec<_>>>()
     };
-    if ids("Uid:").as_deref() != Some(&[uid; 4])
+    if !permitted_group(gid, allowed)
+        || [0, 65534, u32::MAX].contains(&uid)
+        || ids("Uid:").as_deref() != Some(&[uid; 4])
         || ids("Gid:").as_deref() != Some(&[gid; 4])
-        || !ids("Groups:").is_some_and(|ids| ids.iter().all(|v| *v == gid))
+        || !ids("Groups:").is_some_and(|ids| ids.iter().all(|v| permitted_group(*v, allowed)))
     {
         return Err("商店版禁止变更身份、自选账户或附加特权组".into());
     }
@@ -115,15 +175,47 @@ mod tests {
     #[test]
     fn identity_is_single_unprivileged_group_without_caps() {
         let ok = "Uid: 882 882 882 882\nGid: 883 883 883 883\nGroups: 883\nCapInh: 0\nCapPrm: 0\nCapEff: 0\nCapAmb: 0\n";
-        assert!(validate_status(ok, 882, 883).is_ok());
+        assert!(validate_status(ok, 882, 883, &[Some(883)]).is_ok());
         for bad in [
             ok.replace("Groups: 883", "Groups: 883 0"),
             ok.replace("CapInh: 0", "CapInh: 1"),
             ok.replace("882 882 882 882", "882 882 0 882"),
             ok.replace("CapAmb:", "Missing:"),
         ] {
-            assert!(validate_status(&bad, 882, 883).is_err());
+            assert!(validate_status(&bad, 882, 883, &[Some(883)]).is_err());
         }
+    }
+
+    #[test]
+    fn fnos_native_process_uses_only_edition_group() {
+        let status = "Uid: 999 999 999 999\nGid: 991 991 991 991\nGroups: 991\nCapInh: 0000000000000000\nCapPrm: 0\nCapEff: 0\nCapAmb: 0\n";
+        let allowed = [Some(991)];
+        assert!(validate_status(status, 999, 991, &allowed).is_ok());
+        // A valid passwd primary group (901 AppUsers) is metadata only.
+        assert!(permitted_group(901, &[Some(991), Some(901)]));
+        let shared_primary = status.replace("991 991 991 991", "901 901 901 901");
+        assert!(validate_status(&shared_primary, 999, 901, &allowed).is_err());
+        for extra in [0, 27, 901, 998, 65534, u32::MAX] {
+            let invalid = status.replace("Groups: 991", &format!("Groups: 991 {extra}"));
+            assert!(validate_status(&invalid, 999, 991, &allowed).is_err());
+        }
+        assert!(validate_status(status, 0, 991, &allowed).is_err());
+        assert!(validate_status(
+            &status.replace("991 991 991 991", "991 0 991 991"),
+            999,
+            991,
+            &allowed
+        )
+        .is_err());
+        assert!(validate_status(
+            &status.replace("CapPrm: 0", "CapPrm: 10"),
+            999,
+            991,
+            &allowed
+        )
+        .is_err());
+        assert!(!permitted_group(0, &[Some(0)]));
+        assert!(!permitted_group(65534, &[Some(65534)]));
     }
 }
 

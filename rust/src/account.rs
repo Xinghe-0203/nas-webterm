@@ -96,7 +96,10 @@ impl Identity {
                 return Err("该账户没有可用的登录 Shell 或绝对主目录".into());
             }
             let euid = unsafe { libc::geteuid() };
-            if euid != 0 && (uid != euid || pw.pw_gid != unsafe { libc::getegid() }) {
+            // fnOS runs the package under its own group rather than the
+            // account's NSS primary AppUsers group. Store checks the actual
+            // process GIDs against the edition-specific group.
+            if euid != 0 && (uid != euid || (!package && pw.pw_gid != unsafe { libc::getegid() })) {
                 return Err("服务没有权限切换到指定账户，绝不改用其他账户".into());
             }
             return Ok(Self {

@@ -34,7 +34,7 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == "$CPU" ]]
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends proot openssl python3-venv iproute2
+          sudo apt-get install -y --no-install-recommends proot openssl python3-venv iproute2 acl
           bash tools/fetch-store-fnpack.sh "$RUNNER_TEMP/fnpack"
       - name: Native store policy, PTY, and protocol unit/integration tests
         run: |

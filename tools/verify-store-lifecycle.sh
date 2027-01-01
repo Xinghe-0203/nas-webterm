@@ -19,7 +19,7 @@ v="/vol$((100000000 + RANDOM * 32768 + RANDOM))"
 mkdir -m 755 -- "$v" # fail rather than reusing any existing directory
 var="$v/@appdata/$app"; dest="$v/@appcenter/$app"; cmd="$v/cmd"
 state="$var/store-v1"; sock="$dest/app.sock"
-created_user=0; created_group=0
+created_user=0; created_group=0; created_appusers=0
 cleanup() {
     local rc=$?; trap - EXIT
     if [[ $rc != 0 && -f "$state/info.log" && ! -L "$state/info.log" ]]; then
@@ -34,26 +34,55 @@ cleanup() {
         userdel "$app" 2>/dev/null || :
     fi
     [[ $created_group != 1 ]] || groupdel "$app" 2>/dev/null || :
+    [[ $created_appusers != 1 ]] || groupdel AppUsers 2>/dev/null || :
     [[ $v =~ ^/vol[0-9]+$ ]] && rm -rf --one-file-system -- "$v"
     exit "$rc"
 }
 trap cleanup EXIT
 groupadd --system "$app"; created_group=1
-useradd --system --no-create-home --gid "$app" --home-dir /nonexistent --shell /usr/sbin/nologin "$app"; created_user=1
-uid=$(id -u "$app"); gid=$(id -g "$app")
+if [[ ${NWT_STANDALONE_GROUP:-0} == 1 ]]; then
+    run_group=$app
+    useradd --system --no-create-home --gid "$app" --home-dir /nonexistent --shell /usr/sbin/nologin "$app"
+else
+    # Match the official fnOS VM's real package identity and named ACL layout.
+    # Never reuse an existing shared system group on a non-disposable host.
+    ! getent group AppUsers >/dev/null || { echo 'Refusing an existing AppUsers group' >&2; exit 2; }
+    groupadd --system AppUsers; created_appusers=1; run_group=AppUsers
+    useradd --system --no-create-home --gid AppUsers --groups "$app" --home-dir /nonexistent --shell /usr/sbin/nologin "$app"
+fi
+created_user=1
+uid=$(id -u "$app"); app_gid=$(getent group "$app" | cut -d: -f3)
+# The official run-as=package callback overrides NSS primary AppUsers and
+# runs with package-specific real/effective GID and no other supplementary group.
+gid=$app_gid; run_group=$app
 mkdir -m 755 "$v/@appdata" "$v/@appcenter"
 cp -a -- "$stage/cmd" "$cmd"
-hook() { runuser -u "$app" -- env -i PATH="$PATH" LANG=C.UTF-8 TRIM_APPNAME="$app" TRIM_USERNAME="$app" TRIM_UID="$uid" TRIM_GID="$gid" TRIM_GROUPNAME="$app" TRIM_PKGVAR="$var" TRIM_APPDEST="$dest" "$@"; }
+hook() { setpriv --reuid "$uid" --regid "$gid" --groups "$gid" -- env -i PATH="$PATH" LANG=C.UTF-8 TRIM_APPNAME="$app" TRIM_USERNAME="$app" TRIM_UID="$uid" TRIM_GID="$app_gid" TRIM_GROUPNAME="$app" TRIM_RUN_UID="$uid" TRIM_RUN_GID="$gid" TRIM_RUN_USERNAME="$app" TRIM_RUN_GROUPNAME="$run_group" TRIM_PKGVAR="$var" TRIM_APPDEST="$dest" "$@"; }
 deny() { if "$@"; then echo 'Expected rejection, got success' >&2; exit 1; fi; }
 deny hook "TRIM_APPDEST=$v/@appcenter/not-this-package" "$cmd/install_init"
 hook "$cmd/install_init"; [[ ! -e "$var" ]]
-install -d -m 700 -o "$app" -g "$app" "$var"
-install -d -m 755 -o "$app" -g "$app" "$dest"
+install -d -m 700 -o "$uid" -g "$gid" "$var"
+install -d -m 755 -o "$uid" -g "$gid" "$dest"
+# Official store callbacks use package-owned paths with named application-
+# user ACLs. Group mode bits are ACL masks, not group:: permissions.
+setfacl -m "u:$uid:rwx" "$var" "$dest"
 cp -a -- "$stage"/app/* "$dest/"
-# Root-owned files model the most conservative package asset owner. Keep the
-# gateway target itself package-writable for the socket basename fnOS requires.
-find "$dest" -mindepth 1 -exec chown root:root {} +
+find "$dest" -mindepth 1 -exec chown "$uid:$gid" {} +
+# Exercise a root-owned application asset too (platform ownership can vary).
+setfacl -m "u:$uid:rwx" "$dest/server" "$dest/ui"
+chown root:root "$dest/ui/index.html"
+setfacl -m "u:$uid:rw-" "$dest/ui/index.html"
 deny env TRIM_APPDEST="$dest" TRIM_PKGVAR="$var" "$cmd/install_callback"
+deny hook TRIM_RUN_UID=0 "$cmd/install_callback"
+deny hook TRIM_RUN_GID=0 "$cmd/install_callback"
+deny hook TRIM_RUN_GROUPNAME=wheel "$cmd/install_callback"
+# A writable ACL for another principal is not the platform's named app grant.
+setfacl -m "g:$gid:rwx" "$var"
+deny hook "$cmd/install_callback"; [[ ! -e "$state" ]]
+setfacl -x "g:$gid" "$var"
+setfacl -m 'd:g::rwx,d:o::rwx' "$var"
+deny hook "$cmd/install_callback"; [[ ! -e "$state" ]]
+setfacl -k "$var"
 printf 'legacy evidence\n' > "$var/settings.env"; chmod 600 "$var/settings.env"
 deny hook "$cmd/install_init"; deny hook "$cmd/install_callback"; deny hook "$cmd/upgrade_init"
 grep -qx 'legacy evidence' "$var/settings.env"; [[ ! -e "$state" ]]; rm "$var/settings.env"
@@ -70,8 +99,8 @@ ln -s "$v/root-only" "$state/info.log"; deny hook "$cmd/main" start
 grep -qx ignore "$v/root-only"; rm "$state/info.log"
 # If app-center did not provision a writable socket directory, fail visibly;
 # never grant mode bits, silently open TCP, or elevate a package runtime.
-chown root:root "$dest"; deny hook "$cmd/main" start; [[ $(stat -c %u:%a -- "$dest") == 0:755 ]]
-chown "$app:$app" "$dest"
+chown root:root "$dest"; setfacl -x "u:$uid" "$dest"; chmod 755 "$dest"; deny hook "$cmd/main" start; [[ $(stat -c %u:%a -- "$dest") == 0:755 ]]
+setfacl -m "u:$uid:rwx" "$dest"
 hook TRIM_API_TOKEN=fixture-not-for-pty "$cmd/main" start; hook "$cmd/main" status; hook "$cmd/main" start
 base="http://localhost/app/$app"
 request() { curl --noproxy '*' -fsS --max-time 6 --unix-socket "$sock" -H 'X-Trim-Isadmin: true' -H 'X-Nas-Webterm-Client: 1' "$@"; }
@@ -93,14 +122,14 @@ pid=$(request -H 'Content-Type: application/json' -H 'Accept: application/json' 
 for ((try=0;try<100;try++)); do [[ -f "$state/home/pty-finished" ]] && break; sleep .1; done
 [[ -f "$state/home/pty-finished" && $(cat -- "$state/home/pty-probe") == "$app" && $(cat -- "$state/readonly-fixture") == original ]]
 read -r daemon _ < "$state/service.pid"
-python3 - "$uid" "$gid" "$daemon" "$pid" <<'PY'
+python3 - "$uid" "$gid" "$app_gid" "$daemon" "$pid" <<'PY'
 from pathlib import Path
 import sys
-uid,gid,*pids=map(int,sys.argv[1:])
+uid,gid,app_gid,*pids=map(int,sys.argv[1:])
 for pid in pids:
  s=dict(x.split(":",1) for x in Path(f"/proc/{pid}/status").read_text().splitlines())
  for k,identity in (("Uid",uid),("Gid",gid)): assert set(map(int,s[k].split()))=={identity},k
- assert set(map(int,s["Groups"].split())) <= {gid}
+ assert set(map(int,s["Groups"].split())) <= {gid,app_gid}
  assert int(s["NoNewPrivs"])==1
  for k in ("CapEff","CapPrm","CapAmb"): assert int(s[k],16)==0
 PY

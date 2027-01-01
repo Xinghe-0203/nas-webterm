@@ -11,6 +11,9 @@ cmd_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 self="$cmd_dir/main"
 dest=${TRIM_APPDEST:-/var/apps/$app/target}
 var=${TRIM_PKGVAR:-/var/apps/$app/var}
+# fnOS may append a slash to its documented directory variables. Normalize
+# that spelling only; do not resolve arbitrary or unrelated app paths.
+dest=${dest%/}; var=${var%/}
 state=$var/store-v1
 home=$state/home
 sock=$dest/app.sock
@@ -51,11 +54,42 @@ for key in wizard_account_mode wizard_account_value wizard_account_name wizard_r
 done
 owned_dir() { [[ ! -L "$1" && -d "$1" && "$(stat -c '%u:%g:%a' -- "$1")" == "$uid:$gid:700" ]]; }
 safe_file() { [[ ! -L "$1" && -f "$1" && "$(stat -c '%u:%g:%h:%a' -- "$1")" == "$uid:$gid:1:600" ]]; }
+# fnOS's named package-user ACL can make the POSIX group-mode bits show
+# a writable mask even when group:: grants no write permission. Validate the
+# actual ACL numerically. Only root and the current package UID may write;
+# default ACL inheritance is not used by fnOS for these directories and is
+# rejected so fresh state files inherit no unexpected sharing permissions.
+acl_safe() {
+    local path=$1 acl entry name who perm mask=rwx entries=0
+    local have_user=0 have_group=0 have_other=0 access
+    acl=$(LC_ALL=C getfacl -cpnE -- "$path" 2>/dev/null) || return 1
+    [[ -n $acl ]] || return 1
+    while IFS= read -r entry; do
+        if [[ $entry =~ ^mask::([r-][w-][x-])$ ]]; then mask=${BASH_REMATCH[1]}; fi
+    done <<< "$acl"
+    while IFS= read -r entry; do
+        [[ -n $entry ]] || continue
+        [[ $entry =~ ^(user|group|mask|other):([0-9]*):([r-][w-][x-])$ ]] || return 1
+        name=${BASH_REMATCH[1]}; who=${BASH_REMATCH[2]}; perm=${BASH_REMATCH[3]}; access=$mask
+        ((entries+=1))
+        case "$name:$who" in
+            mask:) continue;;
+            user:) have_user=1; continue;;
+            other:) have_other=1; access=rwx;;
+            group:) have_group=1;;
+            user:0|"user:$uid") continue;;
+            user:*|group:*) [[ -n $who ]] || return 1;;
+            *) return 1;;
+        esac
+        [[ ${perm:1:1}${access:1:1} != ww ]] || return 1
+    done <<< "$acl"
+    [[ $entries -ge 3 && $have_user == 1 && $have_group == 1 && $have_other == 1 ]]
+}
 base_dir() {
     local path=$1 owner perm
     [[ -d "$path" && -r "$path" && -x "$path" ]] || return 1
     read -r owner perm < <(stat -Lc '%u %a' -- "$path") || return 1
-    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 0022) == 0 ))
+    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 0002) == 0 )) && acl_safe "$path"
 }
 legacy_guard() {
     local f
@@ -132,7 +166,7 @@ safe_asset() {
     local p=$1 owner perm
     [[ ! -L "$p" && -f "$p" && $(stat -c '%h' -- "$p") == 1 ]] || return 1
     read -r owner perm < <(stat -c '%u %a' -- "$p") || return 1
-    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 06022) == 0 ))
+    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 06002) == 0 )) && acl_safe "$p"
 }
 prepare() {
     layout "$(realpath -e -- "$dest")" target @appcenter && base_dir "$dest" && [[ -w "$dest" ]] && base_dir "$dest/server" && base_dir "$dest/ui" &&
