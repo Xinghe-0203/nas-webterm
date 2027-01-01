@@ -27,8 +27,14 @@ printf 'fixture html\n' > "$TRIM_APPDEST/ui/index.html"
 printf 'fixture script\n' > "$TRIM_APPDEST/ui/assets/index-a-b.js"
 chmod 755 "$binary"; chmod 644 "$TRIM_APPDEST/ui/index.html" "$TRIM_APPDEST/ui/assets/index-a-b.js"
 (cd "$TRIM_APPDEST" && find server ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --) > "$alias/cmd/payload.sha256"
-setfacl -Rm "u:$uid:rwx,g::r-x,o::r-x,m::rwx" "$TRIM_APPDEST"
+setfacl -Rm "u::rwx,u:$uid:rwx,g::r-x,o::r-x,m::rwx" "$TRIM_APPDEST"
 setfacl -m "u:$uid:rwx,g::---,o::---,m::rwx" "$TRIM_PKGVAR"
+
+# The native manager applies owner::rwx even to originally 0644 UI files.
+# Assert the measured shape before testing; a different synthetic ACL is a
+# fixture error, not grounds to weaken the production compatibility check.
+[[ "$(stat -c %a "$TRIM_APPDEST/ui/index.html")" == 775 ]]
+[[ "$(stat -c %a "$TRIM_PKGVAR")" == 770 ]]
 chmod 000 "$vol" # exact native fnOS volume-root observation
 check() { "$main" __check_install_paths; }
 deny() {
