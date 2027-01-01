@@ -21,6 +21,8 @@ export interface AgentHooks {
   getSid: () => string;
   /** UI label only; authorization always uses sid.runId.step, never this value. */
   getTargetLabel?: () => string;
+  /** Store requests bind consent to the exact backend configuration; resuming a run never dispatches. */
+  getConsentScope?: () => { protocol:string; baseUrl:string; model:string; includeContext:boolean } | undefined;
   /** 右侧面板 */
   panel: AiPanel;
   /** 状态变化（顶栏按钮呼吸 / 面板头部状态） */
@@ -351,6 +353,7 @@ export class AgentRunner {
     touch: () => void,
   ): Promise<void> {
     const path = resume ? "api/ai/agent/resume" : "api/ai/agent";
+    const consentScope = resume ? undefined : this.hooks.getConsentScope?.();
     const res = await fetch(`${this.hooks.base}${path}`, {
       method: 'POST',
       credentials: 'same-origin',
@@ -359,6 +362,7 @@ export class AgentRunner {
         sid,
         text,
         messages: history,
+        ...(consentScope ? { consentScope, externalProcessingConsent: true } : {}),
         // 服务端据此把这一轮追加到同一条聊天记录里；空 = 新会话
         conversationId: this.convId,
         requestId: this.requestId,

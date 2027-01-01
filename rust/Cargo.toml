@@ -13,6 +13,8 @@ path = "src/main.rs"
 # AI 助手。普通版用 --no-default-features 编译，AI 相关代码**根本不进二进制**。
 default = ["ai"]
 ai = []
+# fnOS App Store: package user only. Cannot be disabled with a startup argument.
+store = []
 
 [dependencies]
 tokio = { version = "1", features = [

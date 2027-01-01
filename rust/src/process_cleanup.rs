@@ -95,7 +95,16 @@ fn for_each_process(mut f: impl FnMut(Process)) {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         if pid <= 1 || pid == std::process::id() { continue; }
         match Process::open(pid) {
-            Ok(process) => f(process),
+            Ok(process) => {
+                // In the package-user build, never read unrelated users' /proc
+                // stat/environment and never target them for cleanup.
+                #[cfg(feature = "store")]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !process.dir.metadata().is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) { continue; }
+                }
+                f(process);
+            },
             Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
                 crate::log_warn!("进程文件描述符不足，部分会话子进程可能尚未回收: {}", e);
                 break;

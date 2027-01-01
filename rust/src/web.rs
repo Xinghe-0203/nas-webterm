@@ -261,6 +261,9 @@ async fn app_config(State(state): State<Arc<AppState>>) -> Response {
         "data": {
             "appName": state.cfg.app_name,
             "displayName": state.cfg.display_name,
+            "executionProfile": crate::config::profile(),
+            "workspaceAttach": !cfg!(feature = "store"),
+            "aiPolicy": crate::config::ai_policy(),
             "workspaceSocket": crate::workspace::socket_label(),
             "version": state.cfg.version,
             "terminalAccount": state.cfg.terminal_identity.as_ref().map(|a| &a.name),

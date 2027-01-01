@@ -12,8 +12,13 @@ pub const AI_FEATURE: bool = true;
 #[cfg(not(feature = "ai"))]
 pub const AI_FEATURE: bool = false;
 
+pub fn profile() -> &'static str { if cfg!(feature = "store") { "store" } else { "manual" } }
+pub fn ai_policy() -> &'static str { if cfg!(feature = "store") { "readOnly" } else { "configurable" } }
+
 #[derive(Debug, Clone)]
 pub struct Config {
+    #[cfg(feature = "store")]
+    pub store_home: Option<PathBuf>,
     /// unix socket 路径（fnOS 统一网关约定为 ${TRIM_APPDEST}/app.sock）
     pub socket: PathBuf,
     /// 前端静态资源目录（${TRIM_APPDEST}/ui）
@@ -65,6 +70,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "store")]
+            store_home: None,
             socket: PathBuf::from("/tmp/nas-webterm.sock"),
             ui_dir: PathBuf::from("./ui"),
             gateway_prefix: "/app/nas-webterm".to_string(),
@@ -112,6 +119,8 @@ impl Config {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut cfg = Config::default();
         let (mut dev_host, mut dev_port) = (None, None);
+        #[cfg(feature = "store")]
+        let mut ready_fd = false;
         let mut i = 0;
         while i < args.len() {
             let key = args[i].as_str();
@@ -128,6 +137,16 @@ impl Config {
                 "--app-name" => cfg.app_name = value()?,
                 "--display-name" => cfg.display_name = value()?,
                 "--version" => cfg.version = value()?,
+                #[cfg(feature = "store")]
+                "--store-home" => cfg.store_home = Some(PathBuf::from(value()?)),
+                #[cfg(feature = "store")]
+                "--store-ready-fd" => {
+                    if value()? != "3" || ready_fd { return Err("商店版启动通知必须是唯一的 fd 3".into()); }
+                    ready_fd = true;
+                },
+                #[cfg(feature = "store")]
+                "--terminal-identity" => return Err("商店版不允许指定终端账户".into()),
+                #[cfg(not(feature = "store"))]
                 "--terminal-identity" => cfg.terminal_identity = Some(crate::account::Identity::resolve(&value()?)?),
                 "--shell" => cfg.shell = value()?,
                 "--cwd" => cfg.cwd = value()?,
@@ -174,7 +193,10 @@ impl Config {
                         .ok_or_else(|| "--require-admin 需要 true/false".to_string())?
                 }
                 // AI-ONLY-BEGIN ai-config-arg
-                "--ai-config" => cfg.ai_config = Some(PathBuf::from(value()?)),
+                "--ai-config" => {
+                    if cfg!(feature = "store") { return Err("商店版不接受磁盘 AI 设置".into()); }
+                    cfg.ai_config = Some(PathBuf::from(value()?));
+                },
                 // AI-ONLY-END ai-config-arg
                 "--help" | "-h" => {
                     return Err(usage().to_string());
@@ -207,6 +229,32 @@ impl Config {
                 Some(SocketAddr::new(ip, port))
             }
         };
+        #[cfg(feature = "store")]
+        {
+            if cfg.app_name != crate::store::name() || !(cfg.shell == "/bin/bash" || cfg.shell == "@login") {
+                return Err("商店版仅支持本应用身份和内置系统 Shell".into());
+            }
+            if !ready_fd { return Err("商店版须由应用生命周期传入 --store-ready-fd 3".into()); }
+            let home = cfg.store_home.as_deref().ok_or("商店版必须指定 --store-home")?;
+            let id = crate::store::identity(home)?;
+            if args.iter().any(|a| a == "--cwd") && !(cfg.cwd == "~" || cfg.cwd == id.home) {
+                return Err("商店版的初始工作目录必须为应用专用主目录".into());
+            }
+            let home = std::path::Path::new(&id.home);
+            for entry in [cfg.socket.parent(), Some(cfg.ui_dir.as_path()), cfg.log_file.as_deref().and_then(std::path::Path::parent)] {
+                if let Some(entry) = entry {
+                    let real = entry.canonicalize().map_err(|_| "应用服务目录无法验证")?;
+                    if real.starts_with(home) { return Err("应用服务目录不能位于终端可写工作目录内".into()); }
+                }
+            }
+            if std::env::current_exe().map_err(|_| "无法验证应用可执行路径")?.starts_with(home) {
+                return Err("服务程序不能位于终端可写工作目录内".into());
+            }
+            crate::store::check_kernel()?;
+            cfg.cwd = id.home.clone();
+            cfg.shell = id.login_shell.clone();
+            cfg.terminal_identity = Some(id);
+        }
         if let Some(id) = &cfg.terminal_identity {
             if !cfg.require_admin || cfg.socket_mode != 0o600 || cfg.socket_gid.is_some() || cfg.dev_addr.is_some() {
                 return Err("已选终端账户时只允许管理员网关和私有 0600 Unix socket".into());
@@ -265,7 +313,7 @@ pub fn usage() -> &'static str {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test,not(feature = "store")))]
 mod tests {
     use super::*;
     fn cfg(args: &[&str]) -> Result<Config, String> {

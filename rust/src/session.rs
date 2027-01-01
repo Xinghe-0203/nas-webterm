@@ -796,7 +796,12 @@ impl Session {
         let (shell, cwd) = if let Some(id) = &cfg.terminal_identity {
             // Account removal/reassignment while the supervisor is running must not
             // silently create new shells under a stale UID or daemon identity.
+            #[cfg(not(feature = "store"))]
             crate::account::Identity::resolve(&id.spec())?;
+            #[cfg(feature = "store")]
+            if crate::store::identity(std::path::Path::new(&id.home))?.spec() != id.spec() {
+                return Err("应用账号已变化，拒绝启动终端".into());
+            }
             (cfg.shell.clone(), cfg.cwd.clone())
         } else { (resolve_shell(&cfg.shell), resolve_cwd(&cfg.cwd)) };
         // 尺寸必须在这里再钳一次：HTTP / WebSocket 传进来的值未必经过校验，
@@ -841,6 +846,8 @@ impl Session {
         if let Some(id) = &cfg.terminal_identity {
             cmd.env("HOME", &id.home); cmd.env("USER", &id.name); cmd.env("LOGNAME", &id.name);
         }
+        #[cfg(feature = "store")]
+        cmd.env("TMPDIR", &cwd); // no shared writable /tmp for store PTYs
         // AI-ONLY-BEGIN prompt-rcfile-use
         // bash 的完成标记走 --rcfile：加载用户的 .bashrc 后再把标记函数
         // 插到 PROMPT_COMMAND 最前面。只靠环境变量 PROMPT_COMMAND 的话，
@@ -849,7 +856,7 @@ impl Session {
         #[cfg(feature = "ai")]
         let mut prompt_rcfile: Option<PromptRcfile> = None;
         #[cfg(feature = "ai")]
-        if shell_is_bash(&shell) {
+        if !cfg!(feature = "store") && shell_is_bash(&shell) {
             match write_prompt_rcfile(&id, cfg.terminal_identity.as_ref()) {
                 Ok(path) => {
                     cmd.arg("--rcfile");
@@ -2733,7 +2740,7 @@ mod tests {
     }
 
     // AI-ONLY-BEGIN test-agent-foreground
-    #[cfg(feature = "ai")]
+    #[cfg(all(feature = "ai",not(feature = "store")))]
     #[tokio::test]
     async fn agent_foreground_check_does_not_interrupt_a_users_program() {
         struct Cleanup(Arc<Session>);

@@ -43,9 +43,10 @@ export default defineConfig(({ command, mode }) => {
     base: './',
     resolve: {
       // 直接替换构建图的入口，不写回源码；普通版不引用任何外部 AI 模块。
-      alias: plain && !stripped
-        ? [{ find: './variant-bridge', replacement: join(srcDir, 'ai/bridge-null.ts') }]
-        : [],
+      alias: [
+        ...(plain && !stripped ? [{ find: './variant-bridge', replacement: join(srcDir, 'ai/bridge-null.ts') }] : []),
+        ...(process.env.NWT_STORE_BUILD === '1' ? [{ find: './bundled-font.css', replacement: join(srcDir, 'system-font.css') }] : []),
+      ],
     },
     plugins: [cleanOldAssets(), pageTemplate(plain, gateway)],
     build: {

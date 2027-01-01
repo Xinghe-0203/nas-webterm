@@ -13,12 +13,13 @@ use std::{
 pub struct Identity {
     pub name: String,
     pub uid: u32,
-    gid: u32,
+    pub(crate) gid: u32,
     pub home: String,
     pub login_shell: String,
 }
 
 impl Identity {
+    #[cfg(any(test,not(feature = "store")))]
     pub fn resolve(spec: &str) -> Result<Self, String> {
         let (name, uid_text) = spec
             .split_once(':')
@@ -45,7 +46,11 @@ impl Identity {
         {
             return Err("不允许将系统账号、匿名账号或 UID 0 别名作为普通终端账号".into());
         }
-        let cname = CString::new(name).unwrap();
+        Self::lookup(name, uid, false)
+    }
+
+    pub(crate) fn lookup(name: &str, uid: u32, package: bool) -> Result<Self, String> {
+        let cname = CString::new(name).map_err(|_| "账户名无效")?;
         let mut buf = vec![0u8; 4096];
         loop {
             let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -81,12 +86,12 @@ impl Identity {
             }
             let home = field(pw.pw_dir)?;
             let login_shell = field(pw.pw_shell)?;
-            if !home.starts_with('/')
+            if !package && (!home.starts_with('/')
                 || !login_shell.starts_with('/')
                 || matches!(
                     login_shell.rsplit('/').next(),
                     Some("false" | "nologin" | "true" | "")
-                )
+                ))
             {
                 return Err("该账户没有可用的登录 Shell 或绝对主目录".into());
             }
@@ -191,7 +196,16 @@ pub fn launch(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
         return Err("内部终端启动参数不完整".into());
     }
+    #[cfg(not(feature = "store"))]
     let id = Identity::resolve(&args[0])?;
+    #[cfg(feature = "store")]
+    let id = {
+        let id = crate::store::identity(Path::new(&args[1]))?;
+        if id.spec() != args[0] || id.login_shell != args[2] {
+            return Err("商店版不支持切换终端身份或 Shell".into());
+        }
+        id
+    };
     let cwd = Path::new(&args[1]);
     let shell = Path::new(&args[2]);
     if !cwd.is_absolute() || !shell.is_absolute() || (id.uid == 0 && !trusted_root_shell(shell)) {
@@ -231,6 +245,8 @@ pub fn launch(args: &[String]) -> Result<(), String> {
             return Err("登录进程的实际身份与配置不符".into());
         }
     }
+    #[cfg(feature = "store")]
+    crate::store::restrict_terminal(Path::new(&id.home))?;
     std::env::set_current_dir(cwd)
         .map_err(|e| format!("所选账号无法进入起始目录：{e}；请在应用设置中将目录改为 ~"))?;
     let mut cmd = Command::new(shell);

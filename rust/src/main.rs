@@ -13,6 +13,8 @@
 mod ai;
 // AI-ONLY-END ai-mod
 mod account;
+#[cfg(feature = "store")]
+mod store;
 mod config;
 mod log;
 mod proto;
@@ -35,7 +37,23 @@ use web::AppState;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "store")]
+    if args.as_slice() == ["--print-package-id"] {
+        println!("{}", if crate::config::AI_FEATURE { "NWT_STORE_EDITION_AI_1" } else { "NWT_STORE_EDITION_PLAIN_1" });
+        return;
+    }
+    if args.as_slice() == ["--print-profile"] {
+        println!("{}", if cfg!(feature="store") { "NWT_STORE_PROFILE_1" } else { "NWT_MANUAL_PROFILE_1" });
+        return;
+    }
+    #[cfg(feature = "store")]
+    if let Err(e) = store::harden() {
+        eprintln!("{e}"); std::process::exit(126);
+    }
     if args.first().is_some_and(|a| a == "--attach-workspace") {
+        if cfg!(feature = "store") {
+            eprintln!("商店版不接入外部 tmux 工作区"); std::process::exit(2);
+        }
         if let Err(e) = workspace::attach(&args[1..]) {
             eprintln!("持久工作区：{e}");
             std::process::exit(2);
@@ -102,6 +120,8 @@ async fn run(cfg: Config) -> Result<(), String> {
     if unsafe { libc::geteuid() } == 0 && cfg.terminal_identity.is_none() {
         return Err("以 root 运行服务时必须明确指定 --terminal-identity，并使用管理员私有 Unix 网关".into());
     }
+    #[cfg(feature = "store")]
+    let mut ready_pipe = store::ready_pipe()?;
     // Acquire the endpoint before touching shared AI state or reaping old PTYs.
     // Keep the Unix guard until every session of this process has shut down.
     let (listener, _ownership) = if let Some(addr) = cfg.dev_addr {
@@ -123,7 +143,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     // AI 版被 --no-ai 关掉时也不读 ai.json（密钥文件只在真正启用时加载）。
     // AI-ONLY-BEGIN ai-store
     #[cfg(feature = "ai")]
-    let ai_store = Arc::new(ai::AiStore::load(if cfg.no_ai { None } else { cfg.ai_config.clone() }));
+    let ai_store = Arc::new(ai::AiStore::for_runtime(if cfg.no_ai { None } else { cfg.ai_config.clone() }));
     // AI-ONLY-END ai-store
     let state = Arc::new(AppState {
         browser_proof: web::new_browser_proof().map_err(|_| "无法初始化浏览器连接保护")?,
@@ -155,11 +175,21 @@ async fn run(cfg: Config) -> Result<(), String> {
     });
 
     reap_orphans(&cfg);
+    #[cfg(feature = "store")]
+    {
+        use std::io::Write;
+        ready_pipe.write_all(b"STORE_READY\n").map_err(|_| "无法通知应用框架启动成功")?;
+        drop(ready_pipe);
+    }
     let app = app.into_make_service();
     let shutdown = shutdown_bridge(mgr.clone());
     let result = match listener {
         Listener::Dev(tcp) => serve_until_shutdown(axum::serve(tcp, app).with_graceful_shutdown(shutdown)).await,
-        Listener::Gateway(unix) => serve_until_shutdown(axum::serve(unix, app).with_graceful_shutdown(shutdown)).await,
+        Listener::Gateway(unix) => {
+            #[cfg(feature = "store")]
+            let unix = store::Gateway(unix);
+            serve_until_shutdown(axum::serve(unix, app).with_graceful_shutdown(shutdown)).await
+        },
     };
     // 先把会话全部收掉，再宣布停止：顺序反了的话，运行时会卡在等待
     // PTY 读写线程上，进程迟迟退不出去（fnOS 只能强杀）。

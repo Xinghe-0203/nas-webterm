@@ -206,6 +206,8 @@ impl AiConfig {
         serde_json::json!({
             "enabled": self.enabled,
             "readOnly": self.read_only,
+            "aiPolicy": crate::config::ai_policy(),
+            "executionProfile": crate::config::profile(),
             "protocol": self.protocol,
             "baseUrl": self.base_url,
             "model": self.model,
@@ -288,6 +290,7 @@ fn mask_key(key: &str) -> String {
 /// 配置文件的读写。用 `Mutex` 串行化，避免两个请求同时写坏文件。
 pub struct AiStore {
     path: PathBuf,
+    store_profile: bool,
     audit: Arc<audit::Audit>,
     // All HTTP config saves and final dispatches are linearized here. A completed
     // switch to advisory-only cannot race an input still waiting on PTY backpressure.
@@ -303,9 +306,16 @@ pub struct AiStore {
 impl AiStore {
     /// `path` 为 `None` 时只在内存里保存（开发模式 / 没给 `--ai-config`）。
     pub fn load(path: Option<PathBuf>) -> Self {
+        Self::load_with_policy(path, false)
+    }
+
+    pub fn for_runtime(path: Option<PathBuf>) -> Self {
+        if cfg!(feature="store") { Self::load_with_policy(None, true) } else { Self::load(path) }
+    }
+    fn load_with_policy(path: Option<PathBuf>, store_profile: bool) -> Self {
         // 上次运行被 SIGKILL / 断电时，临时 curl 配置（里面有 API Key）会留在
         // 临时目录里。启动时清掉一小时前的残留，避免密钥长期裸在磁盘上。
-        cleanup_stale_curl_conf();
+        if !store_profile { cleanup_stale_curl_conf(); }
         let mut cfg = AiConfig::default();
         if let Some(p) = path.as_deref() {
             match std::fs::read_to_string(p) {
@@ -317,10 +327,16 @@ impl AiStore {
                 Err(e) => crate::log_warn!("AI 配置读取失败，使用默认值: {}", e),
             }
         }
+        if store_profile {
+            cfg.read_only = true;
+            cfg.include_context = false;
+            cfg.memory_enabled = false;
+        }
         let history = Arc::new(history::ChatHistory::load(
             path.as_deref().map(history::history_path_for),
         ));
         let store = Self {
+            store_profile,
             audit: Arc::new(audit::Audit::new(path.as_deref())),
             dispatch_gate: Arc::new(tokio::sync::RwLock::new(())),
             config_writer: Mutex::new(()),
@@ -455,6 +471,14 @@ impl AiStore {
             cfg.memory_enabled = v;
         }
 
+        if self.store_profile {
+            if patch.get("apiKey").and_then(|v| v.as_str()) == Some("-") { cfg.enabled = false; }
+            if cfg.enabled && patch.get("externalProcessingConsent").and_then(|v| v.as_bool()) != Some(true) {
+                return Err("启用模型服务须先明确同意发送至此供应商".into());
+            }
+            if !cfg.read_only || cfg.memory_enabled { return Err("商店版为只读助手，不执行命令、不启用长期记忆".into()); }
+            if !cfg.base_url.starts_with("https://") { return Err("商店版模型接口只支持 HTTPS".into()); }
+        }
         if !self.path.as_os_str().is_empty() {
             save_to(&self.path, &cfg)?;
         }
@@ -465,7 +489,9 @@ impl AiStore {
         {
             self.memory.invalidate();
         }
-        if guard.read_only != cfg.read_only || guard.enabled != cfg.enabled {
+        if guard.read_only != cfg.read_only || guard.enabled != cfg.enabled || (self.store_profile &&
+            (guard.protocol != cfg.protocol || guard.base_url != cfg.base_url || guard.model != cfg.model ||
+             guard.include_context != cfg.include_context || guard.api_key != cfg.api_key)) {
             self.policy_epoch.send_modify(|v| *v = v.wrapping_add(1));
         }
         *guard = cfg.clone();
@@ -800,21 +826,56 @@ fn call_model_transport(
     if let Some(remaining) = budget {
         *remaining -= payload.len();
     }
+    #[cfg(not(feature = "store"))]
     let conf = write_curl_conf(cfg, &url.to_string(), timeout_secs.max(1))?;
+    #[cfg(feature = "store")]
+    let conf = {
+        if url.scheme_str() != Some("https") { return Err("商店版模型传输仅支持 HTTPS".into()); }
+        curl_settings(cfg, &url.to_string(), timeout_secs.max(1))
+    };
+    #[cfg(feature = "store")]
+    let body_fd = request_body_fd(&payload).map_err(|_| "无法以匿名内存传递模型请求体")?;
+    #[cfg(feature = "store")]
+    drop(payload);
+    #[cfg(all(test,feature="store"))]
+    let fixture_ca = store_tests::FIXTURE_CA.try_with(Clone::clone).ok();
     let stream = cfg.stream;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     tokio::spawn(async move {
         // --disable 必须是第一个参数：不加载宿主的 .curlrc，也不展开 URL 通配符。
-        let spawned = tokio::process::Command::new("curl")
-            .args(["--disable", "--globoff", "--proto", "=http,https", "--fail-with-body", "-K"])
-            .arg(&conf.0)
-            .args(["--data-binary", "@-"])
-            .kill_on_drop(true)
+        #[cfg(not(feature = "store"))]
+        let mut command = {
+            let mut c = tokio::process::Command::new("curl");
+            c.args(["--disable", "--globoff", "--proto", "=http,https", "--fail-with-body", "-K"])
+                .arg(&conf.0).args(["--data-binary", "@-"]);
+            c
+        };
+        #[cfg(feature = "store")]
+        let mut command = {
+            use std::os::fd::AsRawFd;
+            let fd = body_fd.as_raw_fd();
+            let mut c = tokio::process::Command::new("/usr/bin/curl");
+            c.env_clear().env("PATH", "/usr/bin:/bin")
+                .args(["--disable","--globoff","--proto","=https","--fail-with-body","-K","-","--data-binary"])
+                .arg(format!("@/proc/self/fd/{fd}"));
+            #[cfg(test)]
+            if let Some(ca) = fixture_ca { c.arg("--cacert").arg(ca); }
+            // Only this curl child inherits the request body. The key is fed to
+            // stdin; there is no named config file, key-bearing fd or argv entry.
+            unsafe { c.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { return Err(std::io::Error::last_os_error()); }
+                Ok(())
+            }); }
+            c
+        };
+        let spawned = command.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
+        #[cfg(feature = "store")]
+        drop(body_fd);
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -828,6 +889,8 @@ fn call_model_transport(
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        #[cfg(feature = "store")]
+        let payload = conf.into_bytes();
         let write = async move {
             stdin.write_all(&payload).await?;
             stdin.shutdown().await
@@ -849,6 +912,7 @@ fn call_model_transport(
                 tokio::try_join!(write, relay_model_output(stdout, stream, anthropic, probe, &tx), errors, child.wait())
             } => result,
         };
+        #[cfg(not(feature = "store"))]
         drop(conf);
         let (success, stderr) = match result {
             Ok((_, _, stderr, status)) => (status.success(), stderr),
@@ -901,8 +965,20 @@ async fn relay_model_output(
     Ok(())
 }
 
+#[cfg(feature="store")]
+fn request_body_fd(data: &[u8]) -> std::io::Result<std::fs::File> {
+    use std::{io::{Seek, Write}, os::fd::FromRawFd};
+    let fd = unsafe { libc::memfd_create(c"nas-webterm-request".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+    f.write_all(data)?;
+    f.rewind()?;
+    Ok(f)
+}
+#[cfg(any(test,not(feature = "store")))]
 struct CurlConfig(PathBuf);
 
+#[cfg(any(test,not(feature = "store")))]
 impl Drop for CurlConfig {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -938,20 +1014,8 @@ fn cleanup_stale_curl_conf() {
     }
 }
 
-/// 把 curl 配置写到 0600 的临时文件（密钥不进命令行，避免被 `ps` 看到）。
-fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlConfig, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let stamp = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let cfg_path = std::env::temp_dir().join(format!(".nas-webterm-ai-{}.conf", stamp));
+/// Curl config travels through a pipe in store builds, never a named file.
+fn curl_settings(cfg: &AiConfig, url: &str, timeout_secs: u64) -> String {
     // curl 配置里，值中的反斜杠和引号要转义；换行会让值提前结束并注入
     // 额外的 curl 选项，必须一并转义掉（密钥理论上不会带换行，但不该靠假设）。
     let escape = |s: &str| {
@@ -965,7 +1029,7 @@ fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlC
     } else {
         format!("header = \"Authorization: Bearer {}\"", escape(cfg.api_key.trim()))
     };
-    let conf = format!(
+    format!(
         "silent\nshow-error\nno-buffer\nhttp1.1\n\
          max-time = {}\n\
          header = \"Content-Type: application/json\"\n\
@@ -974,7 +1038,25 @@ fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlC
         timeout_secs,
         auth,
         escape(url)
+    )
+}
+
+/// 把 curl 配置写到 0600 的临时文件（密钥不进命令行，避免被 `ps` 看到）。
+#[cfg(any(test,not(feature = "store")))]
+fn write_curl_conf(cfg: &AiConfig, url: &str, timeout_secs: u64) -> Result<CurlConfig, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     );
+    let cfg_path = std::env::temp_dir().join(format!(".nas-webterm-ai-{}.conf", stamp));
+    let conf = curl_settings(cfg, url, timeout_secs);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1910,3 +1992,6 @@ mod tests {
         assert!(store.get().api_key.is_empty());
     }
 }
+
+#[cfg(all(test,feature="store"))]
+mod store_tests;

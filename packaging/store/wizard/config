@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "会话上限",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "若更改这两项，运行中的终端服务将重启，当前会话结束；请先保存工作。保留原值不会重启服务。不支持通过设置切换终端身份。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_idle_minutes",
+        "label": "离线会话保留分钟数",
+        "initValue": "",
+        "helpText": "留空不修改。0 表示不按时间回收；允许 0 至 10080。",
+        "placeholder": "留空保留当前值"
+      },
+      {
+        "type": "text",
+        "field": "wizard_max_sessions",
+        "label": "最多并发会话数",
+        "initValue": "",
+        "helpText": "留空不修改。允许 1 至 64。为避免耗尽 NAS 内存，建议先使用 8。",
+        "placeholder": "留空保留当前值"
+      }
+    ]
+  }
+]

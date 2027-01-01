@@ -1,0 +1,15 @@
+/*
+ * 内置的 Nerd Font 图标子集，不替代系统的等宽文字字体。
+ *
+ * 普通等宽字体没有 Nerd Font 私有区的码点，oh-my-posh / starship 这类
+ * 带图标的提示符会显示成一串彩色方块。带上这份子集就正常了。
+ */
+@font-face {
+  font-family: "NasWebTermNerd";
+  src: url("./fonts/nerd.woff2") format("woff2");
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+  /* 实际文件仅含私有区，虚报 ASCII 会让 xterm 用符号字体测量行高。 */
+  unicode-range: U+E000-F8FF;
+}

@@ -1,5 +1,5 @@
 //! Exercises the packaged server's gateway lifecycle (no fnOS / model API required).
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(feature="store")))] // manual-edition authentication fixture
 
 use std::{
     fs,

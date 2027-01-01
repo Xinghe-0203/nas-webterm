@@ -586,6 +586,9 @@ mod tests {
         let incomplete = NativeToolRound::default().finish(TEXT);
         assert!(incomplete.is_err());
     }
+    // This loopback HTTP fixture exercises command tools in the manual edition.
+    // Store uses TLS AND advisory-only; its real curl round-trip lives in store_tests.
+    #[cfg(not(feature="store"))]
     #[tokio::test]
     async fn real_curl_round_trip_with_both_chat_completion_transports() {
         use crate::ai::{call_model_stream_with_timeout, StreamEvent};

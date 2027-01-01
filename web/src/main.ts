@@ -1,3 +1,4 @@
+import './bundled-font.css';
 import './style.css';
 import { App } from './app';
 

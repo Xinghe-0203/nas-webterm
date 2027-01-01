@@ -1,4 +1,5 @@
 import { apiFetch as fetch } from '../browser-proof';
+import { STORE_BUILD, openBundledDocument } from '../store-access';
 /**
  * AI 版的 AI 桥接：把面板、agent、设置窗串起来。
  *
@@ -53,6 +54,35 @@ export class AiBridgeImpl implements AiBridge {
   // One dialog opening owns its draft, independently of any in-flight save.
   private settingsSession = 0;
   private configRead = 0;
+  // Acknowledgement belongs to this page and exactly this destination/data scope.
+  // It is not a credential or an authorization substitute: the server enforces policy.
+  private acceptedScope = '';
+  private get store(): boolean {return STORE_BUILD || this.cfg?.executionProfile === 'store';}
+  private scope(c: Pick<AiPublicConfig,'protocol'|'baseUrl'|'model'|'includeContext'>):string {
+    return JSON.stringify([c.protocol ?? 'openai',c.baseUrl.trim().replace(/\/+$/,''),c.model.trim(),c.includeContext === true]);
+  }
+  private showConsentScope():void {
+    if (!this.store) return;
+    const value=(id:string)=>(document.getElementById(id) as HTMLInputElement).value;
+    const detail=document.getElementById('ai-consent-scope')!;
+    try {
+      const url = new URL(value('ai-cfg-base'));
+      if(url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error();
+      const withOutput=(document.getElementById('ai-cfg-context') as HTMLInputElement).checked;
+      detail.textContent='接收端：'+url.host+' · '+(withOutput ? '包含最近终端输出' : '不附带终端输出');
+    } catch {detail.textContent = '接收端未确认，请填写有效的 HTTPS 接口地址。';}
+  }
+  private checkConsent():boolean {
+    if (!this.store) return true;
+    if (this.cfg?.executionProfile !== 'store' || this.cfg.aiPolicy !== 'readOnly' || this.cfg.readOnly !== true) {
+      this.settingsStatus('无法确认商店版服务策略，未发送请求。请检查安装包版本。','err'); return false;
+    }
+    const box=document.getElementById('ai-cfg-consent') as HTMLInputElement;
+    if (!box.checked) {
+      this.settingsStatus('请先核对接口与数据范围，再勾选同意。未发送请求。','err'); box.focus(); return false;
+    }
+    return true;
+  }
   private pendingSettingsWrite: Promise<void> | null = null;
   private probe: AbortController | null = null;
   private probeReported = false;
@@ -115,6 +145,11 @@ export class AiBridgeImpl implements AiBridge {
       base,
       getSid,
       getTargetLabel: this.deps.getTargetLabel,
+      getConsentScope: () => {
+        const c=this.cfg;
+        if (!this.store || !c || this.acceptedScope!==this.scope(c)) return undefined;
+        return {protocol:c.protocol ?? 'openai',baseUrl:c.baseUrl,model:c.model,includeContext:c.includeContext};
+      },
       panel: this.panel,
       onState: (state) => {
         this.setLauncherState(state);
@@ -160,7 +195,12 @@ export class AiBridgeImpl implements AiBridge {
 
   private applyConfig(cfg: AiPublicConfig): void {
     this.cfg = cfg;
-    this.runner?.setReadOnly(cfg.readOnly === true);
+    this.runner?.setReadOnly(this.store || cfg.readOnly === true);
+    const help = document.getElementById('ai-help-policy'), retention = document.getElementById('ai-history-retention');
+    if (this.store) {
+      if (help) help.textContent='商店版助手只提供分析和建议，不能代你执行命令。终端仍由你手动操作。';
+      if (retention) retention.textContent='仅列出本次应用运行期间的对话，应用重启后清空。';
+    }
     this.panel.setModel(cfg.model);
     this.panel.setReady(Boolean(cfg.enabled && cfg.hasKey));
   }
@@ -188,6 +228,10 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   submitText(text: string): void {
+    if (this.store && this.cfg?.enabled && this.cfg?.hasKey &&
+      (this.cfg.aiPolicy !== 'readOnly' || this.cfg.readOnly !== true || this.acceptedScope!==this.scope(this.cfg))) {
+      this.setVisible(true); this.panel.addNotice('请先在设置中核对数据去向并保存同意。本条问题尚未发送。'); this.openSettings(); return;
+    }
     if (!this.cfg?.enabled || !this.cfg?.hasKey) {
       this.setVisible(true);
       this.deps.onBlocked('AI 尚未启用或未配置 API Key。按 Ctrl+Alt+A 打开设置。');
@@ -520,6 +564,16 @@ export class AiBridgeImpl implements AiBridge {
   /** 设置弹窗的绑定（保存 / 测试连接 / 关闭 / 点遮罩关闭）。 */
   private bindSettingsUi(el: HTMLDialogElement | null): void {
     if (!el) return;
+    for (const [id,kind] of [['ai-view-privacy','privacy'],['ai-view-terms','terms']] as const) {
+      const b = el.querySelector<HTMLButtonElement>('#'+id);
+      b?.addEventListener('click',()=>openBundledDocument(this.deps.base,kind,b));
+    }
+    const consent = el.querySelector<HTMLInputElement>('#ai-cfg-consent')!;
+    for(const id of ['ai-cfg-protocol','ai-cfg-base','ai-cfg-model','ai-cfg-context']) {
+      el.querySelector('#'+id)?.addEventListener('input',()=>{consent.checked=false; this.showConsentScope();});
+      el.querySelector('#'+id)?.addEventListener('change',()=>{consent.checked=false; this.showConsentScope();});
+    }
+    consent.addEventListener('change',()=>{if(!consent.checked) this.acceptedScope='';});
     const auditBtn = el.querySelector<HTMLButtonElement>('#ai-audit-refresh')!;
     auditBtn.addEventListener('click', async () => {
       if (!this.canEditSettings() || auditBtn.disabled) return;
@@ -554,7 +608,7 @@ export class AiBridgeImpl implements AiBridge {
     el.addEventListener('change', () => this.cancelProbe());
     document.getElementById('ai-cfg-protocol')?.addEventListener('change', () => {
       this.updateProtocolUi(true);
-      this.refreshReasoning();
+      this.refreshReasoning(); this.showConsentScope();
     });
     for (const id of ['ai-cfg-model', 'ai-cfg-base']) {
       document.getElementById(id)?.addEventListener('input', () => this.refreshReasoning());
@@ -595,7 +649,7 @@ export class AiBridgeImpl implements AiBridge {
     const btn = $('ai-cfg-test') as HTMLButtonElement;
     if (!this.canEditSettings() || this.probe) return;
     const patch = this.providerFields();
-    if (!patch) return;
+    if (!patch || !this.checkConsent()) return;
     const probe = new AbortController();
     this.probe = probe;
     // The upstream probe is bounded to 20s, but the browser's connection to
@@ -614,7 +668,7 @@ export class AiBridgeImpl implements AiBridge {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(this.store ? {...patch,externalProcessingConsent:true} : patch),
       });
       const json = await res.json().catch(() => null);
       if (this.probe !== probe) return;
@@ -698,10 +752,15 @@ export class AiBridgeImpl implements AiBridge {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     const provider = this.providerFields();
-    if (!provider) return;
+    const enabled = ($('ai-cfg-enabled') as HTMLInputElement).checked;
+    const context = ($('ai-cfg-context') as HTMLInputElement).checked;
+    if (!provider || (enabled && !this.checkConsent())) return;
+    const confirmedScope = this.store && enabled ? this.scope({baseUrl:provider.baseUrl,model:provider.model,
+      protocol:this.protocol(),includeContext:context}) : '';
     const patch: Record<string, unknown> = {
       ...provider,
-      enabled: ($('ai-cfg-enabled') as HTMLInputElement).checked,
+      enabled,
+      ...(this.store ? {externalProcessingConsent:enabled} : {}),
       ...(typeof this.cfg?.readOnly === 'boolean'
         ? { readOnly: ($('ai-cfg-readonly') as HTMLInputElement).checked } : {}),
       ...(provider.protocol === 'openai' ? {
@@ -712,16 +771,17 @@ export class AiBridgeImpl implements AiBridge {
       includeContext: ($('ai-cfg-context') as HTMLInputElement).checked,
       stream: ($('ai-cfg-stream') as HTMLInputElement).checked,
       contextWindow: Number(($('ai-cfg-window') as HTMLInputElement).value),
-      memoryEnabled: ($('ai-cfg-memory') as HTMLInputElement).checked,
+      memoryEnabled: !this.store && ($('ai-cfg-memory') as HTMLInputElement).checked,
     };
     const memory = $('ai-cfg-memory-text') as HTMLTextAreaElement;
-    const changedMemory = !memory.disabled && memory.value !== memory.defaultValue ? memory.value : undefined;
+    const changedMemory = !this.store && !memory.disabled && memory.value !== memory.defaultValue ? memory.value : undefined;
     status.textContent = '保存中…';
     status.className = 'ai-cfg-status';
     try {
       // The server returns its sanitized configuration. Always write the memory
       // captured at submit, never another opening's draft after an await.
       this.applyConfig(await this.settingsRequest<AiPublicConfig>('config', patch));
+      this.acceptedScope = confirmedScope;
       if (changedMemory !== undefined) {
         try {
           await this.settingsRequest('memory', { text: changedMemory });
@@ -785,6 +845,7 @@ export class AiBridgeImpl implements AiBridge {
     $('ai-cfg-key-hint').textContent = newScope ? '不会将已保存的 Key 用于另一个协议。'
       : this.cfg?.hasKey ? `当前 Key：${this.cfg.keyMask}。更换接口地址或协议时需重新填写。`
       : '保存在服务端，不会回传到浏览器';
+    if (this.store) $('ai-cfg-key-hint').append(' 接口设置与密钥只在本次应用运行中保留；重启后需重新填写。');
     base.placeholder = native ? 'https://api.anthropic.com' : 'https://api.deepseek.com';
     model.placeholder = native ? '填写服务商提供的 Claude 模型 ID' : 'deepseek-flash';
     $('ai-cfg-models').replaceChildren(...(native ? [] : ['deepseek-flash','deepseek-v4-pro']).map(n => new Option(n,n)));
@@ -835,6 +896,20 @@ export class AiBridgeImpl implements AiBridge {
     readOnly.disabled = typeof cfg.readOnly !== 'boolean';
     $('ai-cfg-readonly-help').textContent = readOnly.disabled ? '此服务端未报告只读模式，请升级到配套的 AI 版安装包。' :
       '只限制 AI 命令，不影响手动终端或已经运行的命令。终端输出是否发送给模型，由「上下文与记忆」另行设置。';
+    const disclosure = $('ai-disclosure');
+    disclosure.hidden = !this.store;
+    if (this.store) {
+      readOnly.disabled = true; readOnly.closest('label')!.hidden = true;
+      $('ai-store-policy').hidden = !(cfg.aiPolicy === 'readOnly' && readOnly.checked);
+      $('ai-cfg-readonly-help').textContent = cfg.aiPolicy === 'readOnly' && readOnly.checked ?
+        '商店版固定为只读。助手可分析问题，但不能执行命令；不限制你手动输入。' : '未取得预期的只读策略，请核实安装包版本。';
+      ($('ai-cfg-consent') as HTMLInputElement).checked = this.acceptedScope === this.scope(cfg);
+      $('ai-audit').hidden = true;
+      $('ai-context-summary').textContent = '终端上下文';
+      $('ai-cfg-memory').closest('label')!.hidden = true;
+      $('ai-cfg-memory-text').closest('label')!.hidden = true;
+      if (!STORE_BUILD) { $('ai-view-privacy').hidden = true; $('ai-view-terms').hidden = true; }
+    }
     ($('ai-cfg-protocol') as HTMLSelectElement).value = cfg.protocol ?? 'openai';
     ($('ai-cfg-base') as HTMLInputElement).value = cfg.baseUrl;
     ($('ai-cfg-key') as HTMLInputElement).value = '';
@@ -844,11 +919,13 @@ export class AiBridgeImpl implements AiBridge {
     this.refreshReasoning(cfg.reasoningEffort ?? '');
     ($('ai-cfg-tokens') as HTMLInputElement).value = String(cfg.maxTokens);
     ($('ai-cfg-context') as HTMLInputElement).checked = cfg.includeContext;
+    this.showConsentScope();
     ($('ai-cfg-stream') as HTMLInputElement).checked = cfg.stream;
     ($('ai-cfg-window') as HTMLInputElement).value = String(cfg.contextWindow ?? 1000000);
     ($('ai-cfg-memory') as HTMLInputElement).checked = cfg.memoryEnabled ?? true;
     this.renderDerived(cfg);
-    void this.loadMemoryText();
+    $('ai-cfg-derived').hidden = this.store;
+    if (!this.store) void this.loadMemoryText();
     $('ai-cfg-clear-key').hidden = !cfg.hasKey;
     const status = $('ai-cfg-status');
     status.textContent = '';
@@ -910,7 +987,8 @@ export class AiBridgeImpl implements AiBridge {
     const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
     const status = $('ai-cfg-status');
     try {
-      this.applyConfig(await this.settingsRequest<AiPublicConfig>('config', { apiKey: '-' }));
+      this.applyConfig(await this.settingsRequest<AiPublicConfig>('config', this.store ? {apiKey:'-',enabled:false} : {apiKey:'-'}));
+      if (this.store) this.acceptedScope='';
       if (!this.currentSettings(session)) return;
       ($('ai-cfg-key') as HTMLInputElement).value = '';
       $('ai-cfg-clear-key').hidden = true;

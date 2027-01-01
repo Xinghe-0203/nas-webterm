@@ -85,8 +85,8 @@
         <div id="empty-state" class="empty-state" hidden>
           <div class="empty-card">
             <div class="empty-glyph" aria-hidden="true">&gt;_</div>
-            <h2>没有打开的会话</h2>
-            <p>点击下方按钮打开终端。</p>
+            <h2 id="empty-title" role="status">没有打开的会话</h2>
+            <p id="empty-description">点击下方按钮打开终端。</p>
             <button id="empty-new" class="wt-btn primary">新建会话</button>
           </div>
         </div>
@@ -136,9 +136,10 @@
           </button>
           <div id="session-details" popover>
             <strong>会话详情</strong>
-            <span class="status-item" title="安装时选择的终端启动账户，不代表当前前台程序的有效身份">启动账户 <span id="stat-account" class="v">未声明</span></span>
+            <span class="status-item" title="由服务端报告，不代表前台程序的有效身份">启动账户 <span id="stat-account" class="v">未声明</span></span>
             <span class="status-item">终端字号 <span id="stat-font" class="v">14px</span></span>
             <div id="stat-session"></div>
+            <button type="button" class="wt-btn text" id="session-permissions">访问与权限</button>
           </div>
           <button id="status-help" class="statuslink" title="快捷键与帮助">
             <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4h14q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V6q0-2 2-2ZM5 8h.1M8 8h.1M12 8h.1M15 8h.1M7 12h6"/></svg>
@@ -227,8 +228,8 @@
             即使使用 HTTPS，也需要浏览器允许剪贴板读取。
           </p>
           <!-- AI-ONLY-BEGIN -->
-          <div class="modal-foot" data-ai-only>
-            命令会先以展开的审批卡显示。核对完整命令后可执行、编辑、跳过或停止；等待审批的命令不会写入终端。点标题可查看或收起命令与执行回执。
+          <div class="modal-foot" id="ai-help-policy" data-ai-only>
+            在支持代执行的手动版中，命令会先以展开的审批卡显示。核对完整命令后可执行、编辑、跳过或停止；等待审批的命令不会写入终端。点标题可查看或收起命令与执行回执。
           </div>
           <!-- AI-ONLY-END -->
         </div>
@@ -250,6 +251,13 @@
           </div>
 
           <div class="ai-form">
+            <section class="model-disclosure" id="ai-disclosure" hidden aria-labelledby="ai-disclosure-title">
+              <strong id="ai-disclosure-title">使用模型前，请确认数据去向</strong>
+              <p>测试会向所填接口发送测试消息和凭据。对话会发送你的问题及对话上下文；开启「终端最近输出」才附带所选终端的最近输出。请勿发送口令或私密文件内容。</p>
+              <p id="ai-consent-scope" class="consent-recipient"></p>
+              <div class="access-links"><button type="button" id="ai-view-privacy" class="wt-btn text">隐私政策</button><button type="button" id="ai-view-terms" class="wt-btn text">用户协议</button></div>
+              <label class="ai-field switch"><input type="checkbox" id="ai-cfg-consent" /><span>同意向下方所选接口发送上述数据</span></label>
+            </section>
             <label class="ai-field switch">
               <input type="checkbox" id="ai-cfg-enabled" />
               <span>启用 AI 助手</span>
@@ -259,6 +267,7 @@
               <input type="checkbox" id="ai-cfg-readonly" aria-describedby="ai-cfg-readonly-help" />
               <span>只读分析，不允许 AI 执行终端命令</span>
             </label>
+            <div id="ai-store-policy" class="policy-label" hidden><span>终端执行权限</span><strong>固定只读</strong></div>
             <small id="ai-cfg-readonly-help">不影响手动终端，也不撤销已经开始的命令。若不想发送终端输出，请在「上下文与记忆」单独关闭。</small>
             <details class="ai-advanced" id="ai-audit">
               <summary>命令审批记录</summary>
@@ -339,7 +348,7 @@
             </details>
 
             <details class="ai-advanced">
-              <summary>上下文与记忆</summary>
+              <summary id="ai-context-summary">上下文与记忆</summary>
               <div class="ai-advanced-body">
                 <label class="ai-field switch">
                   <input type="checkbox" id="ai-cfg-context" />
@@ -377,7 +386,7 @@
             <div>
               <h2>聊天记录</h2>
               <p class="modal-sub">
-                选择一条保存在这台 NAS 上的对话继续。
+                <span id="ai-history-retention">选择一条已有对话继续。</span>
               </p>
             </div>
             <button type="button" class="wt-btn square" id="ai-history-close" title="关闭" aria-label="关闭">

@@ -30,12 +30,9 @@ pub async fn ai_set_memory(
     State(state): State<Arc<AppState>>,
     body: Option<axum::Json<serde_json::Value>>,
 ) -> Response {
+    if state.ai.store_profile { return store_refusal("商店版不启用长期记忆"); }
     let Some(axum::Json(payload)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"ok": false, "error": "缺少请求体"})),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"ok":false,"error":"缺少请求体"}))).into_response();
     };
     // Only an explicit empty string is a clear request, not a missing/mistyped field.
     let Some(text) = payload.get("text").and_then(|v| v.as_str()) else {
@@ -103,6 +100,8 @@ pub async fn ai_set_config(
 /// `ping`，几秒内返回成功/失败与上游错误原文，不用先保存再试。
 #[derive(serde::Deserialize)]
 struct AiTestBody {
+    #[serde(default, rename = "externalProcessingConsent")]
+    consent: bool,
     #[serde(default)]
     protocol: Option<super::provider::ProviderProtocol>,
     #[serde(default, alias = "baseUrl")]
@@ -118,6 +117,7 @@ async fn ai_test_config(
     body: Option<axum::Json<AiTestBody>>,
 ) -> Response {
     let mut cfg = state.ai.get();
+    if state.ai.store_profile && !body.as_ref().is_some_and(|b| b.0.consent) { return store_refusal("测试前请同意向所选模型接口发送连通性请求"); }
     if let Some(axum::Json(patch)) = body {
         if let Err(error) = cfg.apply_provider(patch.protocol, patch.base_url.as_deref(), patch.api_key.as_deref()) {
             return (
@@ -137,6 +137,7 @@ async fn ai_test_config(
         )
             .into_response();
     }
+    if state.ai.store_profile && !cfg.base_url.starts_with("https://") { return store_refusal("商店版仅支持 HTTPS 模型服务"); }
     // 保持 OpenAI 的最小探测预算。Anthropic 不猜测不同模型的
     // 思考参数，适当增加预算且区分「接口响应」与「确认完整正文」。
     cfg.stream = true;
@@ -244,8 +245,24 @@ async fn ai_test_config(
 
 // ---------------------------------------------------------------- agent 接口
 
+fn store_refusal(error: &str) -> Response {
+    (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"ok":false,"error":error}))).into_response()
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all="camelCase")]
+struct ConsentScope { protocol: super::provider::ProviderProtocol, base_url: String, model: String, include_context: bool }
+impl ConsentScope {
+    fn matches(&self, cfg: &super::AiConfig) -> bool {
+        self.protocol == cfg.protocol && self.base_url.trim().trim_end_matches('/') == cfg.base_url.trim_end_matches('/')
+            && self.model == cfg.model && self.include_context == cfg.include_context
+    }
+}
 #[derive(serde::Deserialize)]
 struct AgentStartBody {
+    #[serde(default, rename="consentScope")]
+    consent_scope: Option<ConsentScope>,
+    #[serde(default, rename="externalProcessingConsent")]
+    consent: bool,
     sid: String,
     text: String,
     #[serde(default)]
@@ -433,6 +450,9 @@ async fn ai_agent_start(
         }))).into_response();
     }
     let (cfg, policy) = state.ai.for_run();
+    if state.ai.store_profile && (!payload.consent || !payload.consent_scope.as_ref().is_some_and(|s| s.matches(&cfg))) {
+        return store_refusal("模型服务、上下文或同意状态已变化；请重新核对后发送");
+    }
     if !cfg.enabled {
         return (
             StatusCode::BAD_REQUEST,
@@ -657,6 +677,9 @@ async fn ai_agent_decide(
         )
             .into_response();
     };
+    if state.ai.store_profile && (payload.decision == "arm" || payload.decision == "run") {
+        return store_refusal("商店版只提供建议，不执行命令");
+    }
     // 没收到首个响应头时，仅允许按 sid + requestId 停止，不允许据此批准命令。
     if payload.run_id.is_empty() && payload.decision == "stop" && payload.step.is_none()
         && state.agents.stop_request(&payload.sid, &payload.request_id) {

@@ -1,0 +1,68 @@
+name: fnOS store candidates (unsigned)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['store/nas-terminal']
+  pull_request:
+    branches: ['store/nas-terminal']
+
+permissions:
+  contents: read
+jobs:
+  package:
+    # Never run the store release pipeline on manual-edition main.
+    if: github.ref == 'refs/heads/store/nas-terminal' || github.base_ref == 'store/nas-terminal'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Native on both architectures: don't mistake QEMU/cross-compilation for
+        # exercising the real CPU. The runner is Linux, NOT the fnOS App Center.
+        include:
+          - {arch: x86_64, runner: ubuntu-22.04}
+          - {arch: aarch64, runner: ubuntu-22.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: '24'}
+      - name: Prepare native fnpack
+        env:
+          CPU: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == "$CPU" ]]
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends proot
+          bash tools/fetch-store-fnpack.sh "$RUNNER_TEMP/fnpack"
+      - name: Build and verify both unsigned editions
+        env:
+          CPU: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d /tmp/nwt.XXXXXXXX)"
+          git archive HEAD | tar -x -C "$work"
+          cd "$work"
+          python3 tools/test-fpk-headers.py
+          python3 tools/test-store-package.py
+          FNPACK_BIN="$RUNNER_TEMP/fnpack" bash build.sh --profile store --arch "$CPU" --variant both
+          # Test the contents *after unpacking the FPK* to detect mode and
+          # path regressions. Root here provisions ephemeral fixture accounts;
+          # neither app's shipped hooks nor service run as root.
+          for edition in plain ai; do
+            app=nas-webterm; [[ "$edition" == plain ]] || app=nas-webterm-ai
+            version=$(awk -F '=' '/^version[[:space:]]*=/ {gsub(/[[:space:]]/,"",$2); print $2}' manifest)
+            fpk="dist/store/$CPU/$app-$version-store-$CPU-unsigned.fpk"
+            python3 tools/store-package.py unpack-for-signing "$fpk" "$work/check-$edition"
+            sudo env NWT_DISPOSABLE_LINUX=1 bash tools/verify-store-lifecycle.sh "$work/check-$edition" "$edition"
+          done
+          mkdir "$GITHUB_WORKSPACE/store-packages"
+          cp -- "dist/store/$CPU/"*.fpk "dist/store/$CPU/"*.sha256 "$GITHUB_WORKSPACE/store-packages/"
+          cd "$GITHUB_WORKSPACE/store-packages"; sha256sum -c -- *.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-store-${{ matrix.arch }}-${{ github.sha }}
+          path: store-packages/
+          if-no-files-found: error
+          retention-days: 14

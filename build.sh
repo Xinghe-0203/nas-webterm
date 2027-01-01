@@ -23,6 +23,7 @@
 #   ./build.sh --with-browser    额外跑 headless 浏览器验证
 #   ./build.sh --no-test         跳过冒烟测试
 #   ./build.sh --arch x86_64     只出一个架构
+#   ./build.sh --profile store --arch x86_64 --variant both   仅商店分支，无签名
 
 set -euo pipefail
 
@@ -46,10 +47,12 @@ RUN_SMOKE=1
 RUN_BROWSER=0
 ARCHS="both"
 VARIANTS="both"
+PROFILE=manual
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-test) RUN_SMOKE=0 ;;
+        --profile) shift; PROFILE="${1:?--profile requires manual or store}" ;;
         --with-browser) RUN_BROWSER=1 ;;
         --arch)
             shift
@@ -77,6 +80,12 @@ case "${ARCHS}" in
     both | all) ARCH_LIST=(x86_64 aarch64) ;;
     *) echo "未知架构：${ARCHS}" >&2; exit 1 ;;
 esac
+case "$PROFILE" in
+    manual) ;;
+    store) [[ "$ARCHS" == x86_64 || "$ARCHS" == aarch64 ]] || { echo 'Store FPK must specify --arch x86_64 or --arch aarch64 (one architecture per submission).' >&2; exit 2; }
+           (( RUN_BROWSER == 0 )) || { echo 'The manual localhost browser fixture cannot run against a store binary. Use the private-gateway store acceptance test.' >&2; exit 2; } ;;
+    *) echo "Unknown package profile: $PROFILE" >&2; exit 2 ;;
+esac
 HOST_ARCH="$(uname -m)"
 [ "${HOST_ARCH}" != "arm64" ] || HOST_ARCH=aarch64
 CAN_RUN_PACKAGE=0
@@ -89,6 +98,10 @@ done
 
 APP_VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' manifest | head -n1 | tr -d '[:space:]')"
 OUT_DIR="${ROOT}/dist"
+if [[ "$PROFILE" == store ]]; then OUT_DIR="$OUT_DIR/store/$ARCHS"; fi
+# Ignore inherited profile flags. Only this command selects package identity.
+export NWT_STORE_BUILD=0 VITE_PACKAGE_PROFILE=manual
+if [[ "$PROFILE" == store ]]; then export NWT_STORE_BUILD=1 VITE_PACKAGE_PROFILE=store; fi
 
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 fail() {
@@ -173,7 +186,7 @@ step "1/10 检查前端依赖"
 # 内置的 Nerd Font 子集：终端里跑 oh-my-posh / starship 这类带图标的提示符时，
 # 普通等宽字体没有私有区码点，图标会被画成彩色方块。
 # 字体文件已经入库；这里只做一次存在性检查，缺了就提示怎么补。
-if [ ! -f "${ROOT}/web/src/fonts/nerd.woff2" ]; then
+if [[ "$PROFILE" == manual && ! -f "${ROOT}/web/src/fonts/nerd.woff2" ]]; then
     fail "缺少内置 Nerd Font 子集：web/src/fonts/nerd.woff2
 生成方法：
   1. 下载 Nerd Font（https://github.com/ryanoasis/nerd-fonts/releases）
@@ -221,16 +234,16 @@ build_arch() {
     local -a cargo_args=("$@")
     echo "--- 编译 ${target} ${cargo_args[*]} ---"
     ensure_target "${target}"
-    if [ "${target}" = "x86_64-unknown-linux-gnu" ]; then
+    if [[ "${target}" == "${HOST_ARCH}-unknown-linux-gnu" ]]; then
         (cd "${rust_dir}" && "${CARGO}" build --locked --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
             fail "编译 ${target} 失败"
     else
-        command -v "aarch64-linux-gnu-gcc" >/dev/null 2>&1 ||
-            fail "缺少交叉编译器 aarch64-linux-gnu-gcc，请安装 gcc-aarch64-linux-gnu"
+        local linker="${target%%-unknown-linux-gnu}-linux-gnu-gcc"
+        command -v "$linker" >/dev/null 2>&1 || fail "缺少交叉编译器 $linker"
         local cc_var
         cc_var="$(echo "${target}" | tr 'a-z-' 'A-Z_')"
-        (cd "${rust_dir}" && env "CARGO_TARGET_${cc_var}_LINKER=aarch64-linux-gnu-gcc" \
-            "CARGO_TARGET_${cc_var}_CC=aarch64-linux-gnu-gcc" \
+        (cd "${rust_dir}" && env "CARGO_TARGET_${cc_var}_LINKER=${linker}" \
+            "CARGO_TARGET_${cc_var}_CC=${linker}" \
             "${CARGO}" build --locked --release --target "${target}" "${cargo_args[@]}" >/dev/null) ||
             fail "编译 ${target} 失败"
     fi
@@ -264,15 +277,13 @@ build_variant_arch() {
         x86_64) target="x86_64-unknown-linux-gnu" ;;
         aarch64) target="aarch64-unknown-linux-gnu" ;;
     esac
-    if [ "${variant}" = "plain" ]; then
-        # 普通版：不带 ai feature，AI 模块根本不进二进制
-        build_arch "${target}" "${ROOT}/rust" --no-default-features
-    else
-        build_arch "${target}" "${ROOT}/rust"
-    fi
-    local bin="${ROOT}/rust/target/${target}/release/nas-webterm"
+    local -a features=(--no-default-features)
+    if [[ "$variant" == ai ]]; then features+=(--features ai); fi
+    if [[ "$PROFILE" == store ]]; then features+=(--features store); fi
+    build_arch "${target}" "${ROOT}/rust" "${features[@]}"
+    local bin="${CARGO_TARGET_DIR:-${ROOT}/rust/target}/${target}/release/nas-webterm"
     [ -x "${bin}" ] || fail "未找到编译产物 ${bin}"
-    local dest="${ROOT}/dist/.bins/${variant}"
+    local dest="${OUT_DIR}/.bins/${variant}"
     mkdir -p "${dest}"
     cp "${bin}" "${dest}/nas-webterm-${arch}"
     chmod 755 "${dest}/nas-webterm-${arch}"
@@ -293,6 +304,14 @@ step "4/10 构建前端（两个变体）"
 build_web() {
     local variant="$1" dest="$2"
     echo "--- 前端：${variant} ---"
+    if [[ "$PROFILE" == store ]]; then
+        # Never copy app/ui wholesale: it may contain stale/manual output from a
+        # previous variant. This empty, profile-specific directory is Vite's root.
+        rm -rf -- "$dest"
+        mkdir -p "$dest/ui"
+        (cd "$ROOT/web" && npm run build -- --mode "$variant" --outDir "$dest/ui") || fail "Store frontend failed"
+        return
+    fi
     (cd "${ROOT}/web" && npm run build -- --mode "${variant}") ||
         fail "${variant} 前端类型检查或构建失败"
     [ -f "${ROOT}/app/ui/index.html" ] || fail "前端产物缺失"
@@ -310,6 +329,42 @@ step "5/10 组装两个独立目录"
 for VARIANT in "${VARIANT_LIST[@]}"; do
     build_web "${VARIANT}" "${OUT_DIR}/.ui/${VARIANT}"
 done
+
+# Store is a separate packaging pipeline, not a modified manual app with
+# leftover root callbacks. It never invokes the manual smoke server on TCP.
+if [[ "$PROFILE" == store ]]; then
+    case "$HOST_ARCH" in
+        x86_64) tool_sha=54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93 ;;
+        aarch64) tool_sha=775b2e15ac8ad8b98bbcc534e7a285b3a09074eb2ffc96aea4ed2a2dccc6ba03 ;;
+        *) fail 'Unsupported store build host' ;;
+    esac
+    FNPACK="${FNPACK_BIN:-${OUT_DIR}/.fnpack-1.2.3}"
+    if [[ ! -e "$FNPACK" && -z "${FNPACK_BIN:-}" ]]; then
+        bash "$ROOT/tools/fetch-store-fnpack.sh" "$FNPACK"
+    fi
+    FNPACK="$(realpath -e -- "$FNPACK")"
+    printf '%s  %s\n' "$tool_sha" "$FNPACK" | sha256sum -c - >/dev/null || fail 'Incorrect store packer'
+    TMP_STORE="$(mktemp -d "$OUT_DIR/.verify-XXXXXXXX")"
+    trap 'rm -rf -- "$TMP_STORE"' EXIT
+    for variant in "${VARIANT_LIST[@]}"; do
+        app=nas-webterm; [[ "$variant" == plain ]] || app=nas-webterm-ai
+        stage="$TMP_STORE/$variant"; file="$app-$APP_VER-store-$ARCHS-unsigned.fpk"
+        python3 "$ROOT/tools/store-package.py" stage "$variant" "$ARCHS" "$APP_VER" "$OUT_DIR" "$stage"
+        (cd "$stage"; bash "$ROOT/tools/fnpack-portable-owner.sh" "$FNPACK" build)
+        mv -- "$stage/$app.fpk" "$TMP_STORE/$file"
+        python3 "$ROOT/tools/store-package.py" verify "$TMP_STORE/$file"
+        if (( RUN_SMOKE && CAN_RUN_PACKAGE )); then
+            core="$stage/app/server/nas-webterm-$ARCHS"
+            [[ "$("$core" --print-profile)" == NWT_STORE_PROFILE_1 ]] || fail 'Wrong native profile'
+            [[ "$("$core" --print-package-id)" == "NWT_STORE_EDITION_${variant^^}_1" ]] || fail 'Wrong native edition'
+            echo 'Native metadata verified. Full package-user lifecycle requires a disposable host; see store-candidates CI.'
+        fi
+        (cd "$TMP_STORE"; sha256sum "$file" > "$file.sha256")
+    done
+    mv -- "$TMP_STORE/"*.fpk "$TMP_STORE/"*.sha256 "$OUT_DIR/"
+    printf 'Unsigned, single-architecture STORE candidates: %s\n' "$OUT_DIR"
+    exit 0
+fi
 
 # stage_variant <变体> <目标目录>
 stage_variant() {

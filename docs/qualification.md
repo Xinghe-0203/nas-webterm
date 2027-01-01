@@ -55,14 +55,17 @@ node tools/soak-terminal.mjs --bin "$BIN" --seconds 86400 --sessions 8 \
 
 ### 已有飞牛开发者证书的维护者
 
-先取得已通过验收的 `dist/plain` 与 `dist/ai` 分版目录；在独立、受信任的签名电脑，用支持 `build --key/--cert` 的 fnpack 执行以下命令。证书和私钥必须在仓库及打包目录之外；不要把它们放在 Issues、聊天、作业日志或仓库中。此脚本不含凭据、不申请或注销证书，不修改已发布附件，不回退到 unsigned 模式。
+商店分支与 GitHub 管理员手动包使用相同 ID，**不是同一运行权限或可覆装的通道**。商店使用专用低权限应用账户，不提供 root/任意用户切换；不能把通用手动包改名提交。按架构分别构建（另一架构使用 `--arch aarch64`）：
 
 ```sh
-bash tools/package-fnos-signed.sh ./dist ./signed-release \
-  /opt/fnpack /private/path/developer.key /private/path/developer.crt
+bash build.sh --profile store --arch x86_64 --variant both
+# 在同一已审查源码的独立签名电脑上，核对候选的来源、SHA-256 和验收报告后：
+bash tools/package-fnos-signed.sh \
+  dist/store/x86_64/nas-webterm-1.3.9-store-x86_64-unsigned.fpk \
+  ./signed-plain-x86 /opt/fnpack /private/path/developer.key /private/path/developer.crt
 ```
 
-工具检查本地私钥权限、双架构载荷、签名元数据以及包内证书与所给证书是否一致，生成新的校验文件。它**不**替代平台验证证书有效/未撤销、应用归属及实机安装签名；切勿将两个文件仅改名为「已官方认证」。
+每次签一个**已验收**的普通版或 AI 版、一个架构；新目录不要复用。脚本拒绝 CI 和未明确支持 `--key`、`--cert` 的官方工具。开发者证书与私钥必须由开发者自己持有并留在仓库、候选包和输出目录以外；不要放入聊天、GitHub Secrets 或作业日志。脚本比对签名前后实际文件内容、声明、权限与包内证书，成功后才输出签名包；不代替飞牛验证证书有效性、归属、撤销状态和安装。**四份 unsigned 构建与 GitHub 绿灯不表示商店审核或证书验收通过。**
 
 ### v1.3.9 新增的安装回归门禁
 

@@ -1,3 +1,4 @@
+import { executionInfo, showAccess, STORE_BUILD } from './store-access';
 import { apiFetch as fetch } from './browser-proof';
 import { ClipboardPanel, copyText } from './clipboard';
 import { openPersistentWorkspace } from './persistent-workspace';
@@ -76,6 +77,7 @@ export class App {
   private maxSessions = 0;
   private shell = '';
   private terminalAccountLabel = '';
+  private access = executionInfo({});
   private cwd = '';
   /** 会话列表轮询定时器。 */
   private syncTimer: number | null = null;
@@ -168,6 +170,7 @@ export class App {
     this.bindGlobalEvents();
     // 暴露给自动化验证脚本（页面本身仅管理员可见）
     (window as unknown as { __webterm__?: App }).__webterm__ = this;
+    this.setInitialStatus('loading');
     void this.loadServerConfig();
     this.startSessionSync();
     void this.syncSessions();
@@ -298,18 +301,22 @@ export class App {
   /** 读取服务端配置（会话上限等），用于新建前的预检。 */
   private async loadServerConfig(): Promise<void> {
     try {
-      const res = await fetch(`${this.base}api/config`, { credentials: 'same-origin' });
-      const json = await res.json();
+      const json = await withRequestTimeout(async signal => {
+        const res = await fetch(`${this.base}api/config`, {signal, cache:'no-store'});
+        if (!res.ok) throw new Error();
+        return res.json();
+      }, SESSION_REQUEST_TIMEOUT_MS);
       if (json?.ok) {
         this.startupCommand = String(json.data?.startupCommand ?? this.startupCommand);
         this.maxSessions = Number(json.data?.maxSessions ?? 0);
         this.shell = String(json.data?.shell ?? '');
-        const account = safeLabel(json.data?.terminalAccount, 64), uid = json.data?.terminalUid;
-        const badge = document.getElementById('stat-account');
-        if (badge && account && Number.isSafeInteger(uid) && uid >= 0) {
-          this.terminalAccountLabel = (uid === 0 ? '管理员 ' : '') + account + ' (UID ' + uid + ')';
-          badge.textContent = this.terminalAccountLabel;
+        this.access = executionInfo(json.data ?? {});
+        if (STORE_BUILD && ['nas-webterm','nas-webterm-ai'].includes(json.data?.appName)) {
+          document.title = json.data.appName === 'nas-webterm' ? 'Nas终端' : 'Nas终端 AI';
         }
+        this.terminalAccountLabel = this.access.account;
+        const badge = document.getElementById('stat-account');
+        if (badge) badge.textContent = this.access.restricted ? '应用专用 · ' + this.access.account : this.access.account || '未取得';
         this.cwd = String(json.data?.cwd ?? '');
         this.updateStatusBar();
       }
@@ -377,6 +384,18 @@ export class App {
     }
   }
 
+  // Never offer to create a replacement session because its first snapshot timed out.
+  private setInitialStatus(state: 'loading' | 'failed' | 'empty'): void {
+    const button=document.getElementById('empty-new') as HTMLButtonElement;
+    const title=document.getElementById('empty-title')!, sub=document.getElementById('empty-description')!;
+    const copy = {loading:['正在连接终端','正在读取已有会话，不会重复启动命令。','正在连接'],
+      failed:['暂时无法读取会话','请检查应用是否正在运行。恢复连接后会重新打开原会话。','重新连接'],
+      empty:['没有打开的会话','新建会话后，就可以在这里输入命令。','新建会话']}[state];
+    if (title.textContent !== copy[0]) title.textContent = copy[0];
+    sub.textContent = copy[1]; button.textContent=copy[2]; button.disabled=state==='loading';
+    this.showEmpty(true);
+  }
+
   /** 没有标签页时显示空白页，而不是偷偷新建一个 shell。 */
   private showEmpty(show: boolean): void {
     const empty = document.getElementById('empty-state');
@@ -424,6 +443,7 @@ export class App {
       if (this.startupTabs !== null) {
         const restored = this.startupTabs;
         this.startupTabs = null;
+        if (!this.tabs.length) this.setInitialStatus('empty');
         this.restoreSessions(live, restored);
         return;
       }
@@ -452,7 +472,7 @@ export class App {
       this.updateStatusBar();
     } catch {
       // 首次请求失败保留恢复计划；前台/定时同步共用同一把锁，避免重复创建 Shell。
-      if (this.startupTabs !== null && !this.tabs.length) this.showEmpty(true);
+      if (this.startupTabs !== null && !this.tabs.length) this.setInitialStatus('failed');
     } finally {
       this.syncing = false;
     }
@@ -867,9 +887,16 @@ export class App {
       void this.newTab(this.defaultCommand());
     });
 
+    const permissionTrigger=document.getElementById('session-permissions')!;
+    const details=document.getElementById('session-details')!;
+    permissionTrigger.addEventListener('click',()=>{
+      if (details.matches(':popover-open')) details.hidePopover();
+      showAccess(this.base,document.querySelector<HTMLButtonElement>('.session-toggle')!);
+    });
     const emptyNew = document.getElementById('empty-new');
     emptyNew?.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (this.startupTabs !== null) { void this.syncSessions(); void this.loadServerConfig(); return; }
       void this.newTab(this.defaultCommand());
     });
 
@@ -1196,7 +1223,8 @@ export class App {
       this.addMenuItem('AI 设置', 'Ctrl+Alt+A', () => this.ai.openSettings());
     }
     this.addMenuSeparator();
-    this.addMenuItem('连接持久工作区', 'tmux', () => openPersistentWorkspace(cmd => this.newTab(cmd), this.base));
+    if (this.access.workspace) this.addMenuItem('连接持久工作区', 'tmux', () => openPersistentWorkspace(cmd => this.newTab(cmd), this.base));
+    if (STORE_BUILD || this.access.profile !== 'unknown') this.addMenuItem('访问与权限', this.access.restricted ? '应用专用账户' : '', () => showAccess(this.base,anchor));
     this.addMenuItem('诊断与设置备份', '', () => openSupportTools());
     this.addMenuItem('终端工作台', '分组 / 分屏 / 收藏', () => this.workspace.open());
     this.addMenuItem('快捷键与帮助', '?', () => this.openHelp());

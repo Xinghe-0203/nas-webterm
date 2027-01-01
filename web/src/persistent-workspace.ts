@@ -61,7 +61,9 @@ export function openPersistentWorkspace(openTab: (cmd: string) => unknown, base:
   void withRequestTimeout(async signal => {
     const res = await fetch(`${base.replace(/\/$/, '')}/api/config`, { signal, cache: 'no-store' });
     if (!res.ok) throw new Error();
-    const label: unknown = (await res.json())?.data?.workspaceSocket;
+    const data = (await res.json())?.data;
+    if (data?.executionProfile === 'store' || data?.workspaceAttach === false) throw new Error();
+    const label: unknown = data?.workspaceSocket;
     if (label !== 'nas-webterm' && label !== 'nas-webterm-assistant') throw new Error();
     if (!dialog.open) return;
     socket = label;

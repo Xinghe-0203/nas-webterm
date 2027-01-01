@@ -1,0 +1,248 @@
+#!/bin/bash
+# Store-only fnOS lifecycle. The privilege profile and the compiled Rust store
+# feature independently forbid using a different or more privileged identity.
+set -eu
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+app='@APP_ID@'
+display='@DISPLAY_NAME@'
+version='@VERSION@'
+cmd_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+self="$cmd_dir/main"
+dest=${TRIM_APPDEST:-/var/apps/$app/target}
+var=${TRIM_PKGVAR:-/var/apps/$app/var}
+state=$var/store-v1
+home=$state/home
+sock=$dest/app.sock
+mode=${1:-status}
+identity_ok=0
+# Keep public diagnostics fixed; never echo an operator's input, environment,
+# API token, shell command, etc. An untrusted log path must never be followed.
+fail() { printf '%s\n' "$1" >&2; if [[ $identity_ok == 1 ]]; then "$cmd_dir/write_appcenter_message" "$1" 2>/dev/null || :; fi; exit 1; }
+identity_error='NWT-S101：商店版只能以飞牛分配给本包的非管理员专用用户和用户组运行；请检查安装包与应用权限，不要使用管理员启动。'
+path_error='NWT-S102：应用目录归属或权限异常。请从应用中心重新检查安装位置，不要将目录改为 777。'
+legacy_error='NWT-S103：检测到同名的手动版、旧权限数据或不完整安装。请先停止并备份原版配置和数据（含 AI 密钥），卸载原版后全新安装；不会覆盖、改权限或自动迁移旧数据。'
+start_error='NWT-S104：未确认私有网关已就绪。请查看应用数据 store-v1/info.log，检查架构、网关 Socket 权限和系统兼容性；不要开放端口。'
+layout() {
+    local p=$1 leaf=$2 volume=$3
+    [[ "$p" == "/var/apps/$app/$leaf" || "$p" =~ ^/vol[0-9]+/"$volume"/"$app"$ ]]
+}
+layout "$dest" target @appcenter && layout "$var" var @appdata || fail "$path_error"
+[[ "${TRIM_APPNAME:-$app}" == "$app" ]] || fail "$identity_error"
+# Account identity is the actual kernel/NSS identity; TRIM_* fields, when
+# supplied, must agree. Never trust a wizard/env name to select who executes.
+uid=$(id -u); gid=$(id -g)
+[[ $uid != 0 && $gid != 0 && $UID == "$uid" && $EUID == "$uid" &&
+    $(id -un) == "$app" && $(id -gn) == "$app" &&
+    ${TRIM_USERNAME:-$app} == "$app" && ${TRIM_GROUPNAME:-$app} == "$app" &&
+    ${TRIM_RUN_USERNAME:-$app} == "$app" && ${TRIM_RUN_GROUPNAME:-$app} == "$app" &&
+    ${TRIM_UID:-$uid} == "$uid" && ${TRIM_GID:-$gid} == "$gid" &&
+    ${TRIM_RUN_UID:-$uid} == "$uid" && ${TRIM_RUN_GID:-$gid} == "$gid" ]] || fail "$identity_error"
+[[ $(id -ru) == "$uid" && $(id -rg) == "$gid" ]] || fail "$identity_error"
+while IFS=$' \t' read -r field value; do
+    case "$field" in CapEff:|CapPrm:|CapInh:|CapAmb:) [[ $value =~ ^0+$ ]] || fail "$identity_error";; esac
+done < /proc/self/status
+for group in $(id -G); do [[ $group == "$gid" ]] || fail "$identity_error"; done
+identity_ok=1
+# These fields belonged to the separately distributed administrator edition.
+# Refuse forged/old wizard answers rather than applying them or hinting they worked.
+for key in wizard_account_mode wizard_account_value wizard_account_name wizard_root_ack; do
+    [[ -z ${!key-} ]] || fail "$identity_error"
+done
+owned_dir() { [[ ! -L "$1" && -d "$1" && "$(stat -c '%u:%g:%a' -- "$1")" == "$uid:$gid:700" ]]; }
+safe_file() { [[ ! -L "$1" && -f "$1" && "$(stat -c '%u:%g:%h:%a' -- "$1")" == "$uid:$gid:1:600" ]]; }
+base_dir() {
+    local path=$1 owner perm
+    [[ -d "$path" && -r "$path" && -x "$path" ]] || return 1
+    read -r owner perm < <(stat -Lc '%u %a' -- "$path") || return 1
+    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 0022) == 0 ))
+}
+legacy_guard() {
+    local f
+    [[ -d "$var" ]] || return 0
+    layout "$(realpath -e -- "$var")" var @appdata && base_dir "$var" || fail "$path_error"
+    shopt -s dotglob nullglob
+    # A clean install expects an empty application data directory. A store
+    # reinstall recognizes only our private state tree. Unknown data is not ours.
+    for f in "$var"/*; do [[ $f == "$state" ]] || fail "$legacy_error"; done
+    [[ ! -e "$state" && ! -L "$state" ]] || verify_state
+}
+profile_text="store-v1:$app:$uid:$gid"
+verify_state() {
+    owned_dir "$state" && owned_dir "$home" && safe_file "$state/profile" &&
+        [[ $(stat -c '%s' -- "$state/profile") == "$((${#profile_text}+1))" && $(cat -- "$state/profile") == "$profile_text" ]] || fail "$legacy_error"
+}
+# Pre-apply hooks never create final directories. In particular an upgrade from
+# a manual package cannot gain an install-time exception to the store restriction.
+if [[ "$mode" == install_init ]]; then legacy_guard; exit 0; fi
+if [[ "$mode" == upgrade_init ]]; then
+    [[ -d "$var" && -e "$state" ]] || fail "$legacy_error"
+fi
+base_dir "$var" && [[ -w "$var" ]] || fail "$path_error"
+legacy_guard
+if [[ "$mode" == install_callback && ! -e "$state" ]]; then
+    # Commit a complete profile atomically. On failure before rename, never touch
+    # pre-existing data. A non-empty/unrecognized directory blocks migration.
+    tmp=$(mktemp -d -- "$var/.store-install.XXXXXXXX") || fail "$path_error"
+    trap 'rm -f -- "$tmp/profile"; rmdir -- "$tmp/home" "$tmp" 2>/dev/null || :' EXIT
+    mkdir -m 700 -- "$tmp/home"
+    printf '%s\n' "$profile_text" > "$tmp/profile"
+    mv -Tn -- "$tmp" "$state"
+    [[ ! -d "$tmp" ]] || fail "$legacy_error"
+    trap - EXIT
+fi
+verify_state
+for f in "$state"/{service.pid,ready.pid,supervisor.pid,info.log,info.log.1,info.log.2,lock,limits,stopping}; do
+    [[ ! -e "$f" && ! -L "$f" ]] || safe_file "$f" || fail "$path_error"
+done
+# Serialize lifecycle transitions, not the long-running supervisor. The latter
+# closes the inherited lock descriptor before detaching so a second stop can run.
+if [[ $mode != __supervise ]]; then
+    exec 9>>"$state/lock"
+    flock -x -w 20 9 || fail 'NWT-S105：另一项安装或启停操作仍在运行，请稍后重试。'
+fi
+limit_values() {
+    [[ $1 =~ ^(0|[1-9][0-9]{0,4})$ && $2 =~ ^[1-9][0-9]?$ ]] &&
+        (( 10#$1 <= 10080 && 10#$2 <= 64 ))
+}
+limits_error='NWT-S106：空闲时间须为 0 至 10080 分钟，并发会话须为 1 至 64；未应用无效设置。'
+idle=60; max=8
+if [[ -e "$state/limits" ]]; then
+    (( $(stat -c %s -- "$state/limits") <= 32 )) || fail "$limits_error"
+    read -r idle max extra < "$state/limits" && [[ -z "$extra" ]] && limit_values "$idle" "$max" || fail "$limits_error"
+fi
+new_idle=${wizard_idle_minutes:-$idle}; new_max=${wizard_max_sessions:-$max}
+limit_values "$new_idle" "$new_max" || fail "$limits_error"
+set_limits() {
+    local t; t=$(mktemp -- "$state/.limits.XXXXXXXX") || return 1
+    { printf '%s %s\n' "$1" "$2" > "$t" && mv -T -- "$t" "$state/limits"; } || { rm -f -- "$t"; return 1; }
+}
+case "$mode" in
+    install_callback) [[ -f "$state/limits" ]] || set_limits "$new_idle" "$new_max"; exit 0 ;;
+    upgrade_callback|uninstall_callback|config_init) exit 0 ;;
+    upgrade_init|uninstall_init) mode=stop ;;
+esac
+case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) fail "$start_error";; esac
+binary="$dest/server/nas-webterm-$arch"
+safe_asset() {
+    local p=$1 owner perm
+    [[ ! -L "$p" && -f "$p" && $(stat -c '%h' -- "$p") == 1 ]] || return 1
+    read -r owner perm < <(stat -c '%u %a' -- "$p") || return 1
+    [[ $owner == 0 || $owner == "$uid" ]] && (( (8#$perm & 06022) == 0 ))
+}
+prepare() {
+    layout "$(realpath -e -- "$dest")" target @appcenter && base_dir "$dest" && [[ -w "$dest" ]] && base_dir "$dest/server" && base_dir "$dest/ui" &&
+        [[ ! -L "$dest/server" && ! -L "$dest/ui" && -x "$binary" ]] &&
+        safe_asset "$binary" && safe_asset "$dest/ui/index.html" || fail "$start_error"
+    if [[ -L "$sock" || -e "$sock" ]]; then
+        [[ ! -L "$sock" && -S "$sock" && $(stat -c '%u:%a' -- "$sock") == "$uid:600" ]] || fail "$start_error"
+    fi
+}
+# Pair proc PID with its kernel start ticks and executable/argv. Stale files
+# (including PID reuse) must never authorize a signal to an unrelated process.
+ticks() { local s; IFS= read -r s 2>/dev/null < "/proc/$1/stat" || return 1; s=${s##*) }; set -- $s; [[ $1 != Z ]] && printf '%s' "${20}"; }
+record() {
+    local kind=$1 p=$2 tick tmp
+    tick=$(ticks "$p") && tmp=$(mktemp -- "$state/.pid.XXXXXXXX") || return 1
+    { printf '%s %s\n' "$p" "$tick" > "$tmp" && mv -T -- "$tmp" "$state/$kind.pid"; } || { rm -f -- "$tmp"; return 1; }
+}
+pid_of() {
+    local kind=$1 p t extra; local -a av=()
+    safe_file "$state/$kind.pid" && (( $(stat -c %s -- "$state/$kind.pid") <= 64 )) && read -r p t extra < "$state/$kind.pid" &&
+      [[ -z $extra && $p =~ ^[1-9][0-9]*$ && $t =~ ^[0-9]+$ && $(ticks "$p") == "$t" ]] || return 1
+    mapfile -d '' -t av 2>/dev/null < "/proc/$p/cmdline" || return 1
+    if [[ $kind == service ]]; then
+        [[ ${av[0]-} == "$binary" && ${av[1]-} == --store-home && ${av[2]-} == "$home" &&
+           ${av[3]-} == --socket && ${av[4]-} == "$sock" ]] || return 1
+    else
+        [[ ${av[1]-} == "$self" && ${av[2]-} == __supervise ]] || return 1
+    fi
+    printf '%s' "$p"
+}
+ready() {
+    local p
+    p=$(pid_of service) && safe_file "$state/ready.pid" && cmp -s -- "$state/service.pid" "$state/ready.pid" &&
+        [[ -S "$sock" && ! -L "$sock" && $(stat -c '%u:%a' -- "$sock") == "$uid:600" ]]
+    # The daemon sets PR_SET_DUMPABLE=0. Reading its /proc/fd is deliberately
+    # unavailable. The readiness record is written only after the authenticated
+    # child signals on its own anonymous inherited pipe and binds the gateway.
+
+}
+start() {
+    ready && return 0
+    prepare
+    if ! pid_of supervisor >/dev/null; then
+        rm -f -- "$state/stopping"
+        # Strip wizard/activation tokens and environment injection before the
+        # long-lived process. Only the paths and the actual package ID survive.
+        setsid env -i PATH="$PATH" HOME="$home" LANG=C.UTF-8 TRIM_APPDEST="$dest" TRIM_PKGVAR="$var" \
+            /bin/bash "$self" __supervise </dev/null >>"$state/info.log" 2>&1 9>&- &
+    fi
+    for ((i=0;i<120;i++)); do ready && return 0; sleep 0.1; done
+    stop_service || :
+    fail "$start_error"
+}
+stop_service() {
+    local kind p i
+    : > "$state/stopping"
+    for kind in supervisor service; do
+        if p=$(pid_of "$kind"); then kill -TERM "$p" 2>/dev/null || :; fi
+    done
+    for ((i=0;i<120;i++)); do
+        if ! pid_of supervisor >/dev/null && ! pid_of service >/dev/null; then
+            rm -f -- "$state/service.pid" "$state/supervisor.pid"; return 0
+        fi
+        sleep 0.1
+    done
+    fail 'NWT-S107：服务尚未退出。本次操作已中止以保留数据，请检查日志并重试。'
+}
+supervise() {
+    local child=0 backoff=1 began pipe_read signal args=()
+    [[ -f "$state/stopping" ]] && return 0
+    record supervisor "$$" || exit 1
+    trap 'if [[ $child != 0 ]]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; fi; exit 0' TERM INT HUP
+    while [[ ! -f "$state/stopping" ]]; do
+        prepare
+        args=(--store-home "$home" --socket "$sock" --ui-dir "$dest/ui" --gateway-prefix "/app/$app" --app-name "$app"
+              --display-name "$display" --version "$version" --shell /bin/bash --cwd '~' --idle-minutes "$idle"
+              --max-sessions "$max" --socket-mode 600 --require-admin true --log-file "$state/info.log")
+        [[ "$app" != nas-webterm ]] || args+=(--no-ai)
+        began=$SECONDS
+        rm -f -- "$state/ready.pid"
+        # FD 3 is a one-way, inherited anonymous pipe. Only the child signals
+        # successful bind; do not probe admin endpoints as the terminal user.
+        coproc NWT_BACKEND { exec "$binary" "${args[@]}" --store-ready-fd 3 3>&1 >>"$state/info.log"; }
+        child=$NWT_BACKEND_PID
+        pipe_read=${NWT_BACKEND[0]}
+        if ! record service "$child" || ! IFS= read -rt 8 -u "$pipe_read" signal || [[ $signal != STORE_READY ]]; then
+            kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; child=0
+        else
+            record ready "$child" || exit 1
+            wait "$child" || :; child=0
+        fi
+        rm -f -- "$state/service.pid" "$state/ready.pid"
+        [[ ! -f "$state/stopping" ]] || break
+        if (( SECONDS - began > 30 )); then backoff=1; fi
+        printf '后台服务退出，%s 秒后重试。\n' "$backoff"
+        sleep "$backoff" & child=$!; wait "$child" || :; child=0
+        if (( backoff < 32 )); then backoff=$((backoff*2)); fi
+    done
+}
+case "$mode" in
+    __supervise) supervise ;;
+    start) start ;;
+    status) ready || exit 3 ;;
+    stop) stop_service ;;
+    restart) stop_service; start ;;
+    config_callback)
+        if [[ $idle != "$new_idle" || $max != "$new_max" ]]; then
+            # Applying new runtime limits ends active sessions. Do not
+            # unexpectedly start a stopped installation.
+            running=0; if pid_of supervisor >/dev/null || ready; then running=1; stop_service; fi
+            set_limits "$new_idle" "$new_max"
+            if [[ $running == 1 ]] && ! (start); then
+                set_limits "$idle" "$max"; start; exit 1
+            fi
+        fi ;;
+    *) exit 2 ;;
+esac

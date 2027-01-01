@@ -16,6 +16,8 @@ export interface AiDerivedBudget {
 export type ApiProtocol = 'openai' | 'anthropic';
 
 export interface AiPublicConfig {
+  executionProfile?: 'store'|'manual';
+  aiPolicy?: 'readOnly'|'configurable';
   /** Missing in configs saved before native Anthropic support. */
   protocol?: ApiProtocol;
   enabled: boolean;
