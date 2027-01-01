@@ -53,6 +53,19 @@ echo 'PASS: missing frontend entry rejected with a matching package checksum'
 # unprivileged, isolated Linux package-layout test, not a fnOS App Center test.
 if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
     app="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "$lab/manifest.original")"
+    # Hosted build-only job, isolated runner, no checkout credentials. Test
+    # the exact native archive as root under its original numeric uid/gid.
+    # Unlike the unprivileged tar run, root extraction preserves owner IDs.
+    # Use only a controlled /bin/sh in a disposable private fixture. Do not
+    # inherit runner tokens, HOME, stable state, user config, or sudo groups in
+    # the service. The selected Linux user's own groups are a platform fact;
+    # this test verifies IDs/caps, not host-wide sandboxing.
+    if (( EUID != 0 )); then
+        sudo -n env -i PATH=/usr/bin:/bin HOME=/root LANG=C bash "$root/tools/install-sim.sh" "$package"
+        sudo -n env -i PATH=/usr/bin:/bin HOME=/root LANG=C bash "$root/tools/install-sim.sh" "$package" --ordinary "$(id -un)"
+    else
+        echo 'Run GitHub package CI unprivileged with isolated sudo; will not skip root/ordinary split' >&2; exit 1
+    fi
     for version in 1.3.7 1.3.8; do
         case "$app:$version" in
             nas-webterm:1.3.7) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;

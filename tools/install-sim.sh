@@ -2,7 +2,11 @@
 # Run trusted FPK callbacks in an isolated Linux fixture. This is NOT fnOS App
 # Center or a signature verifier. The build already verifies the archive.
 set -euo pipefail
-fpk="${1:?usage: bash tools/install-sim.sh <trusted FPK>}"
+usage() { echo "usage: bash tools/install-sim.sh <trusted FPK> [--ordinary <existing test username>]" >&2; exit 2; }
+if [[ $# == 1 ]]; then ordinary=''
+elif [[ $# == 3 && $2 == --ordinary && -n $3 && $EUID == 0 ]]; then ordinary="$3"
+else usage; fi
+fpk="$1"
 fpk="$(realpath -e -- "$fpk")"
 app="$(tar -xOzf "$fpk" manifest | sed -n 's/^appname[[:space:]]*=[[:space:]]*//p')"
 case "$app" in nas-webterm|nas-webterm-ai) ;; *) echo 'unexpected package identity' >&2; exit 2;; esac
@@ -54,10 +58,23 @@ import json, sys
 fields={item["field"] for page in json.load(open(sys.argv[1], encoding="utf-8")) for item in page["items"] if "field" in item}
 assert {"wizard_account_mode", "wizard_account_value"} <= fields, "packaged wizard is missing submitted fields"
 PY_FIELDS
-if (( EUID == 0 )); then choice=(wizard_account_mode=root wizard_account_value=ROOT)
-else choice=(wizard_account_mode=ordinary "wizard_account_value=$(id -un)"); fi
-hook "${choice[@]}" wizard_default_shell=/bin/sh "wizard_default_cwd=$pkg/home" wizard_max_sessions=2 "$pkg/cmd/install_callback"
-grep -Fxq "TERMINAL_IDENTITY=$(id -un):$(id -u)" "$pkg/var/settings.env"
+cwd="$pkg/home"
+if [[ -n "$ordinary" ]]; then
+    user="$ordinary"; uid="$(id -u "$user")"; gid="$(id -g "$user")"
+    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 && "$uid" -ne 65534 && "$gid" != 0 ]]
+    choice=(wizard_account_mode=ordinary "wizard_account_value=$user")
+    # Set permissions on synthetic ancestor mount points only. Never chmod/chown
+    # or repair a packaged executable/dir before the root launcher checks it.
+    chmod 711 "$lab" "$lab/var" "$lab/var/apps" "$pkg" "$vol" "$vol/@appcenter" "$vol/@appcenter/$app"
+    cwd="$lab/ordinary"; install -d -m 700 -o "$uid" -g "$gid" "$cwd"
+elif (( EUID == 0 )); then
+    user=root; uid=0; gid=0; choice=(wizard_account_mode=root wizard_account_value=ROOT)
+else
+    user="$(id -un)"; uid="$EUID"; gid="$(id -g)"
+    choice=(wizard_account_mode=ordinary "wizard_account_value=$user")
+fi
+hook "${choice[@]}" wizard_default_shell=/bin/sh "wizard_default_cwd=$cwd" wizard_max_sessions=2 "$pkg/cmd/install_callback"
+grep -Fxq "TERMINAL_IDENTITY=$user:$uid" "$pkg/var/settings.env"
 [[ "$(stat -c %a "$pkg/var/settings.env")" == 600 ]]
 phase='real service start and administrator entry point'
 hook "$pkg/cmd/main" start; hook "$pkg/cmd/main" status
@@ -75,7 +92,16 @@ pid="$(request "$base/api/sessions" -H 'Content-Type: application/json' -d '{}' 
 import json,sys
 data=json.load(sys.stdin)["data"]; assert data["alive"] and data["pid"] > 1, data; print(data["pid"])
 ')"
-[[ "$(awk '/^Uid:/ {print $3}' "/proc/$pid/status")" == "$EUID" ]]
+python3 - "$pid" "$uid" "$gid" <<'PY_CREDS'
+import pathlib, sys
+pid, uid, gid = map(int,sys.argv[1:])
+status = dict(line.split(":",1) for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines())
+for key, expected in [("Uid",uid),("Gid",gid)]:
+    assert [int(x) for x in status[key].split()] == [expected]*4, f"{key} mismatch"
+if uid != 0:
+    assert int(status["NoNewPrivs"]) == 1
+    for key in ["CapEff","CapPrm","CapAmb"]: assert int(status[key].strip(),16)==0, key
+PY_CREDS
 phase='stop, uninstall, selective data cleanup'
 printf 'keep\n' > "$pkg/home/keep"
 hook "$pkg/cmd/main" stop
@@ -85,4 +111,4 @@ hook wizard_delete_data=false "$pkg/cmd/uninstall_callback"
 [[ -f "$pkg/var/settings.env" && -f "$pkg/home/keep" ]]
 hook wizard_delete_data=true "$pkg/cmd/uninstall_callback"
 [[ ! -e "$pkg/var/settings.env" && -f "$pkg/home/keep" ]]
-printf 'PASS: %s %s fresh staged callbacks, volume aliases, explicit identity, real protected service + PTY, stop and data choices (Linux simulation only).\n' "$app" "$ver"
+printf 'PASS: %s %s (service UID %s → shell UID %s) fresh staged callbacks, volume aliases, explicit identity, real protected service + PTY, stop and data choices (Linux simulation only).\n' "$app" "$ver" "$EUID" "$uid"
