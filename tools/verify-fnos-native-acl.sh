@@ -106,6 +106,8 @@ deny; rm "$TRIM_APPDEST/ui/index.html"; mv "$lab/ui-original" "$TRIM_APPDEST/ui/
 # A default ACL is unsafe even with a private-looking access mode.
 setfacl -m "d:u:$uid:rwx,d:m:rwx" "$TRIM_PKGVAR"; deny
 setfacl -k "$TRIM_PKGVAR"; check
+setfacl -m "d:u:$uid:rwx,d:m:rwx" "$TRIM_APPDEST/ui/assets"; deny
+setfacl -k "$TRIM_APPDEST/ui/assets"; check
 setfacl -m "u:424242:rwx" "$binary"; deny
 [[ "$(stat -c %a "$binary")" == 775 ]]; setfacl -x u:424242 "$binary"
 setfacl -m "u:$uid:rwx" "$binary"; check

@@ -307,10 +307,15 @@ verify_payload_entry() {
     [[ ! -L "$path" && (-d "$path" || -f "$path") ]] || return 1
     read -r owner gid mode links < <(stat -c '%u %g %a %h' -- "$path") || return 1
     [[ "$owner" == 0 ]] || return 1
-    if [[ "$gid" != 0 ]]; then
+    if [[ "$gid" != 0 || -d "$path" ]]; then
         local acl
-        (( (8#$mode & 07022) == 0 )) || return 1
-        acl="$(LC_ALL=C getfacl -cn -- "$path")" && plain_readonly_group_acl "$acl" || return 1
+        acl="$(LC_ALL=C getfacl -cn -- "$path")" || return 1
+        # A read-only access mask says nothing about what a child may
+        # inherit. Reject default grants anywhere in the protected tree.
+        [[ "$acl" != default:* && "$acl" != *$'\n'default:* ]] || return 1
+        if [[ "$gid" != 0 ]]; then
+            (( (8#$mode & 07022) == 0 )) && plain_readonly_group_acl "$acl" || return 1
+        fi
     fi
     if [[ -d "$path" ]]; then
         [[ -v 'expected_dirs[$rel]' ]] || return 1
