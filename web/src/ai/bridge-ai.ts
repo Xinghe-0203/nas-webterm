@@ -61,13 +61,18 @@ export class AiBridgeImpl implements AiBridge {
   private scope(c: Pick<AiPublicConfig,'protocol'|'baseUrl'|'model'|'includeContext'>):string {
     return JSON.stringify([c.protocol ?? 'openai',c.baseUrl.trim().replace(/\/+$/,''),c.model.trim(),c.includeContext === true]);
   }
+  private selectedRecipient():URL|null {
+    const raw=(document.getElementById('ai-cfg-base') as HTMLInputElement).value.trim();
+    try {
+      const url=new URL(raw);
+      return url.protocol==='https:' && !url.username && !url.password && !url.search && !url.hash ? url : null;
+    } catch {return null;}
+  }
   private showConsentScope():void {
     if (!this.store) return;
-    const value=(id:string)=>(document.getElementById(id) as HTMLInputElement).value;
     const detail=document.getElementById('ai-consent-scope')!;
     try {
-      const url = new URL(value('ai-cfg-base'));
-      if(url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error();
+      const url = this.selectedRecipient(); if(!url) throw new Error();
       const withOutput=(document.getElementById('ai-cfg-context') as HTMLInputElement).checked;
       detail.textContent='接收端：'+url.host+' · '+(withOutput ? '包含最近终端输出' : '不附带终端输出');
     } catch {detail.textContent = '接收端未确认，请填写有效的 HTTPS 接口地址。';}
@@ -76,6 +81,10 @@ export class AiBridgeImpl implements AiBridge {
     if (!this.store) return true;
     if (this.cfg?.executionProfile !== 'store' || this.cfg.aiPolicy !== 'readOnly' || this.cfg.readOnly !== true) {
       this.settingsStatus('无法确认商店版服务策略，未发送请求。请检查安装包版本。','err'); return false;
+    }
+    if (!this.selectedRecipient()) {
+      this.settingsStatus('请先填写不含账号、口令、查询参数或片段的 HTTPS 接口地址。未发送请求。','err');
+      document.getElementById('ai-cfg-base')?.focus(); return false;
     }
     const box=document.getElementById('ai-cfg-consent') as HTMLInputElement;
     if (!box.checked) {
@@ -845,7 +854,10 @@ export class AiBridgeImpl implements AiBridge {
     $('ai-cfg-key-hint').textContent = newScope ? '不会将已保存的 Key 用于另一个协议。'
       : this.cfg?.hasKey ? `当前 Key：${this.cfg.keyMask}。更换接口地址或协议时需重新填写。`
       : '保存在服务端，不会回传到浏览器';
-    if (this.store) $('ai-cfg-key-hint').append(' 接口设置与密钥只在本次应用运行中保留；重启后需重新填写。');
+    if (this.store) {
+      if (!newScope && this.cfg?.hasKey) key.placeholder='本次运行已配置；留空不修改';
+      $('ai-cfg-key-hint').textContent='接口设置与密钥只在本次应用运行中保留，不回显。重启或更换接口后需重新填写密钥。';
+    }
     base.placeholder = native ? 'https://api.anthropic.com' : 'https://api.deepseek.com';
     model.placeholder = native ? '填写服务商提供的 Claude 模型 ID' : 'deepseek-flash';
     $('ai-cfg-models').replaceChildren(...(native ? [] : ['deepseek-flash','deepseek-v4-pro']).map(n => new Option(n,n)));

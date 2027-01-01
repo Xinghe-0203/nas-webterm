@@ -89,6 +89,10 @@ def main():
                         form.locator('#ai-cfg-test').click()
                         assert not outbound; expect(form.locator('#ai-cfg-consent')).to_be_focused()
                         form.locator('#ai-cfg-key').fill('fixture-only'); form.locator('#ai-cfg-enabled').check(); form.locator('#ai-cfg-save').click(); assert not outbound
+                        form.locator('#ai-cfg-base').fill('http://model.example.invalid'); form.locator('#ai-cfg-consent').check()
+                        form.locator('#ai-cfg-test').click(); assert not outbound
+                        expect(form.locator('#ai-cfg-base')).to_be_focused()
+                        form.locator('#ai-cfg-base').fill('https://model.example.invalid')
                         form.locator('#ai-cfg-consent').check(); form.locator('#ai-cfg-test').click()
                         expect(form.locator('#ai-cfg-status')).to_contain_text('接口已响应')
                         assert len(outbound)==1 and outbound[0][0]=='test' and outbound[0][1]['externalProcessingConsent'] is True

@@ -34,6 +34,7 @@ function cleanOldAssets(): Plugin {
 
 export default defineConfig(({ command, mode }) => {
   const srcDir = fileURLToPath(new URL('./src', import.meta.url));
+  const store = process.env.VITE_PACKAGE_PROFILE === 'store';
   const stripped = existsSync(join(srcDir, 'bridge-null.ts'));
   if (stripped && mode === 'ai') throw new Error('普通版源码不包含 AI 实现');
   const gateway = command === 'build' && (mode === 'ai' || mode === 'plain');
@@ -45,10 +46,13 @@ export default defineConfig(({ command, mode }) => {
       // 直接替换构建图的入口，不写回源码；普通版不引用任何外部 AI 模块。
       alias: [
         ...(plain && !stripped ? [{ find: './variant-bridge', replacement: join(srcDir, 'ai/bridge-null.ts') }] : []),
-        ...(process.env.NWT_STORE_BUILD === '1' ? [{ find: './bundled-font.css', replacement: join(srcDir, 'system-font.css') }] : []),
+        ...(store ? [{ find: './bundled-font.css', replacement: join(srcDir, 'system-font.css') }] : []),
       ],
     },
-    plugins: [cleanOldAssets(), pageTemplate(plain, gateway)],
+    plugins: [cleanOldAssets(), pageTemplate(plain, gateway), ...(store ? [{
+      name: 'nas-webterm-store-profile',
+      transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'nas-webterm-profile', content: 'store' } }],
+    }] : [])],
     build: {
       outDir: '../app/ui',
       emptyOutDir: false,

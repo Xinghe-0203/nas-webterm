@@ -117,7 +117,10 @@ async fn ai_test_config(
     body: Option<axum::Json<AiTestBody>>,
 ) -> Response {
     let mut cfg = state.ai.get();
-    if state.ai.store_profile && !body.as_ref().is_some_and(|b| b.0.consent) { return store_refusal("测试前请同意向所选模型接口发送连通性请求"); }
+    if state.ai.store_profile && !body.as_ref().is_some_and(|b| {
+        b.0.consent && b.0.protocol.is_some() && b.0.base_url.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && b.0.model.as_deref().is_some_and(|v| !v.trim().is_empty())
+    }) { return store_refusal("测试前请明确选择供应商、模型和地址，并同意发送连通性请求"); }
     if let Some(axum::Json(patch)) = body {
         if let Err(error) = cfg.apply_provider(patch.protocol, patch.base_url.as_deref(), patch.api_key.as_deref()) {
             return (

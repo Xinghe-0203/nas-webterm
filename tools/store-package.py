@@ -105,6 +105,8 @@ def expected(variant, arch, version):
 
 def check_ui(ui, variant):
     need('ui/index.html' in ui and b'__FN_BASE_RAW__assets/' in ui['ui/index.html'], 'missing gateway UI')
+    need(b'name="nas-webterm-profile" content="store"' in ui['ui/index.html'],
+         'not the store Vite profile')
     seen = {k for k in ui if k.startswith('ui/assets/')}
     for pat in ('index-*.js', 'index-*.css', 'addon-webgl-*.js'):
         need(sum(Path(k).match(pat) for k in seen) == 1, 'missing or stale store assets: '+pat)

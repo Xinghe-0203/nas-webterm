@@ -37,7 +37,7 @@ class Candidate(unittest.TestCase):
         core+=b'GLIBC_2.31\0NWT_STORE_PROFILE_1\0'+('NWT_STORE_EDITION_'+variant.upper()+'_1').encode()
         inner['server/nas-webterm-'+arch]=(bytes(core),0o755)
         inner.update({
-            'ui/index.html':(b'<script src="__FN_BASE_RAW__assets/index-abc.js"></script>',0o644),
+            'ui/index.html':(b'<meta name="nas-webterm-profile" content="store"><script src="__FN_BASE_RAW__assets/index-abc.js"></script>',0o644),
             'ui/assets/index-abc.js':(b'console.info(0)',0o644),
             'ui/assets/index-abc.css':(b':root { color: blue }',0o644),
             'ui/assets/addon-webgl-abc.js':(b'export {}',0o644),
@@ -91,6 +91,7 @@ class Candidate(unittest.TestCase):
             (lambda f,o,i:i.update({'ui/assets/nerd-abc.woff2':(b'not redistributable',0o644)}),'unexpected payload'),
             (lambda f,o,i:i.update({'ui/assets/index-abc.css':(b'@font-face {}',0o644)}),'device fonts'),
             (lambda f,o,i:i.pop('ui/legal/privacy.md'),'modified store resource'),
+            (lambda f,o,i:i.update({'ui/index.html':(b'<script src="__FN_BASE_RAW__assets/index-abc.js"></script>',0o644)}),'store Vite profile'),
             (lambda f,o,i:i.pop('ui/legal/licenses/RUST-STDLIB-COPYRIGHT.html.txt'),'toolchain notices'),
             (lambda f,o,i:i.update({'ui/assets/index-abc.js':(b'execute_command',0o644)}),'AI UI'),
             (lambda f,o,i:i.update({'ui/assets/index-other.js':(b'',0o644)}),'stale store assets'),

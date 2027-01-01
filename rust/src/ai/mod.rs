@@ -218,7 +218,7 @@ impl AiConfig {
             "includeContext": self.include_context,
             "stream": self.stream,
             "hasKey": !self.api_key.is_empty(),
-            "keyMask": mask_key(&self.api_key),
+            "keyMask": if cfg!(feature = "store") && !self.api_key.is_empty() { "********".to_string() } else { mask_key(&self.api_key) },
             "contextWindow": self.context_window,
             "memoryEnabled": self.memory_enabled,
             "reasoningEffort": self.effective_effort(),
@@ -313,6 +313,7 @@ impl AiStore {
         if cfg!(feature="store") { Self::load_with_policy(None, true) } else { Self::load(path) }
     }
     fn load_with_policy(path: Option<PathBuf>, store_profile: bool) -> Self {
+        let path = if store_profile { None } else { path };
         // 上次运行被 SIGKILL / 断电时，临时 curl 配置（里面有 API Key）会留在
         // 临时目录里。启动时清掉一小时前的残留，避免密钥长期裸在磁盘上。
         if !store_profile { cleanup_stale_curl_conf(); }

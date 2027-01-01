@@ -286,6 +286,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 }
 
 pub fn usage() -> &'static str {
+    if cfg!(feature = "store") { return "Nas终端（商店版）：由飞牛应用中心以专用应用账号启动。仅限管理员网关、私有 Unix 套接字；不支持 root、自选终端账号或开发 TCP。"; }
     "nas-webterm <options>\n\
      \n\
      --socket <path>            unix socket 监听路径\n\

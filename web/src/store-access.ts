@@ -78,7 +78,12 @@ export function openBundledDocument(base:string, doc: Doc, trigger?: HTMLElement
             try {
               const link=new URL(href,url);
               if(!allowedLocal && (!href.startsWith('https://') || link.protocol!=='https:' || link.username||link.password)) throw new Error();
-              const a=el('a',match[1]); a.href=link.href; a.rel='noopener noreferrer'; a.target='_blank'; target.append(a);
+              const a=el('a',match[1]); a.href=link.href; a.rel='noopener noreferrer'; a.target='_blank';
+              const localDoc=Object.entries(docs).find(([,value])=>value[1]===href);
+              if (localDoc && localDoc[0]!==doc) {
+                a.addEventListener('click',event=>{event.preventDefault(); openBundledDocument(base,localDoc[0] as Doc,a);});
+              }
+              target.append(a);
             } catch {target.append(match[1]);}
           }
         }

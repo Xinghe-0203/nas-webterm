@@ -805,7 +805,9 @@ async fn run_inner(
             ));
         }
     }
-    ctx.push_str(&format!("会话启动目录（操作期间可能已改变）：{}\n", session.cwd));
+    if !store.store_profile || cfg.include_context {
+        ctx.push_str(&format!("会话启动目录（操作期间可能已改变）：{}\n", session.cwd));
+    }
     messages.push(serde_json::json!({"role": "user", "content": format!("{}\n\n用户请求：{}", ctx, user_text)}));
 
     let mut goal_index = messages.len() - 1;
