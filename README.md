@@ -35,6 +35,8 @@
 
 商店构建工作流只在 `store/nas-terminal` 分支运行；确切架构、版本、SHA-256 及实际测试记录随候选产物生成。签名需由注册开发者在可信机器使用有效证书完成，不在仓库或 CI 保存私钥。使用已经审核的同一份签名字节在真实 fnOS 设备上执行首次安装、启停、终端账户、网络和隐私边界、升级回滚、卸载和性能测试。不能从模拟 CI 推断平台签名、审核或生产验收结果。
 
+[申请、签名、提交与验收逐步清单](docs/store/submission.md)。
+
 官方资料：[应用开发及签名](https://developer.fnnas.com/docs/quick-started/app-signing/)、[发布流程](https://developer.fnnas.com/docs/quick-started/publish-application/)、[应用权限](https://developer.fnnas.com/docs/core-concepts/privilege/)、[常见问题与 root 限制](https://developer.fnnas.com/docs/faq/)。
 
 </details>
