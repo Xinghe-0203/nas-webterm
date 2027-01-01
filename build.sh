@@ -338,6 +338,12 @@ stage_variant() {
     # 回调未收到 TRIM 路径时也只能使用本变体的目录。
     sed -i "s|/var/apps/nas-webterm/|/var/apps/${stage_app}/|g" "${dest}"/cmd/*
 
+    # The two editions have independent package identities as well as app IDs.
+    # Reusing nas-webterm in the AI privilege declaration applies the ordinary
+    # app's ACL and makes the native root launcher reject the AI installation.
+    sed -i -e "s|\"username\": \"nas-webterm\"|\"username\": \"${stage_app}\"|" \
+           -e "s|\"groupname\": \"nas-webterm\"|\"groupname\": \"${stage_app}\"|" "${dest}/config/privilege"
+
     # 3) cmd/main：应用名 / 显示名 / 版本号 / 普通版打开 --no-ai
     sed -i "s|^APP_NAME=\"nas-webterm\"|APP_NAME=\"${stage_app}\"|" "${dest}/cmd/main"
     # 版本号从 manifest 同步过来，避免 cmd/main 里的兜底值忘改（升级日志会显示旧版本）
@@ -393,6 +399,11 @@ stage_variant() {
     chmod 755 "${dest}/app" "${dest}/app/server"
     find "${dest}/app" -type f -exec chmod 644 {} +
     chmod 755 "${dest}"/app/server/* 2>/dev/null || true
+    # Native fnOS grants the dedicated app account write ACLs on the target.
+    # Keep immutable payload hashes in the independently root-owned cmd tree.
+    (cd "${dest}/app" && find server ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --) \
+        > "${dest}/cmd/payload.sha256" || fail "生成 ${variant} 版程序校验清单失败"
+    chmod 644 "${dest}/cmd/payload.sha256"
 }
 
 # 组装两个变体的独立目录

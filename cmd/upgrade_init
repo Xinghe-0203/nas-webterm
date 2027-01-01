@@ -1,9 +1,8 @@
 #!/bin/bash
-# 升级前：停止正在运行的进程，确保文件替换时 socket 已释放。
-set -u
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-if [ -x "${SCRIPT_DIR}/main" ]; then
-    "${SCRIPT_DIR}/main" stop >> "${TRIM_PKGVAR:-/var/apps/nas-webterm/var}/info.log" 2>&1 || exit 1
-fi
-exit 0
+# App Center invokes the NEW package's pre-upgrade hook before applying files.
+# Validate the registered old phase and private state without launching the
+# old program; native fnOS has already stopped it. Isolated non-native
+# lifecycle simulations retain the normal stop behavior.
+set -eu
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+exec bash "${SCRIPT_DIR}/main" __upgrade_prepare

@@ -1,13 +1,15 @@
 #!/bin/bash
 # 卸载完成：按用户选择决定是否删除本机日志与配置。
 set -eu
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 
 case "${wizard_delete_data:-false}" in
     true | True | TRUE | 1 | yes)
+        # fnOS has already removed program files and application aliases.
+        # Explicit deletion requires only this app's protected remaining var;
+        # pre-removal uninstall_init has already stopped the live processes.
+        SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+        bash "${SCRIPT_DIR}/main" __check_remove_data || exit 1
         case "${PKG_VAR}" in
             "" | "/" | "/var" | "/var/apps")
                 exit 0

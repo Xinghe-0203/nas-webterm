@@ -33,7 +33,7 @@ mkdir -p "$TMPDIR" "$TRIM_PKGVAR" "$TRIM_PKGHOME"
 cmd="$layout/cmd"; sock="$TRIM_APPDEST/app.sock"; main="$cmd/main"
 stage() {
     mkdir -p "$TRIM_APPDEST"
-    tar -xzf "$1" -C "$layout" cmd app.tgz
+    tar -xzf "$1" -C "$layout" cmd manifest config/privilege app.tgz
     tar -xzf "$layout/app.tgz" -C "$TRIM_APPDEST"
 }
 api() {
@@ -109,15 +109,41 @@ if [[ "$app" == nas-webterm-ai ]]; then
     api ai/memory -H 'Content-Type: application/json' -d '{"text":"回归验收"}' >/dev/null
     for f in ai.json ai-memory.md ai-history.json; do cp "$TRIM_PKGVAR/$f" "$lab/$f.before"; done
 fi
-phase="previous package shutdown"
-"$cmd/upgrade_init"
+# On fnOS 1.2.1202, App Center stops the running old service, then invokes
+# upgrade_init from the *newly staged* FPK while old metadata, target, and
+# persistent app data are still in place. Running the installed old hook
+# here masked a real AI-edition upgrade failure. The temporary Linux layout
+# models sequencing, not fnOS volume ACLs or the platform-assigned UID.
+phase="package manager stops previous service"
+"$main" stop
 retired "$old_pid"; retired "$old_pty"; [[ ! -S "$sock" ]]
+phase="candidate pre-upgrade hook against previous installation"
+staged="$lab/manual-install/payload"
+mkdir -p "$staged"
+tar -xzf "$new" -C "$staged" cmd manifest config/privilege
+cmp "$layout/manifest" <(tar -xOzf "$old" manifest)
+cmp "$staged/manifest" <(tar -xOzf "$new" manifest)
+[[ ! "$staged/cmd/main" -ef "$main" ]]
+[[ -x "$TRIM_APPDEST/server/nas-webterm-$(uname -m)" ]]
+upgrade_env=("TRIM_APPNAME=$app" TRIM_APP_STATUS=UPGRADE "TRIM_APPVER=$new_ver" "TRIM_OLD_APPVER=$old_ver")
+env "${upgrade_env[@]}" "$staged/cmd/upgrade_init"
+[[ ! -S "$sock" ]]
 # Model the package manager replacing shipped files, not reinstalling in an
 # empty var/home. Keep the old tree for debugging, but never run callbacks from it.
 mv -- "$cmd" "$lab/old-cmd"; mv -- "$TRIM_APPDEST" "$lab/old-target"
 phase="new package with old persistent data"
 stage "$new"
-TRIM_OLD_APPVER="$old_ver" "$cmd/upgrade_callback"; assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
+# fnOS invokes the staged install_callback as part of the upgrade, too.
+# A normal user cannot construct a *native* root-owned handoff in this
+# fixture: copying UPGRADE variables alone must not authorize reinstall or
+# overwrite old data. The positive native case is tested on fnOS separately.
+if env "${upgrade_env[@]}" "$staged/cmd/install_callback" >"$lab/staged-install.log" 2>&1; then
+    echo "A non-native upgrade unexpectedly bypassed the install confirmation." >&2; exit 1
+fi
+cmp "$lab/settings.before" "$TRIM_PKGVAR/settings.env"
+[[ ! -S "$sock" ]]
+env "${upgrade_env[@]}" "$cmd/upgrade_callback"
+assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
 # One intentional migration: the fixed identity is the same OS user that ran
 # the previous package. Other saved settings remain byte-for-byte identical.
 grep -Fx "TERMINAL_IDENTITY=$(id -un):$(id -u)" "$TRIM_PKGVAR/settings.env"

@@ -1,5 +1,13 @@
 #!/bin/bash
 # 默认保留设置；选定迁移与启动作为一次配置事务处理。
 set -eu
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-exec bash "${SCRIPT_DIR}/save_settings" --upgrade
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+rc=0
+bash "${SCRIPT_DIR}/save_settings" --upgrade || rc=$?
+# An actual native handoff proof is private ephemeral app state, not user
+# data. Clean the matching record after success or failure; do not obscure
+# the real transactional upgrade result with an optional cleanup error.
+if [[ "${TRIM_APP_STATUS:-}" == UPGRADE ]]; then
+    bash "${SCRIPT_DIR}/main" __clear_upgrade_proof 2>/dev/null || :
+fi
+exit "$rc"

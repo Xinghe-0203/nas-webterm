@@ -89,6 +89,37 @@ if [ -f "${TMP_DIR}/x/app.tgz" ]; then
     tar -xzf "${TMP_DIR}/x/app.tgz" -C "${TMP_DIR}/app" || exit 1
     ok "app.tgz 已解包"
 
+    # App Center ACLs derive from the declared package account. Edition
+    # separation requires distinct app IDs, usernames and groups in BOTH copies.
+    if tar -xzf "${FPK}" -C "${TMP_DIR}/x" config/privilege 2>/dev/null &&
+        python3 - "${TMP_DIR}/x/manifest" "${TMP_DIR}/x/config/privilege" "${TMP_DIR}/app/config/privilege" <<'PY_PRIVILEGE'
+import json
+import pathlib
+import sys
+manifest, outer, inner = (pathlib.Path(x) for x in sys.argv[1:])
+app = next(v.strip() for k, v in (ln.split("=", 1) for ln in manifest.read_text().splitlines() if "=" in ln) if k.strip() == "appname")
+for file in (outer, inner):
+    data = json.loads(file.read_text())
+    assert data["username"] == data["groupname"] == app, "wrong edition package identity"
+    assert data["defaults"]["run-as"] == "root", "wrong manual package execution identity"
+PY_PRIVILEGE
+    then
+        ok "config/privilege 与应用版别身份一致"
+    else
+        bad "config/privilege 与应用版别身份一致"
+    fi
+
+    # The trusted digest index lives in cmd, not alongside the payload whose
+    # native App Center ACL must be narrowed. Independently regenerate it to
+    # prove both exact bytes and complete immutable file coverage.
+    if tar -xzf "${FPK}" -C "${TMP_DIR}/x" cmd/payload.sha256 2>/dev/null &&
+        (cd "${TMP_DIR}/app" && find server ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --) |
+        cmp -s - "${TMP_DIR}/x/cmd/payload.sha256"; then
+        ok "cmd/payload.sha256 完整覆盖程序与界面资源"
+    else
+        bad "cmd/payload.sha256 完整覆盖程序与界面资源"
+    fi
+
     for arch in "${arches[@]}"; do
         bin="${TMP_DIR}/app/server/nas-webterm-${arch}"
         if [ -x "${bin}" ]; then

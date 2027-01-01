@@ -27,8 +27,11 @@ pub struct Config {
     pub terminal_identity: Option<crate::account::Identity>,
     /// 默认交互式 shell
     pub shell: String,
-    /// 默认工作目录
+    /// 默认工作目录（展开后的配置值）
     pub cwd: String,
+    /// Explicitly distinguish login-home selection from a custom absolute cwd,
+    /// including a custom path which happens to equal the passwd home.
+    pub cwd_is_login_default: bool,
     /// 新建会话时自动键入的命令（可为空）
     pub startup_command: String,
 
@@ -74,6 +77,7 @@ impl Default for Config {
             terminal_identity: None,
             shell: "/bin/bash".to_string(),
             cwd: "/root".to_string(),
+            cwd_is_login_default: false,
             startup_command: String::new(),
             // 0 = 永不按时间回收，终端可以连开几天
             idle_minutes: 0,
@@ -112,6 +116,7 @@ impl Config {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut cfg = Config::default();
         let (mut dev_host, mut dev_port) = (None, None);
+        let mut cwd_provided = false;
         let mut i = 0;
         while i < args.len() {
             let key = args[i].as_str();
@@ -130,7 +135,10 @@ impl Config {
                 "--version" => cfg.version = value()?,
                 "--terminal-identity" => cfg.terminal_identity = Some(crate::account::Identity::resolve(&value()?)?),
                 "--shell" => cfg.shell = value()?,
-                "--cwd" => cfg.cwd = value()?,
+                "--cwd" => {
+                    cfg.cwd = value()?;
+                    cwd_provided = true;
+                }
                 "--startup-command" => cfg.startup_command = value()?,
                 "--idle-minutes" => {
                     cfg.idle_minutes = value()?
@@ -211,7 +219,10 @@ impl Config {
             if !cfg.require_admin || cfg.socket_mode != 0o600 || cfg.socket_gid.is_some() || cfg.dev_addr.is_some() {
                 return Err("已选终端账户时只允许管理员网关和私有 0600 Unix socket".into());
             }
-            if cfg.cwd == "~" || cfg.cwd.is_empty() { cfg.cwd = id.home.clone(); }
+            cfg.cwd_is_login_default = login_home_requested(cwd_provided, &cfg.cwd);
+            if cfg.cwd_is_login_default {
+                cfg.cwd = id.home.clone();
+            }
             if cfg.shell == "@login" || cfg.shell.is_empty() { cfg.shell = id.login_shell.clone(); }
             if !std::path::Path::new(&cfg.cwd).is_absolute() || !std::path::Path::new(&cfg.shell).is_absolute() ||
                 (id.uid == 0 && !crate::account::trusted_root_shell(std::path::Path::new(&cfg.shell))) {
@@ -227,6 +238,10 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+fn login_home_requested(cwd_provided: bool, cwd: &str) -> bool {
+    !cwd_provided || cwd == "~" || cwd.is_empty()
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -270,6 +285,15 @@ mod tests {
     use super::*;
     fn cfg(args: &[&str]) -> Result<Config, String> {
         Config::parse(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn login_home_selection_preserves_explicit_absolute_path_intent() {
+        assert!(login_home_requested(false, "/root"));
+        assert!(login_home_requested(true, "~"));
+        assert!(login_home_requested(true, ""));
+        assert!(!login_home_requested(true, "/home/ordinary"));
+        assert!(!login_home_requested(true, "/"));
+        assert!(!login_home_requested(true, "~/other"));
     }
     #[test]
     fn dev_mode_rejects_invalid_tcp_options_instead_of_falling_back_to_socket() {

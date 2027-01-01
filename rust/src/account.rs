@@ -192,7 +192,8 @@ pub fn launch(args: &[String]) -> Result<(), String> {
         return Err("内部终端启动参数不完整".into());
     }
     let id = Identity::resolve(&args[0])?;
-    let cwd = Path::new(&args[1]);
+    let login_home = args[1] == "~";
+    let cwd = if login_home { Path::new(&id.home) } else { Path::new(&args[1]) };
     let shell = Path::new(&args[2]);
     if !cwd.is_absolute() || !shell.is_absolute() || (id.uid == 0 && !trusted_root_shell(shell)) {
         return Err("终端目录或 Shell 路径不符合账户安全策略".into());
@@ -231,21 +232,48 @@ pub fn launch(args: &[String]) -> Result<(), String> {
             return Err("登录进程的实际身份与配置不符".into());
         }
     }
-    std::env::set_current_dir(cwd)
-        .map_err(|e| format!("所选账号无法进入起始目录：{e}；请在应用设置中将目录改为 ~"))?;
+    // Only after switching to the selected identity, try its requested cwd.
+    // Some fnOS login accounts have a passwd home that has never been created.
+    // Never create it as root or ignore an explicitly configured absolute path.
+    let actual_cwd = match std::env::set_current_dir(cwd) {
+        Ok(()) => cwd,
+        Err(e) if login_home && id.uid != 0 && unavailable_login_home(&e) => {
+            let fallback = Path::new("/");
+            std::env::set_current_dir(fallback)
+                .map_err(|fallback_err| format!("无法进入普通账户的主目录或备用目录 /：{fallback_err}"))?;
+            eprintln!("nas-webterm: 所选普通账户的主目录不存在或无法进入，本次终端从 / 开始。HOME 保持系统账户设置，请在应用设置中指定有效目录。");
+            fallback
+        }
+        Err(e) => return Err(format!("所选账号无法进入起始目录：{e}；请在应用设置中指定该账户可进入的绝对路径")),
+    };
     let mut cmd = Command::new(shell);
     cmd.args(&args[3..])
         .env("HOME", &id.home)
         .env("USER", &id.name)
         .env("LOGNAME", &id.name)
         .env("SHELL", shell.as_os_str())
-        .env("PWD", cwd.as_os_str());
+        .env("PWD", actual_cwd.as_os_str());
     Err(format!("所选账号无法启动 Shell：{}", cmd.exec()))
+}
+
+// Only missing/inaccessible home is recoverable. Unexpected I/O or resource
+// failures still fail closed rather than hiding a broken storage mount.
+fn unavailable_login_home(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::EPERM))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn login_home_fallback_only_covers_unavailable_path() {
+        for code in [libc::ENOENT, libc::ENOTDIR, libc::EACCES, libc::EPERM] {
+            assert!(unavailable_login_home(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EIO, libc::ENOMEM, libc::EMFILE, libc::ELOOP] {
+            assert!(!unavailable_login_home(&io::Error::from_raw_os_error(code)));
+        }
+    }
     #[test]
     fn reject_ambiguous_or_system_accounts() {
         for s in [
