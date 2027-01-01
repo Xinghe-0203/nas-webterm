@@ -372,11 +372,23 @@ export class TerminalSession {
       this.sendInput(data);
     });
     term.onBinary((data) => this.sendBinary(data));
-    term.onTitleChange((title) => {
-      if (title) {
-        this.title = title;
-        this.opts.onTitle?.(title);
-      }
+    // OSC titles are metadata, not terminal output. A progress TUI may change
+    // its title many times in a single parse slice; only the final value can be
+    // seen. Avoid one DOM/local-storage scheduling operation per OSC sequence.
+    let pendingTitle = '';
+    term.onTitleChange(title => {
+      // xterm permits multi-MiB OSC payloads. Never forward those unbounded to
+      // the tab tooltip or persisted settings; avoid a dangling surrogate.
+      if (title) pendingTitle = title.length > 256
+        ? title.slice(0, 256).replace(/[\uD800-\uDBFF]$/, '') : title;
+    });
+    term.onWriteParsed(() => {
+      if (!pendingTitle || term !== this.term) return;
+      const title = pendingTitle;
+      pendingTitle = '';
+      if (this.title === title) return;
+      this.title = title;
+      this.opts.onTitle?.(title);
     });
     this.ro = new ResizeObserver(() => this.refreshSize());
     this.ro.observe(container);

@@ -11,7 +11,7 @@ interface Page {
 
 /**
  * Bounded binary FIFO shared by live output and replay. Store full pages of an
- * immutable WebSocket payload as views; coalesce tiny frames to avoid pinning
+ * immutable WebSocket payload as views until consumed; coalesce tiny frames to avoid pinning
  * thousands of buffers. Only the last page can be short.
  */
 export class TerminalOutputQueue {
@@ -50,7 +50,18 @@ export class TerminalOutputQueue {
   take(): Page | undefined {
     // 8 MiB / 32 KiB = at most 256 entries, regardless of frame count.
     const page = this.pages.shift();
-    if (page) this.byteLength -= page.used;
+    if (!page) return;
+    this.byteLength -= page.used;
+    if (!page.owned) {
+      // Keep xterm's parser input in the same aligned 32 KiB layout as before.
+      // Copy just-in-time, after the previous write's callback returned its
+      // staging slab; one 4 MiB replay no longer allocates a second 4 MiB heap.
+      const aligned = this.spare ?? new Uint8Array(WRITE_CHUNK_BYTES);
+      this.spare = undefined;
+      aligned.set(page.bytes);
+      page.bytes = aligned;
+      page.owned = true;
+    }
     return page;
   }
 

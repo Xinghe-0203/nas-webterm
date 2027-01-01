@@ -2,21 +2,26 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TerminalOutputQueue, WRITE_CHUNK_BYTES as N } from '../src/output-queue.ts';
 
-test('64 KiB WebSocket replay borrows two immutable pages without a payload copy', () => {
-  const wire = new Uint8Array(2 * N + 1);
-  wire[N + 1] = 23;
-  const q = new TerminalOutputQueue();
-  assert.equal(q.enqueue(wire.subarray(1)), true);
-  for (let i = 0; i < 2; i++) {
-    const p = q.take()!;
-    assert.equal(p.bytes.buffer, wire.buffer);
-    assert.equal(p.bytes.byteOffset, 1 + i * N);
-    assert.equal(p.used, N);
-    q.recycle(p);
+test('4 MiB replay: one aligned parser backing buffer, immutable WS inputs', () => {
+  const q = new TerminalOutputQueue(), frames = [], buffers = new Set<ArrayBufferLike>();
+  for (let i = 0; i < 64; i++) {
+    const wire = new Uint8Array(2 * N + 1);
+    wire[1] = i; wire[N + 1] = i + 1;
+    frames.push(wire);
+    assert.equal(q.enqueue(wire.subarray(1)), true);
   }
-  q.enqueue(Uint8Array.of(91));
-  assert.notEqual(q.take()!.bytes.buffer, wire.buffer);
-  assert.equal(wire[N + 1], 23);
+  for (let i = 0; i < 128; i++) {
+    const p = q.take()!;
+    assert.equal(p.bytes.byteOffset, 0);
+    assert.equal(p.used, N);
+    assert.equal(p.bytes[0], (i >> 1) + (i & 1));
+    assert.notEqual(p.bytes.buffer, frames[i >> 1].buffer);
+    buffers.add(p.bytes.buffer);
+    q.recycle(p); // only after parser callback
+  }
+  assert.equal(buffers.size, 1);
+  assert.equal(frames[0][1], 0);
+  assert.equal(frames[0][N+1], 1);
 });
 
 test('short busy frames reuse bounded slabs, never the page still being parsed', () => {
