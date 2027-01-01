@@ -85,4 +85,28 @@ grep -Fxq safe "$lab/protected"
 # Wrong alias/volume cannot be normalized, even when named like this app.
 mv "$alias/target" "$alias/saved-target"; ln -s "$TRIM_PKGVAR" "$alias/target"; deny
 rm "$alias/target"; mv "$alias/saved-target" "$alias/target"; check
+# Actual native post-removal layout: target and var/home/target aliases gone,
+# cmd/main remains, physical appdata still root:root0700. Default preserve
+# must not need main at all; explicit deletion only trusts this physical var.
+cp "$base/cmd/uninstall_callback" "$alias/cmd/"
+mkdir "$lab/post-callback"
+cp "$base/cmd/uninstall_callback" "$lab/post-callback/"
+mv "$TRIM_APPDEST" "$lab/removed-target"
+rm "$alias/target" "$alias/var" "$alias/home"
+cp "$TRIM_PKGVAR/settings.env" "$lab/before-removal"
+printf 'retain unrelated file\n' > "$TRIM_PKGVAR/keep"
+wizard_delete_data=false "$lab/post-callback/uninstall_callback"
+cmp "$TRIM_PKGVAR/settings.env" "$lab/before-removal"
+# Reject a writable remaining data directory rather than adapting its ACL
+# after teardown or using a foreign/dangling alias.
+chmod 770 "$TRIM_PKGVAR"
+if wizard_delete_data=true "$alias/cmd/uninstall_callback" > "$lab/deny.log" 2>&1; then
+    echo 'unsafe post-removal cleanup unexpectedly accepted' >&2; exit 1
+fi
+cmp "$TRIM_PKGVAR/settings.env" "$lab/before-removal"
+chmod 700 "$TRIM_PKGVAR"
+wizard_delete_data=true "$alias/cmd/uninstall_callback"
+[[ ! -e "$TRIM_PKGVAR/settings.env" ]]
+grep -Fxq 'retain unrelated file' "$TRIM_PKGVAR/keep"
+echo 'PASS: native post-removal preserve and scoped explicit erase.'
 echo 'PASS: native ACL shape, root-only runtime state, hash coverage, wrong aliases, tampered payloads, foreign ACLs and unsafe state links.'

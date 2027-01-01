@@ -256,13 +256,43 @@ detect_native_arch() {
     esac
 }
 
-if ! secure_native_app_dir "$PKG_VAR" var appdata ||
-   ! secure_native_app_dir "$PKG_DEST" target appcenter; then
-    echo '飞牛应用目录的权限布局不安全；已拒绝启动或修改设置。' >&2
-    exit 1
+# Native uninstall_callback is invoked after the App Center removes target
+# and all /var/apps/<app>/{target,var,home} links. It may still retain the
+# root-private physical var directory. Only explicit post-removal cleanup
+# permits that exact physical var without its alias; normal starts/callbacks
+# retain the full native alias and ownership checks.
+secure_removed_native_var() {
+    local path="${PKG_VAR%/}" alias="/var/apps/${APP_NAME}/var"
+    if (( EUID == 0 )) && [[ "$path" =~ ^/vol[1-9][0-9]*/@appdata/${APP_NAME}$ &&
+                              ! -e "$alias" && ! -L "$alias" ]]; then
+        [[ "${TRIM_APPNAME:-$APP_NAME}" == "$APP_NAME" &&
+           "$(realpath -m -- "$path")" == "$path" ]] || return 1
+        if [[ -e "$path" || -L "$path" ]]; then
+            [[ -d "$path" && ! -L "$path" && "$(stat -c '%u:%g' -- "$path")" == 0:0 ]] || return 1
+        fi
+        # No writable-ACL exception here. Only a protected remaining var is
+        # eligible for cleanup; the package UID or target may be gone.
+        secure_root_chain "$path"
+    else
+        secure_native_app_dir "$PKG_VAR" var appdata
+    fi
+}
+
+if [[ "${1-}" == __check_remove_data ]]; then
+    if ! secure_removed_native_var; then
+        echo '卸载后应用数据目录的权限布局不安全；拒绝删除。' >&2
+        exit 1
+    fi
+else
+    if ! secure_native_app_dir "$PKG_VAR" var appdata ||
+       ! secure_native_app_dir "$PKG_DEST" target appcenter; then
+        echo '飞牛应用目录的权限布局不安全；已拒绝启动或修改设置。' >&2
+        exit 1
+    fi
 fi
 
-if ! secure_root_chain "$PKG_VAR" || ! secure_root_chain "$PKG_DEST"; then
+if ! secure_root_chain "$PKG_VAR" ||
+   { [[ "${1-}" != __check_remove_data ]] && ! secure_root_chain "$PKG_DEST"; }; then
     echo '应用数据目录或程序目录不是受 root 控制的路径；已拒绝启动或修改设置。' >&2
     exit 1
 fi
@@ -299,7 +329,7 @@ if [[ "${1-}" == __check_install_paths ]]; then
     fi
     exit 0
 fi
-if [[ "${1-}" == __check_paths ]]; then exit 0; fi
+if [[ "${1-}" == __check_paths || "${1-}" == __check_remove_data ]]; then exit 0; fi
 SERVER_DIR="${PKG_DEST}/server"
 UI_DIR="${PKG_DEST}/ui"
 APP_SOCKET="${PKG_DEST}/app.sock"

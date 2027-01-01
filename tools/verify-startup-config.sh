@@ -266,7 +266,14 @@ for name in ".ai-history-$nonce.tmp" ".ai-memory-$nonce.tmp" ".settings-rollback
     touch "${TRIM_PKGVAR}/$name"
 done
 ln -s "${TMP}/original" "${TRIM_PKGVAR}/.ai-history-1123456789abcdef01234567.tmp"
-wizard_delete_data=false "${TMP}/cmd/uninstall_callback"
+# Native App Center may retain only the post-removal callback; preserving
+# data must not require the already removed target or sibling main script.
+mkdir "${TMP}/post-removal"
+cp "${TMP}/cmd/uninstall_callback" "${TMP}/post-removal/"
+cp "${TRIM_PKGVAR}/settings.env" "${TMP}/before-uninstall"
+mv "${TRIM_APPDEST}" "${TMP}/removed-target"
+wizard_delete_data=false "${TMP}/post-removal/uninstall_callback"
+cmp "${TRIM_PKGVAR}/settings.env" "${TMP}/before-uninstall"
 [[ -f "${TRIM_PKGVAR}/.ai-memory-$nonce.tmp" && -f "${TRIM_PKGVAR}/settings.env" ]]
 wizard_delete_data=true "${TMP}/cmd/uninstall_callback"
 for name in ".ai-history-$nonce.tmp" ".ai-memory-$nonce.tmp" .settings-rollback.abc123 settings.env; do
