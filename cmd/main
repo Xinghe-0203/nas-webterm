@@ -335,7 +335,15 @@ if [ -r "${PKG_VAR}/settings.env" ]; then
 fi
 
 DEFAULT_SHELL="${DEFAULT_SHELL:-/bin/bash}"
-DEFAULT_CWD="${DEFAULT_CWD:-/root}"
+# A missing directory setting for an installed ordinary account means its own
+# login-home default, never the daemon's /root directory.
+if [[ -z "${DEFAULT_CWD:-}" ]]; then
+    if [[ -n "$TERMINAL_IDENTITY" && "$TERMINAL_IDENTITY" != root:0 ]]; then
+        DEFAULT_CWD='~'
+    else
+        DEFAULT_CWD=/root
+    fi
+fi
 # 注意用 ${VAR-default}（不加冒号）：用户清空这一项就是要「只开普通 shell」，
 # 空值必须保留为空，不能被默认值覆盖。
 STARTUP_COMMAND="${STARTUP_COMMAND-}"

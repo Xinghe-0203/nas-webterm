@@ -830,7 +830,11 @@ impl Session {
         let marker = format!("{}-{}", cfg.instance_tag(), id);
         let mut cmd = if let Some(id) = &cfg.terminal_identity {
             let mut c = CommandBuilder::new("/proc/self/exe");
-            c.args(["--internal-launch-terminal", &id.spec(), &cwd, &shell]);
+            // Pass the original login-home intent, not merely its expanded path.
+            // Only this request may use the unprivileged missing-home fallback.
+            // The helper resolves passwd again after rechecking the pinned UID.
+            let launch_cwd = if cfg.cwd_is_login_default { "~" } else { &cwd };
+            c.args(["--internal-launch-terminal", &id.spec(), launch_cwd, &shell]);
             c.cwd("/"); // Never enter an account-selected directory while privileged.
             c.env_clear(); // No inherited TRIM_*, proxy tokens, agent sockets or loader variables.
             c

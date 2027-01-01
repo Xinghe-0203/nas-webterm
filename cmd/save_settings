@@ -145,7 +145,13 @@ if [[ -f "$target" ]]; then
     done < "$target"
 fi
 current[DEFAULT_SHELL]="${current[DEFAULT_SHELL]:-/bin/bash}"
-current[DEFAULT_CWD]="${current[DEFAULT_CWD]:-/root}"
+if [[ -z "${current[DEFAULT_CWD]}" ]]; then
+    if [[ -n "${current[TERMINAL_IDENTITY]}" && "${current[TERMINAL_IDENTITY]}" != root:0 ]]; then
+        current[DEFAULT_CWD]='~'
+    else
+        current[DEFAULT_CWD]=/root
+    fi
+fi
 current[IDLE_MINUTES]="${current[IDLE_MINUTES]:-0}"
 current[MAX_SESSIONS]="${current[MAX_SESSIONS]:-32}"
 current[STRICT_ADMIN]="${current[STRICT_ADMIN]:-true}"

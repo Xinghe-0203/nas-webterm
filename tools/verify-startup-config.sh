@@ -67,6 +67,15 @@ rm -f "${ARG_CAPTURE}"
 bash "${TMP}/cmd/main" start
 expect_arg --startup-command "${install_command}"
 
+# A missing persisted cwd is an implicit login-home choice for ordinary
+# accounts, not the privileged daemon's directory. Keep root's previous default.
+cp "${TRIM_PKGVAR}/settings.env" "${TMP}/before-implicit-home"
+sed -i '/^DEFAULT_CWD=/d' "${TRIM_PKGVAR}/settings.env"
+env -u DEFAULT_CWD bash "${TMP}/cmd/config_callback"
+if (( EUID == 0 )); then expect_arg --cwd /root; else expect_arg --cwd '~'; fi
+! grep -q '^DEFAULT_CWD=' "${TRIM_PKGVAR}/settings.env"
+cp "${TMP}/before-implicit-home" "${TRIM_PKGVAR}/settings.env"
+
 # The settings callback restarts the application; check the exact argument it passes.
 saved_command='example "two words" path\with\slashes key=value'
 rm -f "${ARG_CAPTURE}"
@@ -83,11 +92,15 @@ fi
 cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
 [[ ! -e "${ARG_CAPTURE}" ]]
 
-# Both phases reject invalid settings, including values too large for shell arithmetic.
+# Required callbacks reject invalid settings, including values too large for
+# shell arithmetic. The preflight may see old values, so does not interpret them.
 for pair in 'wizard_idle_minutes=10081' 'wizard_idle_minutes=9999999999999999999999999' \
             'wizard_max_sessions=65' 'wizard_max_sessions=0' 'wizard_max_sessions=2:3' \
             'wizard_strict_admin=invalid'; do
-    for callback in config_init install_callback config_callback; do
+    env "wizard_default_shell=/bin/bash" "wizard_default_cwd=/tmp" "$pair" \
+        bash "${TMP}/cmd/config_init"
+    [[ ! -e "${ARG_CAPTURE}" ]]
+    for callback in install_callback config_callback; do
         if env "wizard_default_shell=/bin/bash" "wizard_default_cwd=/tmp" "$pair" \
             bash "${TMP}/cmd/$callback" 2>"${TMP}/validation.err"; then
             echo "$callback accepted invalid input: $pair" >&2; exit 1
@@ -178,16 +191,29 @@ wizard_default_cwd='/tmp/Project Space' wizard_startup_command='cmd --arg=value'
 [[ "$(tail -n1 "$TEST_TRACE")" == start && "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
 cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
 [[ "$(stat -c %a "${TRIM_PKGVAR}/settings.env")" == 600 ]]
-# fnOS may send no fields in config_init, then only the edited field in the
-# callback. Never clear an unrelated saved command or reset a user's quotas.
+# Native fnOS config_init receives the OLD install form, including its
+# single account-value field before the updated config answers are available.
+# Neither ordinary stale fields nor stale ROOT consent may mutate settings.
 "${TMP}/cmd/config_init"
+for old_choice in ordinary root; do
+    env -u wizard_account_name -u wizard_root_ack "wizard_account_mode=$old_choice" \
+        wizard_account_value=ROOT "${TMP}/cmd/config_init"
+    if env -u wizard_account_name -u wizard_root_ack "wizard_account_mode=$old_choice" \
+        wizard_account_value=ROOT "${TMP}/cmd/config_callback" 2>/dev/null; then
+        echo "config_callback accepted stale install account input" >&2; exit 1
+    fi
+    cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
+done
+# The final callback may send only an edited field: never clear unrelated
+# commands or reset quotas when fields were not submitted.
 "${TMP}/broken/config_callback"
 cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
 [[ "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
 for key in wizard_default_shell wizard_default_cwd; do
-    for cb in config_init config_callback; do
-        if env "$key=" "${TMP}/cmd/$cb" 2>/dev/null; then echo "$cb accepted empty $key"; exit 1; fi
-    done
+    env "$key=" "${TMP}/cmd/config_init"
+    if env "$key=" "${TMP}/cmd/config_callback" 2>/dev/null; then
+        echo "config_callback accepted empty $key"; exit 1
+    fi
 done
 # Change one field only, retaining the unknown lines, comments and relative
 # positions. Update all copies of a changed key, so a cleared command is

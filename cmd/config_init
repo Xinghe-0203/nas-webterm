@@ -1,10 +1,9 @@
 #!/bin/bash
-# 设置变更前：校验配置项，非法直接退出（应用中心会展示错误信息）。
-set -u
-
-# Configuration may be applied in phases: absent fields mean unchanged.
-# save_settings validates explicitly submitted values; the callback validates
-# again under a lock before any change reaches the running service.
-
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-exec bash "${SCRIPT_DIR}/save_settings" --check
+# fnOS invokes this BEFORE applying edited configuration parameters. In native
+# App Center, it can receive the OLD saved install form (including the old
+# account field shape), not the values just submitted by the administrator.
+# Validate only ownership/protected paths here. The mandatory config_callback
+# validates the actual submitted values and applies them transactionally.
+set -eu
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+exec bash "${SCRIPT_DIR}/main" __check_paths

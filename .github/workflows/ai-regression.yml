@@ -74,7 +74,22 @@ jobs:
             echo "Unexpected existing test account" >&2; exit 1
           fi
           sudo -n useradd --create-home --shell /bin/bash "$test_user"
-          trap 'sudo -n userdel --remove "$test_user"' EXIT
+          home_user="nwt-home-${GITHUB_RUN_ID: -8}-${GITHUB_RUN_ATTEMPT}"
+          home_fixture=""
+          home_user_created=0
+          cleanup_accounts() {
+            if [[ "$home_user_created" == 1 ]]; then sudo -n userdel "$home_user"; fi
+            if [[ -n "$home_fixture" ]]; then sudo -n rmdir "$home_fixture"; fi
+            sudo -n userdel --remove "$test_user"
+          }
+          trap cleanup_accounts EXIT
+          if getent passwd "$home_user" >/dev/null; then
+            echo "Unexpected existing home fixture account" >&2; exit 1
+          fi
+          home_fixture="$(sudo -n mktemp -d /tmp/nwt-pty-home.XXXXXXXX)"
+          sudo -n chmod 711 "$home_fixture"
+          sudo -n useradd --no-create-home --home-dir "$home_fixture/home" --shell /bin/bash "$home_user"
+          home_user_created=1
           # Test each edition with its own Rust feature set and production bundle.
           for edition in plain ai; do
             if [[ "$edition" = plain ]]; then
@@ -83,6 +98,7 @@ jobs:
               cargo build --locked --manifest-path rust/Cargo.toml
             fi
             sudo -n python3 tools/verify-terminal-account.py rust/target/debug/nas-webterm "$test_user" --edition "$edition" --tmux
+            sudo -n python3 tools/verify-terminal-home.py rust/target/debug/nas-webterm "$home_user" "$home_fixture"
             npm --prefix web run build -- --mode "$edition" --outDir "$RUNNER_TEMP/touch-ui-$edition"
             "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-browser-gateway-proof.py rust/target/debug/nas-webterm "$RUNNER_TEMP/touch-ui-$edition"
             WT_UI="$RUNNER_TEMP/touch-ui-$edition" "$RUNNER_TEMP/touch-test-venv/bin/python" tools/verify-mobile-keys.py

@@ -106,7 +106,7 @@ fi
 
 # 6) Every mutating callback must refuse a foreign data directory BEFORE logging,
 # clearing configuration, or asking the launcher to stop anything.
-for cb in install_init install_callback config_callback save_settings upgrade_init upgrade_callback uninstall_init uninstall_callback; do
+for cb in install_init install_callback config_init config_callback save_settings upgrade_init upgrade_callback uninstall_init uninstall_callback; do
     if TRIM_APPDEST="${LAB}/var/apps/nas-webterm/target" \
        TRIM_PKGVAR="${LAB}/vol2/@appdata/wx-vault" TRIM_PKGHOME="${LAB}/var/apps/nas-webterm/home" \
        wizard_delete_data=true bash "${ROOT}/cmd/${cb}" >/dev/null 2>&1; then
