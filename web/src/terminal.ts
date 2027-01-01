@@ -165,6 +165,7 @@ export class TerminalSession {
   private fitAddon: FitAddon | null = null;
   private searchAddon: SearchAddon | null = null;
   private ro: ResizeObserver | null = null;
+  private sizeFrame: number | null = null;
   private outQueue = new TerminalOutputQueue();
   private writing = false;
   private hasSnapshot = false;
@@ -294,12 +295,22 @@ export class TerminalSession {
     void import('@xterm/addon-webgl').then(({ WebglAddon }) => {
       if (this.term !== term) return;
       const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        if (this.term !== term) return;
+      let dropped = false;
+      const restoreDom = () => {
+        if (dropped || this.term !== term) return;
+        dropped = true;
         webgl.dispose();
         this.onVisible();
-      });
+      };
+      webgl.onContextLoss(restoreDom);
       term.loadAddon(webgl);
+      // Some mobile WebViews lose their surface when the NAS desktop replaces
+      // its window. Avoid the addon's three-second restoration wait: after the
+      // loss event is delivered, paint with DOM without touching the PTY or buffer.
+      if (window.matchMedia('(any-pointer: coarse)').matches) {
+        term.element?.addEventListener('webglcontextlost', () => queueMicrotask(restoreDom),
+          { capture: true, once: true });
+      }
       this.onVisible();
     }).catch(() => { /* 浏览器不支持 WebGL 时保留 DOM 渲染 */ });
 
@@ -390,7 +401,7 @@ export class TerminalSession {
       this.title = title;
       this.opts.onTitle?.(title);
     });
-    this.ro = new ResizeObserver(() => this.refreshSize());
+    this.ro = new ResizeObserver(() => this.scheduleSize());
     this.ro.observe(container);
     // 字体加载或切换渲染器可能改变屏幕像素尺寸，即使工作区自身未变。
     const screen = term.element?.querySelector('.xterm-screen');
@@ -410,6 +421,16 @@ export class TerminalSession {
     this.term?.focus();
   }
 
+  /** Layout and screen observers may both fire after a single change. Keep
+   * terminal.resize (which reflows scrollback) outside ResizeObserver delivery. */
+  scheduleSize(): void {
+    if (this.disposed || this.sizeFrame !== null) return;
+    this.sizeFrame = requestAnimationFrame(() => {
+      this.sizeFrame = null;
+      this.refreshSize();
+    });
+  }
+
   /** 标签页重新可见时重新计算尺寸并同步给服务端。 */
   refreshSize(): void {
     const term = this.term;
@@ -421,9 +442,8 @@ export class TerminalSession {
     try {
       const size = this.fitAddon.proposeDimensions();
       if (!size || !(size.cols > 2 && size.rows > 1)) return;
-      if (size.cols !== term.cols || size.rows !== term.rows) {
-        term.resize(Math.min(size.cols, 1000), Math.min(size.rows, 1000));
-      }
+      const cols = Math.min(size.cols, 1000), rows = Math.min(size.rows, 1000);
+      if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
     } catch {
       return;
     }
@@ -738,6 +758,8 @@ export class TerminalSession {
 
   /** 释放本地资源：观察器、终端实例、输出缓冲。 */
   private release(): void {
+    if (this.sizeFrame !== null) cancelAnimationFrame(this.sizeFrame);
+    this.sizeFrame = null;
     this.ro?.disconnect();
     this.ro = null;
     this.term?.dispose();

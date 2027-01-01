@@ -25,7 +25,8 @@
   --glass-active: rgb(255 255 255 / 14%);
   --glass-line: rgb(255 255 255 / 9%);
   --glass-line-strong: rgb(255 255 255 / 18%);
-  --glass-blur: blur(28px) saturate(150%);
+  --glass-blur: blur(12px) saturate(115%);
+  --bar-glass: rgb(25 25 28 / 95%);
   --bubble: rgb(31 31 34 / 98%);
   --bubble-line: rgb(255 255 255 / 15%);
   --surface: #29292c;
@@ -64,6 +65,7 @@ html[data-theme="light"] {
   color-scheme: light;
   --term-bg: #fff;
   --chrome: #f4f5f7;
+  --bar-glass: rgb(245 246 249 / 95%);
   --chrome-strong: rgb(255 255 255 / 97%);
   --glass: rgb(26 43 69 / 4%);
   --glass-hover: rgb(26 43 69 / 7%);
@@ -90,7 +92,7 @@ html[data-theme="light"] {
   --shadow-menu: 0 10px 36px #1b2c4921, 0 1px 4px #1b2c4912;
 }
 
-button:focus-visible, .tab:focus-visible, summary:focus-visible {
+button:focus-visible, select:focus-visible, .tab:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -137,9 +139,7 @@ body {
   height: var(--titlebar-h);
   flex: 0 0 var(--titlebar-h);
   padding: 0 14px;
-  background: var(--chrome);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bar-glass);
   border-bottom: 1px solid var(--glass-line);
   user-select: none;
 }
@@ -278,8 +278,6 @@ html[data-theme="light"] .tab.active { background: var(--surface); }
   border: 1px solid var(--glass-line);
   border-radius: var(--r-md);
   background: var(--glass);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   color: var(--muted);
   font-family: inherit;
   font-size: 13px;
@@ -558,7 +556,9 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   user-select: none;
 }
 
-.status-left { gap: 14px; }
+.status-left { flex: 1 1 0; gap: 14px; }
+.cwd-item { flex: 1; overflow: hidden; }
+.details-compact-label { display: none; }
 .status-right { flex: none; margin-left: auto; }
 .status-item svg { flex: none; width: 16px; }
 .status-item .v, .session-toggle, #stat-session {
@@ -584,6 +584,7 @@ html[data-theme="light"] #theme-toggle .icon-moon {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: none;
   padding-right: 14px;
   border-right: 1px solid var(--glass-line-strong);
   white-space: nowrap;
@@ -780,7 +781,11 @@ kbd {
   inset: auto 12px calc(var(--status-h) + 8px) auto;
   margin: 0;
   padding: 16px;
-  max-width: calc(100vw - 24px);
+  inline-size: min(310px, calc(100vw - 24px));
+  max-height: calc(100% - var(--status-h) - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
   color: var(--fg);
   background: var(--surface);
   border: 1px solid var(--glass-line);
@@ -788,6 +793,30 @@ kbd {
   box-shadow: var(--shadow-menu);
 }
 #session-details:popover-open { display: grid; gap: 10px; }
+.session-metrics { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; margin: 0; }
+.session-metrics dt { color: var(--muted); }
+.session-metrics dd { margin: 0; overflow-wrap: anywhere; font-family: var(--font-mono); }
+.status-preference { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--glass-line); padding-top: 10px; }
+.status-preference select { padding: 5px 8px; color: var(--fg); background: var(--surface-2); border: 1px solid var(--glass-line-strong); border-radius: 7px; font: inherit; }
+#session-details #details-help { justify-self: start; }
+@media (max-width: 760px) {
+  .session-toggle #stat-shell, .session-toggle #stat-size, #status-help { display: none; }
+  .session-toggle { gap: 3px; font-family: inherit; }
+  .details-compact-label { display: inline; }
+}
+@media (pointer: coarse) {
+  :root { --status-h: 44px; }
+  .status-right .statuslink { min-width: 40px; min-height: 40px; justify-content: center; }
+  .status-right #ai-launcher::after { content: ""; position: absolute; inset: -6px; border-radius: inherit; }
+  .status-right #ai-launcher { position: relative; margin-inline: 6px; }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root { --glass-blur: none; --bar-glass: var(--chrome); --chrome-strong: var(--chrome); --bubble: var(--surface); }
+}
+@media (forced-colors: active) {
+  .conn .led { outline: 1px solid CanvasText; }
+  .statuslink:focus-visible, .status-preference select:focus-visible { outline-color: Highlight; }
+}
 #stat-session { color: var(--muted); }
 @media (max-width: 640px) {
   :root { --btn: 36px; --titlebar-h: 48px; }
@@ -798,7 +827,7 @@ kbd {
   .pane { padding: 10px 5px 6px 10px; }
   .searchbar { right: 12px; }
   .statusbar { padding-inline: 10px; }
-  .status-left, .session-toggle { gap: 7px; }
+  .status-left { gap: 7px; }
   .conn { padding-right: 8px; }
   .modal-card { padding: 16px; }
   .shortcut-grid { grid-template-columns: minmax(95px, 40%) 1fr; gap: 12px; }

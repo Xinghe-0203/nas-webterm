@@ -105,7 +105,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
                 bash "$root/tools/verify-fnos-legacy-upgrade.sh" "$old"
         done < "$root/tools/legacy-ai-archives.sha256"
     fi
-    for version in 1.3.7 1.3.8 1.3.9; do
+    for version in 1.3.7 1.3.8 1.3.9 1.3.10; do
         case "$app:$version" in
             nas-webterm:1.3.7) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;
             nas-webterm-ai:1.3.7) old_sha=ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2 ;;
@@ -113,13 +113,15 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
             nas-webterm-ai:1.3.8) old_sha=58e19b36da55c1c8c3319dfd562dee062ccb529cad6493f09c8b8806534609ce ;;
             nas-webterm:1.3.9) old_sha=79616261bf8be46b1f9db3d8e5009f480aa3d3b998eda6713a6d6932926ae017 ;;
             nas-webterm-ai:1.3.9) old_sha=eb5f75adc7678f1bf0c174cffd2ffbcf917082c180092c511e5f6c2c74c1422b ;;
+            nas-webterm:1.3.10) old_sha=bc0cdbcfd977750b503e2c5c10c2cb08692524de9dea348357642a2da1f0331b ;;
+            nas-webterm-ai:1.3.10) old_sha=b1e65013da1607e6926307aee7e519ea84127f1acd5c5ba96d668e2fdae107a5 ;;
             *) echo "Unknown package or migration baseline: $app:$version" >&2; exit 1 ;;
         esac
         old="$lab/$app-$version.fpk"
         curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
             "https://github.com/Xinghe-0203/nas-webterm/releases/download/v$version/$app-$version.fpk" -o "$old"
         printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
-        if [[ "$app" == nas-webterm-ai && "$version" != 1.3.9 ]]; then
+        if [[ "$app" == nas-webterm-ai && ( "$version" == 1.3.7 || "$version" == 1.3.8 ) ]]; then
             sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
                 bash "$root/tools/verify-fnos-legacy-upgrade.sh" "$old"
         fi

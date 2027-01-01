@@ -129,7 +129,7 @@ pub fn agent_request_body(cfg: &AiConfig, messages: &[serde_json::Value]) -> ser
         "name":"execute_command",
         "description":"提交当前终端的一条命令，等待用户确认和实际结果。每步至多调用一次。",
         "parameters":{"type":"object","properties":{
-            "command":{"type":"string","description":"完整的 shell 命令，不含提示符或代码围栏"},
+            "command":{"type":"string","description":"单条可见的非交互式 shell 命令，等待用户确认；不含换行、制表符、提示符或代码围栏。不要把多步脚本压成一行绕过确认"},
             "purpose":{"type":"string","description":"向用户说明此命令的实际用途"}
         },"required":["command"],"additionalProperties":false}
     }}]);

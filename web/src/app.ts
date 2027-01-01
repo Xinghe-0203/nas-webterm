@@ -4,6 +4,7 @@ import { openPersistentWorkspace } from './persistent-workspace';
 import { openSupportTools } from './support-tools';
 import { WorkspaceTools, safeLabel, type ShortcutAction } from './workspace-tools';
 import { TouchKeys } from './touch-keys';
+import { TerminalAppearance } from './appearance';
 import { withRequestTimeout } from './requestTimeout';
 import { TerminalSession, type ConnState } from './terminal';
 import { AI_BRIDGE, createAiBridge } from './variant-bridge';
@@ -49,7 +50,6 @@ interface SessionInfo {
 
 const STORAGE_KEY = 'nas-webterm.tabs.v1';
 const BLANK_KEY = 'nas-webterm.blank';
-const THEME_KEY = 'nas-webterm.theme';
 const FONT_KEY = 'nas-webterm.fontSize';
 /** 会话列表轮询间隔：保证别的设备新开的会话能自动出现在本窗口的标签栏。 */
 const SESSION_SYNC_MS = 2500;
@@ -64,6 +64,9 @@ export interface AppOptions {
 }
 
 export class App {
+  private appearance = new TerminalAppearance(theme => {
+    for (const tab of this.tabs) tab.session.setTheme(theme);
+  });
   private base: string;
   private fontSize: number;
   /** 初始字号：Ctrl+0 复位到这里（而不是写死的 14） */
@@ -106,6 +109,9 @@ export class App {
     shell: document.getElementById('stat-shell'),
     cwd: document.getElementById('stat-cwd'),
     size: document.getElementById('stat-size'),
+    detailCwd: document.getElementById('detail-cwd'),
+    detailSize: document.getElementById('detail-size'),
+    detailShell: document.getElementById('detail-shell'),
     font: document.getElementById('stat-font'),
     session: document.getElementById('stat-session'),
   };
@@ -163,7 +169,7 @@ export class App {
 
   start(): void {
     // 先把主题应用到 <html>，避免终端/标签栏出现一帧旧配色
-    this.applyTheme(this.readSavedTheme(), false);
+    this.appearance.bind();
     this.refreshShortcutLabels();
     this.bindGlobalEvents();
     // 暴露给自动化验证脚本（页面本身仅管理员可见）
@@ -788,17 +794,20 @@ export class App {
 
   /** 刷新底部状态栏：shell / cwd / 会话 id / 尺寸 / 字号。 */
   private updateStatusBar(): void {
-    if (this.statEls.shell) this.statEls.shell.textContent = this.shell || '—';
     const tab = this.tabs[this.activeIndex];
     const meta = tab?.session.sid ? this.sessionMeta.get(tab.session.sid) : undefined;
-    if (this.statEls.cwd) this.statEls.cwd.textContent = tab ? meta?.cwd || this.cwd || '—' : '—';
-    if (this.statEls.font) this.statEls.font.textContent = `${this.fontSize}px`;
-
+    const cwd = tab ? meta?.cwd || this.cwd || '—' : '—';
+    const shell = meta?.shell || this.shell || '—';
     const size = tab?.session.size;
-    if (this.statEls.size) {
-      this.statEls.size.textContent =
-        size && size.cols > 0 && size.rows > 0 ? `${size.cols}×${size.rows}` : '—';
-    }
+    const dimensions = size && size.cols > 0 && size.rows > 0 ? `${size.cols}×${size.rows}` : '—';
+    const set = (el: HTMLElement | null, value: string) => {
+      if (el && el.textContent !== value) el.textContent = value;
+    };
+    set(this.statEls.cwd, cwd); set(this.statEls.detailCwd, cwd);
+    if (this.statEls.cwd && this.statEls.cwd.title !== cwd) this.statEls.cwd.title = cwd;
+    set(this.statEls.shell, shell); set(this.statEls.detailShell, shell);
+    set(this.statEls.size, dimensions); set(this.statEls.detailSize, dimensions);
+    set(this.statEls.font, `${this.fontSize}px`);
     if (this.statEls.session) {
       const sid = tab?.session.sid ?? '';
       if (!tab) {
@@ -816,16 +825,6 @@ export class App {
 
   // ------------------------------------------------------------------ 主题
 
-  private readSavedTheme(): 'dark' | 'light' {
-    try {
-      const v = localStorage.getItem(THEME_KEY);
-      if (v === 'light' || v === 'dark') return v;
-    } catch {
-      /* 隐私模式下 localStorage 不可用 */
-    }
-    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-  }
-
   private readSavedFontSize(fallback: number): number {
     try {
       const v = Number(localStorage.getItem(FONT_KEY));
@@ -834,18 +833,6 @@ export class App {
       /* 忽略 */
     }
     return fallback;
-  }
-
-  private applyTheme(theme: 'dark' | 'light', save = true): void {
-    document.documentElement.dataset.theme = theme;
-    for (const t of this.tabs) t.session.setTheme(theme);
-    if (save) {
-      try {
-        localStorage.setItem(THEME_KEY, theme);
-      } catch {
-        /* 忽略 */
-      }
-    }
   }
 
   private openHelp(): void {
@@ -879,13 +866,6 @@ export class App {
       this.showMenu(menuBtn);
     });
 
-    const themeBtn = document.getElementById('theme-toggle');
-    themeBtn?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-      this.applyTheme(current === 'light' ? 'dark' : 'light');
-    });
-
     const helpBtn = document.getElementById('help');
     helpBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -894,6 +874,11 @@ export class App {
     const statusHelp = document.getElementById('status-help');
     statusHelp?.addEventListener('click', (e) => {
       e.stopPropagation();
+      this.openHelp();
+    });
+
+    document.getElementById('details-help')?.addEventListener('click', () => {
+      document.getElementById('session-details')?.hidePopover?.();
       this.openHelp();
     });
 
@@ -1076,21 +1061,21 @@ export class App {
       const trusted =
         event.origin === location.origin ||
         event.source === window.parent ||
-        event.source === window.opener;
+        (window.opener !== null && event.source === window.opener);
       if (!trusted) return;
       const data = event?.data;
       if (!data || typeof data !== 'object') return;
       if (data.type === 'theme' || data.type === 'themeChange') {
         const theme = data.theme ?? data.value;
         if (theme === 'light' || theme === 'dark') {
-          this.applyTheme(theme, false);
+          this.appearance.setHostTheme(theme);
         }
       }
     });
 
     // 拖拽面板 / 窗口尺寸变化后让 xterm 重新 fit
     window.addEventListener('resize', () => {
-      this.tabs[this.activeIndex]?.session.refreshSize();
+      this.tabs[this.activeIndex]?.session.scheduleSize();
     });
 
     // Browsers can suspend timers in the background or discard the page before

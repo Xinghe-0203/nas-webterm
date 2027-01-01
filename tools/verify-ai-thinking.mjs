@@ -7,9 +7,9 @@
  * 覆盖：
  *   1. AI 面板默认关闭，右下角有圆点；点圆点才打开悬浮窗；
  *   2. 模型思考时出现可展开的「思考过程」卡片，正文实时追加；
- *   3. 开始回复后思考卡自动收起，助手正文与思考、命令左对齐；
+ *   3. 未手动展开的思考卡始终收起，助手正文与思考、命令左对齐；
  *   4. 命令执行后的最终结论留在面板与 /api/ai/history 里；
- *   5. 刷新页面后仍默认关闭；打开后思考卡、命令卡与最终结论都按原样恢复。
+ *   5. 刷新页面后仍默认关闭；主动选取旧对话后，思考卡、命令卡与最终结论都按原样恢复。
  *
  * 用法：
  *   node tools/verify-ai-thinking.mjs --url http://127.0.0.1:18086/app/nas-webterm-ai/
@@ -169,12 +169,12 @@ async function sendFromPanel(cdp, text) {
     await waitFor(cdp, "document.querySelector('.ai-input')?.placeholder?.includes('Enter')", 8000);
     check('面板输入框能发送消息', (await sendFromPanel(cdp, '帮我看看磁盘')) === true);
 
-    // 思考事件比命令先到：先确认卡片出现且默认展开，再确认正文在追加。
+    // 思考事件比命令先到：先确认卡片出现且默认收起，再确认正文在追加。
     const thinkCard = await waitFor(cdp, "document.querySelector('.ai-think')", 8000);
     check('思考卡在回复前出现', Boolean(thinkCard));
     check(
-      '思考过程中卡片默认展开',
-      (await cdp.eval("document.querySelector('.ai-think-body')?.hidden === false")) === true,
+      '思考过程中卡片默认收起',
+      (await cdp.eval("document.querySelector('.ai-think-body')?.hidden === true")) === true,
     );
     const thinking = await waitFor(
       cdp,
@@ -182,6 +182,10 @@ async function sendFromPanel(cdp, text) {
       10000,
     );
     check('思考过程正文实时追加', Boolean(thinking));
+    await cdp.eval("document.querySelector('.ai-think button[aria-expanded=false]').click()");
+    check('默认仅显示各轮摘要', await cdp.eval("document.querySelector('.ai-think-detail')?.hidden === true"));
+    await cdp.eval("document.querySelector('.ai-think-row').click()");
+    check('可手动查看正在追加的思考', await cdp.eval("document.querySelector('.ai-think-detail')?.hidden === false"));
     await approveDiskFixture(cdp, waitFor);
 
     await waitFor(cdp, "document.querySelector('.ai-send')?.hidden === false", 30000);
@@ -198,8 +202,8 @@ async function sendFromPanel(cdp, text) {
       )) === true,
     );
     check(
-      '开始回复后思考卡自动收起',
-      (await cdp.eval("document.querySelector('.ai-think-body')?.hidden === true")) === true,
+      '完成后仍保留手动展开状态',
+      (await cdp.eval("document.querySelector('.ai-think-body')?.hidden === false")) === true,
     );
     const liveText = String(
       await cdp.eval(
@@ -227,12 +231,16 @@ async function sendFromPanel(cdp, text) {
       (turn?.blocks ?? []).map((b) => b.type).join(','),
     );
 
-    // 刷新后默认仍关闭；再点小球，历史按原样恢复。
+    // 刷新后默认仍关闭；再点小球默认新对话，历史仍可主动打开。
     await cdp.eval('location.reload()');
     await sleep(2000);
     await waitFor(cdp, 'window.__webterm__ && window.__webterm__.activeSid', 15000);
     check('刷新后 AI 面板仍默认关闭', (await cdp.eval('window.__webterm__.aiVisible')) === false);
     await cdp.eval("document.getElementById('ai-launcher').click()");
+    check('刷新后打开为空白新对话', await cdp.eval("document.querySelectorAll('.ai-msg-user').length === 0"));
+    await cdp.eval("document.getElementById('ai-panel-history').click()");
+    await waitFor(cdp, "document.querySelector('#ai-history-list .ai-history-open')", 6000);
+    await cdp.eval("document.querySelector('#ai-history-list .ai-history-open').click()");
     await waitFor(cdp, "document.querySelectorAll('.ai-msg-user').length > 0", 12000);
 
     const restoredText = String(
@@ -246,7 +254,7 @@ async function sendFromPanel(cdp, text) {
       restoredText.slice(-80),
     );
     const thinkCount = Number(await cdp.eval("document.querySelectorAll('.ai-think').length"));
-    check('刷新恢复后思考下拉卡还在', thinkCount >= 2, `count=${thinkCount}`);
+    check('本轮历史合为一个表，包含多条记录', thinkCount === 1 && await cdp.eval("document.querySelectorAll('.ai-think-row').length >= 2"), `groups=${thinkCount}`);
     check(
       '恢复的思考卡默认收起',
       (await cdp.eval("Array.from(document.querySelectorAll('.ai-think-body')).every((b) => b.hidden)")) === true,

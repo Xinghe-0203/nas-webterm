@@ -1,3 +1,4 @@
+import { ThinkingTable } from './thinking-table';
 /**
  * AI 聊天框（右下角悬浮窗）。
  *
@@ -5,7 +6,7 @@
  * 面板像聊天软件：助手消息带头像，思考过程做成和命令卡片一样的下拉卡片，
  * 命令本身仍是一张可折叠卡片。
  *
- * 视觉尺寸（宽度/高度）可拖动左上角调整，记忆在 localStorage。
+ * 桌面浮窗可从左上角调整大小并记忆尺寸；触屏手机用独立的半屏/全屏抽屉。
  */
 
 import { renderMarkdown, renderMarkdownParts } from './md-html';
@@ -42,8 +43,8 @@ export interface StepView {
   markStopped(): void;
   markError(message: string): void;
   markDone(): void;
-  /** Only an explicit server precondition rejection can reopen a submitted card. */
-  retryConfirmation(): Promise<Answer | null> | undefined;
+  /** Distinguish a definitive denial from an ambiguous missing acknowledgement. */
+  markRejected(): void;
   blockReadOnly(): void;
 }
 
@@ -56,9 +57,13 @@ export interface StepResult {
 
 type Status = 'idle' | 'thinking' | 'waiting' | 'running' | 'error';
 
+let nextDisclosure = 0;
 const SIZE_KEY = 'nas-webterm.aiBubble';
 const MIN_W = 320;
 const MIN_H = 340;
+// Use the primary pointer, not any-pointer: a desktop with a secondary touch
+// screen keeps its floating panel. Landscape phones have a wider CSS viewport.
+const SHEET_MEDIA = '(pointer: coarse) and (max-width: 1100px)';
 
 /** 进行中的步骤和历史记录使用相同的标题栏。 */
 function activityHeader(expanded: boolean, command?: { text: string; step: number }) {
@@ -102,15 +107,6 @@ function activityHeader(expanded: boolean, command?: { text: string; step: numbe
   return { head, label, state, setCommand };
 }
 
-interface ThinkView {
-  card: HTMLElement;
-  state: HTMLElement;
-  textEl: HTMLElement;
-  waitEl: HTMLElement;
-  text: Text;
-  finish: () => void;
-}
-
 const STATUS_TEXT: Record<Status, string> = {
   idle: '待命',
   thinking: '思考中',
@@ -122,6 +118,11 @@ const STATUS_TEXT: Record<Status, string> = {
 export class AiPanel {
   private root: HTMLElement;
   private thread: HTMLElement;
+  private sheetMode = matchMedia(SHEET_MEDIA);
+  private sheetHandle: HTMLButtonElement;
+  private sheetFull = false;
+  private closeSheet: (() => void) | null = null;
+  private cancelSheetDrag: () => void = () => {};
   private stateEl: HTMLElement;
   private dotEl: HTMLElement;
   private scopeEl: HTMLElement;
@@ -151,7 +152,7 @@ export class AiPanel {
   /** 「跳到最新」提示：不跟随的时候露出来 */
   private jumpEl: HTMLButtonElement;
   /** 每一步的思考卡片（step → 卡片） */
-  private thinks = new Map<number, ThinkView>();
+  private thinking: ThinkingTable | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -165,6 +166,11 @@ export class AiPanel {
     grip.setAttribute('aria-hidden', 'true');
     this.root.append(grip);
     this.bindResize(grip);
+
+    this.sheetHandle = this.makeSheetHandle();
+    this.root.append(this.sheetHandle);
+    this.sheetMode.addEventListener('change', () => this.syncSheetMode());
+    this.syncSheetMode();
 
     const head = document.createElement('div');
     head.className = 'ai-head';
@@ -270,6 +276,7 @@ export class AiPanel {
   /** 顶部三个按钮的回调。 */
   bindHeader(onNew: () => void, onSettings: () => void, onClose: () => void): void {
     this.onOpenSettings = onSettings;
+    this.closeSheet = onClose;
     this.root.querySelector('#ai-panel-new')?.addEventListener('click', onNew);
     this.root.querySelector('#ai-panel-settings')?.addEventListener('click', onSettings);
     this.root.querySelector('#ai-panel-close')?.addEventListener('click', onClose);
@@ -331,6 +338,7 @@ export class AiPanel {
     };
     for (const turn of turns) {
       let stepIndex = 0;
+      let group: ThinkingTable | undefined;
       if (turn.user) message('user', turn.user);
       const blocks = turn.blocks?.length
         ? turn.blocks
@@ -346,7 +354,11 @@ export class AiPanel {
         } else if (block.type === 'thinking') {
           // 历史里的思考过程与实时展示同形：默认收起，点标题展开。
           const text = stripProtocolTags(String(block.text ?? ''));
-          if (text.trim()) this.addHistoryThinking(text, Number(block.seconds ?? 0), fragment);
+          if (text.trim()) {
+            group ??= this.createThinkingTable(fragment);
+            const key = Number.isSafeInteger(block.step) && block.step! >= 0 ? block.step! : group.legacyKeyForBlock();
+            group.append(key, text); group.end(key, block.seconds);
+          }
         } else if (block.command?.command) {
           // 命令卡片要有命令本体；旧数据 / 损坏文件里的空块直接跳过
           hadCommand = true;
@@ -363,53 +375,29 @@ export class AiPanel {
     }
   }
 
-  /** 开始一步「思考过程」。同一步重复收到事件时复用原卡片。 */
-  startThinking(step: number): void {
-    if (this.thinks.has(step)) return;
-    this.ensureThread();
-    this.endAssistant();
-    this.setStatus('thinking');
-
-    const card = document.createElement('article');
-    card.className = 'ai-think';
-    card.dataset.state = 'running';
-
-    const { head, state } = activityHeader(true);
-    state.textContent = '思考中';
-
-    const body = document.createElement('div');
-    body.className = 'ai-think-body';
-    const waitEl = document.createElement('p');
-    waitEl.className = 'ai-think-wait';
-    waitEl.textContent = '正在思考…';
-    const textEl = document.createElement('div');
-    textEl.className = 'ai-think-text';
-    textEl.hidden = true;
-    const text = document.createTextNode('');
-    textEl.append(text);
-    body.append(waitEl, textEl);
-
-    const finish = this.bindDisclosure(head, body);
-    card.append(head, body);
-    this.thread.append(card);
-    this.thinks.set(step, { card, state, textEl, waitEl, text, finish });
-    this.maybeScrollToEnd();
+  private createThinkingTable(parent: ParentNode): ThinkingTable {
+    return new ThinkingTable(parent, activityHeader(false), (head, body) => this.bindDisclosure(head, body));
   }
 
-  /** 追加思考过程文本。 */
+  startThinking(step: number): void {
+    if (!Number.isSafeInteger(step) || step < 0) return;
+    this.endAssistant();
+    this.setStatus('thinking');
+    // Many providers send a start event with no visible reasoning. Do not
+    // briefly paint an empty table or announce a made-up round in that case.
+  }
+
   appendThinking(step: number, delta: string): void {
-    if (!delta) return;
-    if (!this.thinks.has(step)) this.startThinking(step);
-    const view = this.thinks.get(step);
-    if (!view) return;
-    if (view.textEl.hidden) {
-      view.waitEl.hidden = true;
-      view.textEl.hidden = false;
+    if (!delta || !Number.isSafeInteger(step) || step < 0) return;
+    if (!this.thinking) {
+      if (!delta.trim()) return;
+      this.ensureThread();
+      this.endAssistant();
+      this.thinking = this.createThinkingTable(this.thread);
+      this.maybeScrollToEnd();
     }
-    // 只追加增量，保留已经选中的文字。长思考与命令共用对话区的滚动条。
-    view.text.appendData(delta);
-    if (this.visible && !this.thinkingFrame) {
-      // 一帧内可能有几十个增量，只测量一次；回调执行时再判断是否仍应贴底。
+    const textVisible = this.thinking.append(step, delta);
+    if (this.visible && textVisible && !this.thinkingFrame) {
       this.thinkingFrame = window.requestAnimationFrame(() => {
         this.thinkingFrame = 0;
         this.maybeScrollToEnd();
@@ -417,56 +405,15 @@ export class AiPanel {
     }
   }
 
-  /** 结束一步思考：有内容就收起成下拉卡，没内容（模型没返回思维链）就移除。 */
-  endThinking(step: number, seconds = 0): void {
-    const view = this.thinks.get(step);
-    if (!view) return;
-    this.thinks.delete(step);
-    if (!view.text.data.trim()) {
-      view.card.remove();
-      this.maybeScrollToEnd();
-      return;
-    }
-    view.card.dataset.state = 'done';
-    view.state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
-    view.finish();
-  }
-
-  /** 任务结束 / 出错时收掉所有还挂着的思考卡。 */
-  endAllThinking(): void {
-    for (const [step] of this.thinks) this.endThinking(step);
-    this.thinks.clear();
-  }
-
-  /** 历史回显：一张默认收起的思考卡。 */
-  private addHistoryThinking(text: string, seconds: number, fragment: DocumentFragment): void {
-
-    const card = document.createElement('article');
-    card.className = 'ai-think';
-    card.dataset.state = 'done';
-
-    const { head, state } = activityHeader(false);
-    state.textContent = seconds > 0 ? `${seconds} 秒` : '已完成';
-
-    const body = document.createElement('div');
-    body.className = 'ai-think-body';
-    body.hidden = true;
-    const textEl = document.createElement('div');
-    textEl.className = 'ai-think-text';
-    textEl.textContent = text;
-    body.append(textEl);
-
-    this.bindDisclosure(head, body);
-
-    card.append(head, body);
-    fragment.append(card);
-  }
+  endThinking(step: number, seconds = 0): void { this.thinking?.end(step, seconds); }
+  endAllThinking(): void { this.thinking?.finishActive(); }
 
   /** 历史会话里的命令卡片：只读，不出现「执行 / 编辑 / 跳过」。 */
   private addHistoryCommand(cmd: HistoryCommand, step: number, fragment: DocumentFragment): void {
 
     const card = document.createElement('article');
     card.className = 'ai-step';
+    if (cmd.danger) card.dataset.risk = 'high';
     const unknown = typeof cmd.exitCode !== 'number';
     const failed = cmd.timedOut || (!unknown && cmd.exitCode !== 0);
     card.dataset.state = failed ? 'error' : unknown ? 'stopped' : 'done';
@@ -497,12 +444,14 @@ export class AiPanel {
     }
     const cmdBlock = document.createElement('pre');
     cmdBlock.className = 'ai-step-code';
+    cmdBlock.setAttribute('aria-label', '命令原文');
     cmdBlock.textContent = cmd.command;
     body.append(cmdBlock);
 
     if (cmd.output.trim()) {
       const output = document.createElement('pre');
       output.className = 'ai-step-output';
+      output.setAttribute('aria-label', '终端输出');
       output.textContent = cmd.output.trim();
       body.append(output);
     }
@@ -525,11 +474,17 @@ export class AiPanel {
   }
 
   setVisible(visible: boolean): void {
-    if (!visible) this.disarmApprovals();
+    if (!visible) {
+      this.cancelSheetDrag();
+      this.disarmApprovals(); // Hiding cancels an in-flight grant, never the proposal or the task.
+      this.setSheetSize(false);
+    }
     this.root.hidden = !visible;
     // display:none 时无法测量历史回显；重新打开时也要刷新回底提示。
     if (visible) this.maybeScrollToEnd();
   }
+
+  get hasDraft(): boolean { return this.input.value.length > 0; }
 
   get visible(): boolean {
     return !this.root.hidden;
@@ -583,7 +538,7 @@ export class AiPanel {
       this.renderTimer = 0;
     }
     this.renderDirty = false;
-    this.thinks.clear();
+    this.thinking = null;
     this.stick = true;
     this.lastTop = 0;
     this.jumpEl.hidden = true;
@@ -593,6 +548,7 @@ export class AiPanel {
   }
 
   addUser(text: string): void {
+    this.thinking = null;
     // A click is not a submission: with no active PTY the runner rejects it.
     // Clear only the accepted live draft, never a history render.
     if (this.input.value.trim() === text) {
@@ -652,11 +608,11 @@ export class AiPanel {
 
     let settled = false;
     let resolveAnswer: (a: Answer | null) => void = () => undefined;
-    const newAnswer = () => new Promise<Answer | null>(resolve => { resolveAnswer = resolve; });
-    const answer = newAnswer();
+    const answer = new Promise<Answer | null>(resolve => { resolveAnswer = resolve; });
 
     const card = document.createElement('article');
     card.className = 'ai-step';
+    if (cmd.danger) card.dataset.risk = 'high';
     card.dataset.state = auto ? 'queued' : 'pending';
 
     const { head, label, state: stateEl, setCommand } = activityHeader(!auto, { text: cmd.command, step });
@@ -677,22 +633,24 @@ export class AiPanel {
       purpose.textContent = cmd.purpose;
       body.append(purpose);
     }
-    let doubleCheck = cmd.requiresSecondConfirmation === true || cmd.danger;
-    if (doubleCheck) {
+    const needsProof = cmd.requiresSecondConfirmation === true || cmd.danger;
+    if (needsProof) {
       const warn = document.createElement('p');
-      warn.className = 'ai-step-danger';
+      warn.className = cmd.danger ? 'ai-step-danger' : 'ai-step-caution';
       warn.textContent = cmd.danger ? '高风险命令 · ' + (cmd.reason || '请仔细核对原文') :
-        '此终端要求二次确认。先核对命令，再单独确认执行；第一步不会运行命令。';
+        '管理员或身份未确认的终端。请核对命令；点击「确认执行」仅批准本条。';
       body.append(warn);
     }
 
     const cmdBlock = document.createElement('pre');
     cmdBlock.className = 'ai-step-code';
+    cmdBlock.setAttribute('aria-label', '命令原文');
     cmdBlock.textContent = cmd.command;
     body.append(cmdBlock);
 
     const output = document.createElement('pre');
     output.className = 'ai-step-output';
+    output.setAttribute('aria-label', '终端输出');
     output.hidden = true;
     body.append(output);
 
@@ -723,37 +681,26 @@ export class AiPanel {
       stateEl.textContent = stateText;
     };
 
-    const runLabel = () => doubleCheck ? '核对命令' : '执行';
-    const runBtn = this.actionButton(runLabel(), 'primary');
-    // Do not transform the first button under the pointer into the final
-    // approval: an ordinary double-click or repeated Enter is not two reviews.
-    const confirmBtn = this.actionButton('再次确认执行', 'danger');
-    confirmBtn.hidden = true;
-    let grant: {token: string; expiresAt: number} | undefined;
+    const runBtn = this.actionButton('确认执行', 'primary');
     let candidate: string | undefined;
     let requestGeneration = 0;
     let armPending = false;
-    let expiryTimer = 0;
     const disarm = (): void => {
       requestGeneration++;
-      window.clearTimeout(expiryTimer);
-      grant = undefined;
       armPending = false;
-      confirmBtn.hidden = true;
-      runBtn.textContent = runLabel();
       runBtn.disabled = settled;
     };
     const dismissArm = (): void => {
-      const wasArmed = !!grant || armPending;
+      const wasPending = armPending;
       disarm();
-      if (wasArmed && !settled) stateEl.textContent = '确认已取消，请重新核对';
+      if (wasPending && !settled) stateEl.textContent = '已取消，未执行';
     };
     if (!auto) this.disarmCards.add(dismissArm);
     const editBtn = this.actionButton('编辑', 'ghost');
     const skipBtn = this.actionButton('跳过', 'ghost');
     const stopBtn = this.actionButton('停止', 'danger');
     editBtn.hidden = cmd.danger;
-    actions.append(runBtn, editBtn, skipBtn, stopBtn, confirmBtn);
+    actions.append(runBtn, editBtn, skipBtn, stopBtn);
 
     const settle = (result: Answer | null): void => {
       if (settled) return;
@@ -789,46 +736,35 @@ export class AiPanel {
       stateEl.textContent = '请切回发起任务的终端标签页，再确认执行';
       return false;
     };
-    // Phase one asks the server to bind a short-lived opaque grant to this
-    // exact proposal and edit; phase two *always* needs another real click.
-    const requestRun = async (confirm = false): Promise<void> => {
+    // One click authorizes only the exact text on this card. Privileged
+    // proposals still require the server's one-shot, expiring grant. Never
+    // finish an old click after an edit, panel close, stop or target switch.
+    const requestRun = async (): Promise<void> => {
       if (!canRunHere() || armPending) return;
-      if (confirm && (!grant || grant.expiresAt <= Date.now())) {
-        dismissArm(); return;
-      }
-      if (doubleCheck && !confirm) {
-        disarm();
-        const generation = requestGeneration;
+      const exact = candidate ?? cmd.command;
+      let confirmToken: string | undefined;
+      if (needsProof) {
+        const generation = ++requestGeneration;
         armPending = true;
-        stateEl.textContent = '正在核对，尚未执行';
         runBtn.disabled = true;
-        const response = await arm?.(candidate);
+        stateEl.textContent = '正在校验授权，尚未执行';
+        const response = await arm?.(exact).catch(() => undefined);
         if (generation !== requestGeneration || settled) return;
         armPending = false;
         runBtn.disabled = false;
         if (!canRunHere()) return;
         if (!response || response.expiresAt <= Date.now()) {
-          stateEl.textContent = '未取得有效确认，请再核对一次或跳过';
+          stateEl.textContent = '授权无效或已过期，未执行。可核对后重试。';
           return;
         }
-        grant = response;
-        stateEl.textContent = '请在有效期内再次确认';
-        confirmBtn.hidden = false;
-        runBtn.disabled = true;
-        expiryTimer = window.setTimeout(() => {
-          if (settled || generation !== requestGeneration) return;
-          disarm();
-          stateEl.textContent = '确认已过期，尚未执行';
-        }, response.expiresAt - Date.now());
-        return;
+        confirmToken = response.token;
       }
-      submit({ decision: 'run', command: candidate, confirmToken: grant?.token });
+      submit({ decision: 'run', command: exact, confirmToken });
       body.hidden = false;
       head.setAttribute('aria-expanded', 'true');
       this.maybeScrollToEnd();
     };
     runBtn.addEventListener('click', () => { void requestRun(); });
-    confirmBtn.addEventListener('click', () => { if (!confirmBtn.hidden) void requestRun(true); });
     head.addEventListener('click', () => { if (body.hidden) dismissArm(); });
     skipBtn.addEventListener('click', () => {
       submit({ decision: 'skip' });
@@ -847,7 +783,7 @@ export class AiPanel {
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     });
 
-    const saveBtn = this.actionButton(doubleCheck ? '核对修改后的命令' : '保存并执行', 'primary');
+    const saveBtn = this.actionButton('确认修改并执行', 'primary');
     const cancelBtn = this.actionButton('取消', 'ghost');
     editActions.append(saveBtn, cancelBtn);
     cancelBtn.addEventListener('click', () => {
@@ -856,8 +792,8 @@ export class AiPanel {
     });
     saveBtn.addEventListener('click', () => {
       if (!canRunHere()) return;
-      const next = textarea.value.trim();
-      if (!next) {
+      const next = textarea.value;
+      if (!next.trim()) {
         textarea.focus();
         return;
       }
@@ -888,19 +824,10 @@ export class AiPanel {
         lockActions();
         setState('stopped', '已锁定', '只读分析，不可执行');
       },
-      retryConfirmation: () => {
+      markRejected: () => {
         if (card.dataset.state !== 'submitting') return;
-        // A lost ACK is ambiguous: this path may only be reached for an
-        // explicit confirm_required (the server positively rejected the write).
-        settled = false;
-        doubleCheck = true;
-        disarm();
-        this.disarmCards.add(dismissArm);
-        actions.hidden = false;
-        editBtn.disabled = skipBtn.disabled = stopBtn.disabled = false;
-        saveBtn.textContent = '核对修改后的命令';
-        setState('pending', '请求执行', '确认无效或已过期，请重新核对');
-        return newAnswer();
+        lockActions();
+        setState('stopped', '未执行', '授权已失效或命令已改变；不会重试。');
       },
       markRunning: (command?: string) => {
         if (!isActive()) return;
@@ -1004,7 +931,114 @@ export class AiPanel {
 
   /** 让输入框拿到焦点。 */
   focusInput(): void {
-    this.input.focus();
+    this.input.focus({ preventScroll: true });
+  }
+
+  /** The opening gesture shouldn't launch a second (soft) keyboard over the chat. */
+  focusWhenOpened(): void {
+    if (this.useSheet) this.sheetHandle.focus({ preventScroll: true });
+    else this.focusInput();
+  }
+
+  private get useSheet(): boolean {
+    // fnOS can request a desktop-width document on a physical phone.
+    const shortSide = Math.min(screen.width, screen.height);
+    return this.sheetMode.matches || (navigator.maxTouchPoints > 0 && shortSide > 0 && shortSide <= 640);
+  }
+
+  private setSheetSize(full: boolean): void {
+    this.sheetFull = full;
+    this.root.dataset.sheetSize = full ? 'full' : 'half';
+    this.sheetHandle.setAttribute('aria-pressed', String(full));
+    this.sheetHandle.querySelector('.ai-sheet-action')!.textContent = full ? '半屏' : '全屏';
+  }
+
+  private syncSheetMode(): void {
+    this.cancelSheetDrag();
+    this.root.toggleAttribute('data-sheet', this.useSheet);
+    this.setSheetSize(false);
+  }
+
+  private makeSheetHandle(): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'ai-sheet-handle';
+    button.setAttribute('aria-label', '全屏显示 AI 助手');
+    button.setAttribute('aria-controls', this.root.id);
+    button.title = '轻点切换半屏和全屏；上拖展开，下拖收起';
+    for (const [cls, text] of [['ai-sheet-title', 'AI 助手'], ['ai-sheet-grip', ''], ['ai-sheet-action', '全屏']]) {
+      const span = document.createElement('span');
+      span.className = cls; span.textContent = text;
+      span.setAttribute('aria-hidden', 'true'); button.append(span);
+    }
+    // Resize only this absolute overlay, bounded by its workspace. The app
+    // already sizes that workspace to the visual viewport when the IME opens.
+    // Do not resize #app, the PTY, or observe our own changing dimensions.
+    let pointer = -1, startY = 0, startHeight = 0, limit = 0, distance = 0, frame = 0;
+    let suppressClick = false;
+    const clear = () => {
+      const id = pointer; pointer = -1;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      if (id >= 0 && button.hasPointerCapture(id)) button.releasePointerCapture(id);
+      this.root.style.removeProperty('--sheet-drag-height');
+      this.root.removeAttribute('data-sheet-drag');
+    };
+    this.cancelSheetDrag = clear;
+    button.addEventListener('pointerdown', e => {
+      if (!this.useSheet || pointer >= 0 || !e.isPrimary || e.button !== 0) return;
+      suppressClick = false;
+      pointer = e.pointerId; startY = e.clientY; distance = 0;
+      const box = this.root.getBoundingClientRect();
+      startHeight = box.height;
+      limit = Math.max(1, box.bottom - (this.root.parentElement?.getBoundingClientRect().top ?? 0) - 4);
+      button.setPointerCapture(pointer);
+      // A resize must not move focus away from a draft or bring up the IME.
+      e.preventDefault();
+    });
+    button.addEventListener('pointermove', e => {
+      if (e.pointerId !== pointer) return;
+      distance = e.clientY - startY;
+      if (!suppressClick && Math.abs(distance) < 7) return;
+      suppressClick = true;
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        this.root.setAttribute('data-sheet-drag', '');
+        this.root.style.setProperty('--sheet-drag-height', Math.max(64, Math.min(limit, startHeight - distance)) + 'px');
+      });
+    });
+    button.addEventListener('pointerup', e => {
+      if (e.pointerId !== pointer) return;
+      const delta = e.clientY - startY;
+      const threshold = Math.min(64, Math.max(28, startHeight * 0.12));
+      const snapped = Math.abs(delta) >= threshold;
+      suppressClick ||= snapped;
+      clear();
+      if (!snapped) {
+        if (e.pointerType === 'touch' && !suppressClick) {
+          suppressClick = true;
+          this.setSheetSize(!this.sheetFull); // handle taps even after Android's post-swipe click suppression
+        }
+        return;
+      }
+      if (delta < 0) this.setSheetSize(true);
+      else if (this.sheetFull) this.setSheetSize(false);
+      else this.closeSheet?.();
+    });
+    const cancel = (e: PointerEvent) => { if (e.pointerId === pointer) { suppressClick = true; clear(); } };
+    button.addEventListener('pointercancel', cancel);
+    button.addEventListener('lostpointercapture', cancel);
+    // The touchend target remains this handle even if the geometry changed
+    // at pointerup. Suppress a delayed compatibility click on the new target.
+    button.addEventListener('touchend', e => {
+      if (suppressClick && e.cancelable) e.preventDefault();
+    }, {passive:false});
+    button.addEventListener('click', e => {
+      // A browser may synthesize a click after a swipe. Do not let that click
+      // immediately reverse the snap. Keyboard activation has detail zero.
+      if (e.detail && suppressClick) { suppressClick = false; return; }
+      this.setSheetSize(!this.sheetFull);
+    });
+    return button;
   }
 
   // ------------------------------------------------------------------ 内部
@@ -1258,6 +1292,8 @@ export class AiPanel {
 
   /** 实时卡片和历史卡片共用同一种开合行为。返回事件收尾时的处理函数。 */
   private bindDisclosure(head: HTMLButtonElement, body: HTMLElement): () => void {
+    if (!body.id) body.id = 'ai-panel-detail-' + (++nextDisclosure);
+    head.setAttribute('aria-controls', body.id);
     let touched = false;
     const setExpanded = (open: boolean) => {
       body.hidden = !open;

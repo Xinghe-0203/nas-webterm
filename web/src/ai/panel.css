@@ -21,8 +21,8 @@
   border: 1px solid var(--bubble-line);
   border-radius: var(--r-xl);
   background: var(--bubble);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   box-shadow: var(--shadow-float);
   overflow: hidden;
   animation: bubble-in 0.18s cubic-bezier(0.2, 0.8, 0.3, 1) both;
@@ -47,6 +47,7 @@
 }
 
 .ai-launcher {
+  touch-action: manipulation;
   flex: 0 0 28px;
   width: 28px;
   height: 28px;
@@ -370,11 +371,13 @@ html[data-theme="light"] .ai-md .md-code {
 /* 思考和命令沿正文左侧排列。相邻的步骤紧凑显示，展开后保留吸顶标题。 */
 .ai-think, .ai-step {
   min-width: 0;
-  margin-inline: -8px;
+  margin-inline: 0;
+  border: 1px solid var(--glass-line-strong);
   border-radius: var(--r-md);
+  background: var(--bubble);
 }
 
-:is(.ai-think, .ai-step) + :is(.ai-think, .ai-step) { margin-top: -8px; }
+:is(.ai-think, .ai-step) + :is(.ai-think, .ai-step) { margin-top: -3px; }
 
 .ai-think-head, .ai-step-head {
   position: sticky;
@@ -446,15 +449,17 @@ html[data-theme="light"] .ai-md .md-code {
 
 .ai-step-state:empty { display: none; }
 [data-state="running"] > :is(.ai-think-head, .ai-step-head) { color: var(--fg); }
-.ai-step[data-state="pending"] {
-  box-shadow: inset 0 0 0 1px var(--amber);
-  background: var(--amber-soft);
-  margin-block: 4px;
-}
-
-.ai-step[data-state="pending"] .ai-step-head { box-shadow: inset 0 0 0 1px var(--amber); }
+/* Status is always spelled out in text as well as colour. Only a real
+   zero exit status gets the success accent (not a dispatch or a finished turn). */
+.ai-step[data-state="done"] .ai-step-badge { color: var(--mint); }
+.ai-step[data-state="pending"] { border-color: var(--amber); }
 .ai-step[data-state="pending"] :is(.ai-step-label, .ai-step-state) { color: var(--amber); }
-.ai-step[data-state="error"] :is(.ai-step-badge, .ai-step-label, .ai-step-state) { color: var(--rose); }
+.ai-step[data-state="pending"][data-risk="high"] { border-color: var(--rose); }
+.ai-step[data-state="error"] :is(.ai-step-badge, .ai-step-label, .ai-step-state),
+.ai-step[data-state="pending"][data-risk="high"] :is(.ai-step-badge, .ai-step-label, .ai-step-state) { color: var(--rose); }
+.ai-step[data-state="pending"][data-risk="high"] .ai-btn.primary {
+  background: #ad2839; color: white;
+}
 
 .ai-think-body, .ai-step-body {
   display: flex;
@@ -462,6 +467,7 @@ html[data-theme="light"] .ai-md .md-code {
   gap: 8px;
   padding: 8px;
   overflow-wrap: anywhere;
+  border-top: 1px solid var(--glass-line);
 }
 
 .ai-think-body[hidden], .ai-step-body[hidden], .ai-think-text[hidden] { display: none; }
@@ -483,7 +489,7 @@ html[data-theme="light"] .ai-md .md-code {
   color: var(--muted);
 }
 
-.ai-step-danger {
+.ai-step-danger, .ai-step-caution {
   margin: 0;
   padding: 7px 9px;
   border-radius: var(--r-sm);
@@ -492,6 +498,15 @@ html[data-theme="light"] .ai-md .md-code {
   font-size: 12.5px;
   line-height: 1.55;
 }
+
+.ai-step-caution { background: var(--amber-soft); color: var(--amber); }
+.ai-step-code::before, .ai-step-output::before {
+  display: block; margin-bottom: 4px;
+  font: 600 11px var(--font-ui); color: var(--muted);
+}
+.ai-step-code::before { content: "命令原文"; }
+.ai-step-output::before { content: "终端输出"; }
+.ai-step[data-state="done"] .ai-step-output::before { color: var(--mint); }
 
 .ai-step-code,
 .ai-step-output {
@@ -1168,3 +1183,71 @@ html[data-theme="light"] .ai-step-editor {
   font-variant-numeric: tabular-nums;
 }
 .ai-history-older { align-self: center; margin: 0 auto 8px; }
+
+/* One restrained, collapsible group per message; no inner scroller on phones. */
+.ai-think .ai-think-body { padding: 0 7px 7px; }
+.ai-think-grid { width: 100%; border-spacing: 0; table-layout: fixed; font-size: 12px; color: var(--fg); }
+.ai-think-grid th, .ai-think-grid td { padding: 2px 8px; text-align: left; vertical-align: middle; font-weight: normal; }
+.ai-think-grid thead th { padding-block: 7px; background: var(--surface); color: var(--muted); }
+.ai-think-grid thead th:first-child { width: 44%; border-start-start-radius: 7px; }
+.ai-think-grid thead th:last-child { border-start-end-radius: 7px; }
+.ai-think-grid tbody tr:not(.ai-think-detail) { cursor: pointer; }
+.ai-think-grid tbody tr:not(.ai-think-detail):hover, .ai-think-grid tbody tr:focus-within { background: var(--surface); }
+.ai-think-grid tbody td { font-variant-numeric: tabular-nums; }
+.ai-think-row { display: flex; gap: 7px; align-items: center; width: 100%; min-height: 36px; background: transparent; border: 0; padding: 2px; color: inherit; text-align: left; font: inherit; font-weight: 600; cursor: pointer; }
+.ai-think-row::before { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.ai-think-row[aria-expanded="true"]::before { transform: rotate(45deg); }
+.ai-think-row:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; border-radius: 4px; }
+.ai-think-grid tr[hidden] { display: none; }
+.ai-think-grid .ai-think-detail td { padding: 6px 10px 12px; }
+@media (pointer: coarse) { .ai-think-row { min-height: 44px; } }
+
+/* Sheet geometry is relative to the keyboard-safe terminal workspace, not
+   100vh. The terminal grid is never resized while the sheet moves. */
+.ai-sheet-handle { display: none; }
+.ai-bubble[data-sheet] {
+  inset-inline: 0;
+  bottom: var(--dock-inset);
+  width: 100%;
+  max-width: none;
+  height: max(55%, min(280px, 100%));
+  max-height: max(0px, calc(100% - var(--dock-inset)));
+  border-radius: 20px 20px 12px 12px;
+  background: var(--surface);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 -7px 28px #0002;
+  animation: none;
+}
+.ai-bubble[data-sheet][data-sheet-size="full"] { height: 100%; }
+.ai-bubble[data-sheet][data-sheet-drag] { height: var(--sheet-drag-height); }
+.ai-bubble[data-sheet] .ai-grip { display: none; }
+.ai-bubble[data-sheet] .ai-sheet-handle {
+  display: grid; grid-template-columns: 1fr 1fr 1fr; align-items: center;
+  flex: none; width: 100%; min-height: 44px; padding: 4px 16px;
+  border: 0; border-radius: 20px 20px 0 0; border-bottom: 1px solid var(--glass-line);
+  background: var(--chrome-strong); color: var(--fg);
+  font: 600 13px var(--font-ui); cursor: ns-resize;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.ai-sheet-grip { justify-self: center; width: 32px; height: 4px; background: var(--faint); border-radius: 8px; }
+.ai-sheet-action { justify-self: end; color: var(--accent); font-size: 12px; }
+.ai-sheet-title { justify-self: start; }
+.ai-bubble[data-sheet] .ai-head { padding: 0 9px 0 15px; }
+.ai-bubble[data-sheet] .ai-icon,
+.ai-bubble[data-sheet] .ai-step-head, .ai-bubble[data-sheet] .ai-think-head,
+.ai-bubble[data-sheet] .ai-btn { min-height: 44px; }
+.ai-bubble[data-sheet] .ai-icon { min-width: 44px; }
+.ai-bubble[data-sheet] .ai-composer { margin: 0 9px 8px; padding: 7px 10px; gap: 3px; }
+.ai-bubble[data-sheet] .ai-input { font-size: 16px; }
+.ai-bubble[data-sheet] .ai-thread { padding: 10px; }
+.ai-bubble[data-sheet] .ai-jump { backdrop-filter: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ai-bubble, .ai-bubble *, .ai-launcher, .ai-launcher * {
+    animation: none !important; transition: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .ai-sheet-grip { background: ButtonText; }
+  .ai-bubble .ai-btn.primary { border: 1px solid ButtonText; }
+}

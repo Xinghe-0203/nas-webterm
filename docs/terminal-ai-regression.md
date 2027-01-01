@@ -56,7 +56,7 @@ OPENCODE_CLI="$cli_lab/node_modules/opencode-linux-x64/bin/opencode" \
 
 备用屏下，xterm.js 不应在无滚轮鼠标协议时偷偷合成方向键；有协议时保留 TUI 的原生鼠标报告。Codex 内联模式使用正常回滚区，适用于希望沿历史滚动的场景。重连需要在截断回放前恢复丢失的鼠标跟踪／编码设置，再播放实际保留输出；后续指令仍然可以重置模式。
 
-浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局，并验证电脑（含窄窗口）默认隐藏、触屏默认展开、底部状态栏开关、方向切换保持手动选择、组合键清除和终端尺寸恢复；真实手机输入法及 fnOS 网关仍需单独验收。
+浏览器回归包括终端选区复制、无选区的真实 Ctrl+C 中断、剪贴板权限不足时显式对话框路径、粘贴目标会话不变及真实 PTY 字节。移动回归使用触屏 Chromium 模拟，在独立的临时 PTY 核对组合键、鼠标无关控制字节、IME 文本、会话切换和最后一行布局，并验证电脑和触屏设备均默认收起、底部状态栏开关、方向切换保持手动选择、组合键清除和终端尺寸恢复；真实手机输入法及 fnOS 网关仍需单独验收。
 
 ```bash
 # 已构建普通版或 AI 版前端和对应 Rust 二进制；Playwright 使用已有 Chromium。
@@ -87,7 +87,7 @@ python3 tools/verify-codex-scroll.py
 - 安装向导执行身份分离、真实 UID/GID/附加组和权限验证、故障时拒绝回退；同一应用的网关访问始终要求管理员身份。
 - 真实 HTTP/WebSocket 网关来源检查；管理员头重复、非同源浏览器访问、错误账号绑定必须拒绝。
 - tmux 外部工作区同账户附着与重启恢复（不跨 NAS 重启）、终端分屏及搜索、移动端组合键。
-- Agent 只读策略、二次确认、编辑绑定、策略变更和命令审计；双协议本地模拟与真实 PTY 测试。
+- Agent 只读策略、单击逐条审批、编辑绑定、策略变更和命令审计；双协议本地模拟与真实 PTY 测试。
 - 隔离 Linux 上使用实际 v1.3.7 两个旧包，到候选 FPK 的升级回归；真实 fnOS 应用中心及证书签名需要独立验收。
 - [长稳/性能与发行验收](qualification.md)：短 CI 冒烟、可选持续 24–72 小时脚本，不得将短测等同完整长稳验证。
 
@@ -95,7 +95,7 @@ python3 tools/verify-codex-scroll.py
 
 - `verify-mobile-keys.py` 注入首次会话 API 失败，并检查恢复顺序、活动标签、新建默认 Shell、空白 Shell 跳过启动命令、快捷键不泄漏至 PTY，以及长按关闭快捷键不会影响后续会话。
 - `verify-terminal-exit.mjs` 核对真实 `stty` 尺寸与重连、局部尺寸调整、退出状态；Rust 额外验证关闭开始后禁止新会话发布并回收在途 PTY；`verify-cleanup.mjs` 用真实进程验证前后台及脱离会话的带标记作业、清除环境但仍在同会话的作业、自然退出 Shell 残留作业，以及邻居会话保留。开发环境需 Linux 5.1+、可读 `/proc` 与 `pidfd_send_signal`。
-- `verify-ai-provider.ts` 覆盖多行、CR/LF、BOM、截断及有界 SSE，独立模拟持久化故障并验证历史删除/清空的真实 HTTP 结果。`verify-agent-panel-fixture.mjs` 和 `agent-transport.test.ts` 覆盖半断线头/体超时、按原请求续接、跨聊天的清空/删除回执、二次确认生命周期以及重复 DOM 写入。
+- `verify-ai-provider.ts` 覆盖多行、CR/LF、BOM、截断及有界 SSE，独立模拟持久化故障并验证历史删除/清空的真实 HTTP 结果。`verify-agent-panel-fixture.mjs` 和 `agent-transport.test.ts` 覆盖半断线头/体超时、按原请求续接、跨聊天的清空/删除回执、短时授权生命周期以及重复 DOM 写入。
 - `verify-startup-config.sh` 验证原值重试、应用失败恢复旧设置、并发写入与卸载临时文件清除；`verify-package-lifecycle.sh` 检查健康服务保存原值仍保持 PID/socket。
 - 双架构打包 CI 追加固定 SHA-256 的 v1.3.6 正式 FPK 到新 FPK 迁移门禁。`bash tools/verify-fpk-upgrade.sh <已校验同版旧 FPK> <已校验候选 FPK>` 仅在普通用户、隔离 Linux、允许 Unix socket 的环境运行。它会执行安装包内的回调和二进制，验证实际版本、前端资源、旧 PTY 退出、新建 PTY、配置和 AI 数据、重复回调及停止；不是飞牛应用中心验收。
 
@@ -113,3 +113,10 @@ python3 tools/verify-codex-scroll.py
 - 本轮并未验证真实模型服务、实际 fnOS 安装和多日挂起。云端无法进行 Unix socket 冒烟，因此回环 HTTP/WS 结果不代替安装包实机验收。
 
 参考：[xterm.js 6.0.0 发布说明](https://github.com/xtermjs/xterm.js/releases/tag/6.0.0)、[xterm.js 流量控制](https://xtermjs.org/docs/guides/flowcontrol/)、[DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。
+
+### v1.3.11 追加浏览器回归
+
+- 模拟飞牛宿主尺寸变化、桌面模式、真实缩放和 WebGL 上下文丢失，检查同一 PTY 与终端末行；不代表实体飞牛 App 的验收。
+- 手机 AI 三档面板（半屏、全屏、收起）、触摸拖动、键盘与无障碍按钮，保留草稿与任务、审批状态。
+- 深浅色和跟随系统主题、窄屏底栏路径截断及完整详情、默认键栏收起。
+- 实时和历史思考表格的两层折叠、状态与滚动位置。

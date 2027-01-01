@@ -1,7 +1,7 @@
 appname               = nas-webterm
-version               = 1.3.10
+version               = 1.3.11
 display_name          = Nas终端
-desc                  = 飞牛桌面中的 Windows Terminal 风格多标签终端：安装时选择普通 Linux 账户或明确确认 root，多会话、断线接回、搜索分屏、持久工作区，右下角可选悬浮 AI 助手（OpenAI Chat Completions 或 Anthropic Messages 接口）。Rust + TypeScript + xterm.js，本地资源，不开放额外 TCP 端口。<br/><br/><strong>主要功能</strong><br/>1. 多标签、双终端分屏、会话分组/别名、快捷命令草稿和可配置快捷键。<br/>2. 深浅主题、真彩色、备用屏幕、触屏键栏、独立剪贴板、滚动历史搜索和断线回放。<br/>3. 普通 PTY 在网页离线时保持运行；可连接同账户独立预建的 tmux 工作区，跨应用重启重新附着（不跨 NAS 重启）。<br/>4. 运行诊断及浏览器显示偏好备份；不导出终端敏感内容。<br/>5. AI 助手：只读模式、逐条审批、危险或 root 命令二次确认、审计元数据、多协议与聊天历史。<br/><br/><strong>安全说明</strong><br/>1. 飞牛统一网关仅限管理员；生产版服务器严格校验管理员标记，拒绝跨来源浏览器请求。<br/>2. 安装设置绑定系统账户和固定 UID，普通 PTY 实际降权执行；root 须明确确认。应用服务使用私有 Unix socket，普通账户仍遵循 Linux 自身权限，不是容器沙箱。<br/>3. 会话数据只在内存中；AI 的 API Key 只存服务端，不回传明文到浏览器。
+desc                  = 飞牛桌面中的 Windows Terminal 风格多标签终端：安装时选择普通 Linux 账户或明确确认 root，多会话、断线接回、搜索分屏、持久工作区，右下角可选悬浮 AI 助手（OpenAI Chat Completions 或 Anthropic Messages 接口）。Rust + TypeScript + xterm.js，本地资源，不开放额外 TCP 端口。<br/><br/><strong>主要功能</strong><br/>1. 多标签、双终端分屏、会话分组/别名、快捷命令草稿和可配置快捷键。<br/>2. 深浅主题、真彩色、备用屏幕、触屏键栏、独立剪贴板、滚动历史搜索和断线回放。<br/>3. 普通 PTY 在网页离线时保持运行；可连接同账户独立预建的 tmux 工作区，跨应用重启重新附着（不跨 NAS 重启）。<br/>4. 运行诊断及浏览器显示偏好备份；不导出终端敏感内容。<br/>5. AI 助手：只读模式、逐条审批、逐条一次确认、高风险提示及后台绑定校验、审计元数据、多协议与聊天历史。<br/><br/><strong>安全说明</strong><br/>1. 飞牛统一网关仅限管理员；生产版服务器严格校验管理员标记，拒绝跨来源浏览器请求。<br/>2. 安装设置绑定系统账户和固定 UID，普通 PTY 实际降权执行；root 须明确确认。应用服务使用私有 Unix socket，普通账户仍遵循 Linux 自身权限，不是容器沙箱。<br/>3. 会话数据只在内存中；AI 的 API Key 只存服务端，不回传明文到浏览器。
 maintainer            = Xinghe-0203
 maintainer_url        = https://github.com/Xinghe-0203
 distributor           = Xinghe-0203
@@ -16,4 +16,4 @@ micro_app             = true
 checkport             = false
 disable_authorization_path = true
 ctl_stop              = true
-changelog             = 1.3.10：扩充已验证的旧版 AI 升级兼容范围并改善安装和升级诊断。
+changelog             = 1.3.11：AI 命令一次确认与安全纠错、思考逐轮表格、手机可拖动 AI 面板、飞牛桌面模式重排、响应式底栏与主题。

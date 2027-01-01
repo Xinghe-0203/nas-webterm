@@ -6,7 +6,7 @@
  *   1. 面板顶部有「聊天记录」按钮，点开能看到会话列表；
  *   2. 列表显示标题 / 时间 / 轮数 / 摘要；
  *   3. 点一条会话 → 回显到面板（用户气泡 + 助手文字 + 命令卡片），并关闭弹窗；
- *   4. **刷新页面后，上一次的对话自动恢复**（这是以前完全丢历史的地方）；
+ *   4. **刷新页面后，默认新对话；点击历史记录可显式恢复**（这是以前完全丢历史的地方）；
  *   5. 删除会话后列表变空、面板清空；
  *   6. 「清空全部记录」需要二次确认，避免误点。
  *
@@ -277,16 +277,22 @@ async function connectTarget(port, url) {
     );
     check('历史卡片没有审批按钮', Number(historyActions) === 0, `count=${historyActions}`);
 
-    // ---- 刷新页面：历史自动恢复 ----
+    // ---- 刷新页面：默认新对话，手动打开持久历史 ----
     await cdp.eval('location.reload()');
     await sleep(1200);
     // 重连后 CDP target 不变，但页面上下文已换
+    await waitFor(cdp, 'window.__webterm__ && window.__webterm__.activeSid', 15000);
+    await cdp.eval("document.getElementById('ai-launcher').click()");
+    check('刷新后默认新对话', await cdp.eval("!document.querySelector('.ai-msg-user')"));
+    await cdp.eval("document.getElementById('ai-panel-history').click()");
+    await waitFor(cdp, "document.querySelector('.ai-history-open')", 6000);
+    await cdp.eval("document.querySelector('.ai-history-open').click()");
     const restoredAfterReload = await waitFor(
       cdp,
       "Array.from(document.querySelectorAll('.ai-msg-user')).some((el) => el.textContent.includes('帮我看看磁盘'))",
       15000,
     );
-    check('刷新页面后对话自动恢复', Boolean(restoredAfterReload));
+    check('刷新页面后可手动打开历史对话', Boolean(restoredAfterReload));
 
     const restoredCardAfterReload = await waitFor(cdp, "document.querySelector('.ai-step')", 8000);
     check('刷新后命令卡片也恢复', Boolean(restoredCardAfterReload));

@@ -51,12 +51,13 @@ pub(super) fn request(cfg: &AiConfig, history: &[Value], tools: bool) -> Value {
                 };
                 (role, blocks)
             }
-            Some("tool") => (
-                "user",
-                vec![
-                    json!({"type":"tool_result","tool_use_id":m["tool_call_id"],"content":content}),
-                ],
-            ),
+            Some("tool") => {
+                let mut result = json!({"type":"tool_result","tool_use_id":m["tool_call_id"],"content":content});
+                if m["anthropic_tool_error"] == true {
+                    result["is_error"] = json!(true);
+                }
+                ("user", vec![result])
+            }
             _ => continue,
         };
         // An imported conversation can have an orphan assistant prefix. Never
@@ -73,7 +74,7 @@ pub(super) fn request(cfg: &AiConfig, history: &[Value], tools: bool) -> Value {
     let mut body = json!({"model":cfg.model,"max_tokens":cfg.max_tokens,"messages":messages,"stream":cfg.stream});
     if tools {
         system.push("本接口仅使用原生 execute_command 工具提交命令，不要输出 XML、DSML 或伪造工具结果。每次只提议一条命令，等待真实工具结果。");
-        body["tools"] = json!([{"name":"execute_command","description":"提交单条终端命令供用户确认，等待真实结果。",
+        body["tools"] = json!([{"name":"execute_command","description":"只提交一条可见单行命令供用户确认，不含换行、制表符或脚本，等待真实结果。",
             "input_schema":{"type":"object","properties":{"command":{"type":"string"},"purpose":{"type":"string"}},"required":["command"],"additionalProperties":false}}]);
         body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
     }

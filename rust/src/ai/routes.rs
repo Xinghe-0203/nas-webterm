@@ -749,7 +749,7 @@ fn decision_error(code: &'static str) -> Response {
     let (status, message) = match code {
         "confirm_required" => (
             StatusCode::CONFLICT,
-            "本命令需要再次确认，确认已失效或命令已变动",
+            "命令授权无效或已失效，未执行",
         ),
         "invalid_command" => (StatusCode::BAD_REQUEST, "修改后的命令无效或属于高危操作"),
         "unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "无法安全分配确认标识"),

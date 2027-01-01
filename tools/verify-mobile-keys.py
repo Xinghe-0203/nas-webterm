@@ -213,11 +213,13 @@ def run(home, server, base):
                const t=window.__webterm__.activeSession().term;
                await new Promise(done=>t.write('\x1b[?1049l',done));
             }""")
-        last_row_visible(); check_hints()
-        # The mobile default is on. Manual collapse releases space and disarms
+        # The strip is opt-in even with a primary touchscreen. Manual collapse releases space and disarms
         # pending chords; opening again must not send any bytes by itself.
         toggle = page.locator('#touch-keys-toggle')
         strip = page.locator('#touch-keys')
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
+        toggle.tap(); strip.wait_for(state='visible')
+        last_row_visible(); check_hints()
         assert toggle.get_attribute('aria-expanded') == 'true'
         tap('Keyboard'); tap('Ctrl')
         toggle.tap()
@@ -285,6 +287,9 @@ def run(home, server, base):
         assert f.read_bytes() == seen
         # A fresh desktop page starts with no keys even when its window is narrow.
         # The same footer button can reveal the full desktop key strip and shrink/fit the PTY.
+        page.reload()
+        wait_js("window.__webterm__?.activeSession()?.connState === 'online'")
+        assert strip.is_hidden() and toggle.get_attribute('aria-expanded') == 'false'
         page.close()
         desktop = browser.new_page(viewport={'width': 1280, 'height': 760})
         desktop.goto(base)

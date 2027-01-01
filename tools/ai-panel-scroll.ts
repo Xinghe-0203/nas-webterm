@@ -60,6 +60,8 @@ export async function panelScrollChecks() {
   await layout();
   think.click();
   await layout();
+  thread.querySelector<HTMLButtonElement>('.ai-think-row')!.click();
+  await layout();
   const detail = thread.querySelector<HTMLElement>('.ai-think-text')!;
   check('回复完成后展开思考不跳页，长思考与消息共用滚轮', near(y(think), 64) && detail.scrollHeight <= detail.clientHeight + 1);
   thread.scrollTop = thread.scrollHeight;
@@ -84,6 +86,7 @@ export async function panelScrollChecks() {
     thread.scrollTop += y(head.parentElement!) - 58;
     await layout();
     head.click();
+    if (kind === 'think') thread.querySelector<HTMLButtonElement>('.ai-think-row')!.click();
     await layout();
     const opened = near(y(head), 58) && head.getAttribute('aria-expanded') === 'true';
     thread.scrollTop += 260;
