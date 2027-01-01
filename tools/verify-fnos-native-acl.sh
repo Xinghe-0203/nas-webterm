@@ -54,6 +54,47 @@ chmod 755 "$vol"
 runuser -u "$app" -- test ! -w "$TRIM_APPDEST"
 runuser -u "$app" -- test ! -w "$binary"
 runuser -u "$app" -- test ! -w "$TRIM_PKGVAR"
+# Exact relative native links must resolve to the same canonical physical
+# directories. A detour resolving to the same bytes is not an allowed spelling.
+rm "$alias/target" "$alias/var"
+ln -s "../../../vol1/@appcenter/$app" "$alias/target"
+ln -s "../../../vol1/@appdata/$app" "$alias/var"
+check
+mkdir "$vol/@appcenter/detour"; rm "$alias/target"
+ln -s "../../../vol1/@appcenter/detour/../$app" "$alias/target"; deny
+rm "$alias/target"; ln -s "$TRIM_APPDEST" "$alias/target"
+# Nonzero GIDs never authorize a writable or shared var, or an extra ACL.
+# Only use root-owned entries with basic access ACLs and no special mode bits.
+setfacl -b "$TRIM_APPDEST" "$TRIM_PKGVAR"; chmod 755 "$TRIM_APPDEST"; chmod 700 "$TRIM_PKGVAR"
+chgrp "$uid" "$TRIM_APPDEST" "$TRIM_PKGVAR"; check
+chmod 750 "$TRIM_PKGVAR"; deny; chmod 700 "$TRIM_PKGVAR"; check
+setfacl -m "u:$uid:r-x" "$TRIM_APPDEST"; deny
+setfacl -b "$TRIM_APPDEST"; chmod 755 "$TRIM_APPDEST"; check
+chgrp 0 "$TRIM_APPDEST" "$TRIM_PKGVAR"
+chmod 750 "$TRIM_PKGVAR"; check; [[ "$(stat -c %a -- "$TRIM_PKGVAR")" == 700 ]]
+# Only hash-indexed root-owned regular UI assets may narrow exactly this
+# nonexecutable ACL. A writable owning group, additional principal, an
+# unexpected hard link or applying the UI exception to a binary is refused.
+ui="$TRIM_APPDEST/ui/index.html"
+setfacl -b "$ui"; chmod 644 "$ui"; setfacl -m "u:$uid:rw-" "$ui"
+[[ "$(stat -c %a "$ui")" == 664 ]]; check
+[[ "$(stat -c %a "$ui")" == 644 ]]; runuser -u "$app" -- test ! -w "$ui"
+setfacl -b "$ui"; chmod 644 "$ui"; chgrp "$uid" "$ui"; check
+chmod 664 "$ui"; deny
+chmod 644 "$ui"; chgrp 0 "$ui"
+setfacl -m "u:$uid:rw-,u:424242:r--" "$ui"; deny; setfacl -x u:424242 "$ui"
+setfacl -m 'g::rw-' "$ui"; deny; setfacl -m 'g::r--' "$ui"; check
+setfacl -b "$binary"; chmod 644 "$binary"; setfacl -m "u:$uid:rw-" "$binary"; deny
+setfacl -b "$binary"; chmod 755 "$binary"; check
+# Missing getfacl must not be interpreted as "no ACL": surface a fixed
+# actionable code using the actual install_callback, without raw paths/data.
+cp "$base/cmd/"{install_callback,save_settings,write_appcenter_message} "$alias/cmd/"
+mkdir "$lab/no-acl-tools"
+for tool in bash date dirname stat readlink realpath dd; do ln -s "$(command -v "$tool")" "$lab/no-acl-tools/$tool"; done
+if PATH="$lab/no-acl-tools" TRIM_TEMP_LOGFILE="$lab/acl-missing.txt" wizard_account_mode=root wizard_account_value=ROOT "$alias/cmd/install_callback" >"$lab/no-acl.log" 2>&1; then
+    echo 'missing ACL verifier was accepted' >&2; exit 1
+fi
+grep -q '^NWT-I07' "$lab/acl-missing.txt"
 # No mismatch, extra files, hardlinks or symlinks can be accepted as root.
 printf 'tampered\n' >> "$binary"; deny; printf 'fixture executable\n' > "$binary"
 touch "$TRIM_APPDEST/ui/unknown.js"; deny; rm "$TRIM_APPDEST/ui/unknown.js"
@@ -65,6 +106,8 @@ deny; rm "$TRIM_APPDEST/ui/index.html"; mv "$lab/ui-original" "$TRIM_APPDEST/ui/
 # A default ACL is unsafe even with a private-looking access mode.
 setfacl -m "d:u:$uid:rwx,d:m:rwx" "$TRIM_PKGVAR"; deny
 setfacl -k "$TRIM_PKGVAR"; check
+setfacl -m "d:u:$uid:rwx,d:m:rwx" "$TRIM_APPDEST/ui/assets"; deny
+setfacl -k "$TRIM_APPDEST/ui/assets"; check
 setfacl -m "u:424242:rwx" "$binary"; deny
 [[ "$(stat -c %a "$binary")" == 775 ]]; setfacl -x u:424242 "$binary"
 setfacl -m "u:$uid:rwx" "$binary"; check

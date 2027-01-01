@@ -5,4 +5,24 @@
 # lifecycle simulations retain the normal stop behavior.
 set -eu
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-exec bash "${SCRIPT_DIR}/main" __upgrade_prepare
+# Only fixed, stage-specific messages may reach App Center; nested tools
+# can include private paths or persisted values in their diagnostic output.
+if why="$(bash "${SCRIPT_DIR}/main" __upgrade_prepare 2>&1)"; then
+    exit 0
+else
+    rc=$?
+fi
+msg='NWT-U01：升级前检查失败。请核对已安装版本与下载包是否为同一款应用，保存终端工作并在应用中心确认旧版已停止。请保留数据，不要卸载。'
+# Match only a fixed line-prefix emitted by the trusted checker. Never
+# propagate the original line, even if another tool prints private data.
+while IFS= read -r line; do
+    case "$line" in
+        NWT-ACL-TOOL:*) msg='NWT-I07：系统缺少 getfacl，无法安全核实应用权限。请记录 fnOS 版本并联系管理员，不要手动放宽目录权限。'; break ;;
+        NWT-U11：*) msg='NWT-U11：旧版 app.sock 仍存在，可能在使用或残留。请在应用中心停止旧版后重试；若仍失败，请保留现场，不要手动删除。'; break ;;
+        NWT-U12：*) msg='NWT-U12：旧版 app.sock 路径类型异常。请保留现场，不要手动删除或更改权限。'; break ;;
+        NWT-U13：*) msg='NWT-U13：旧版终端或守护进程仍在运行。保存终端工作，在应用中心停止旧版后重试。'; break ;;
+    esac
+done <<< "$why"
+printf '%s\n' "$msg" >&2
+bash "${SCRIPT_DIR}/write_appcenter_message" "$msg" >/dev/null 2>&1 || :
+exit "$rc"

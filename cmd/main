@@ -28,7 +28,7 @@ umask 077
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.3.9"
+APP_VERSION="1.3.10"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -119,9 +119,18 @@ native_app_dir() {
        "$path" =~ ^/vol[1-9][0-9]*/@${bucket}/${APP_NAME}$ ]]
 }
 
+# A root-owned entry with another GID is trusted only with an ordinary
+# three-entry access ACL, no group/other writes and no named/default ACLs.
+# Do not extend any package-manager ACL exception to this alternate group.
+plain_readonly_group_acl() {
+    local acl="$1" re
+    re='^user::[r-][w-][x-]'$'\n''group::[r-]-[x-]'$'\n''other::[r-]-[x-]$'
+    [[ "$acl" =~ $re ]]
+}
+
 secure_native_app_dir() {
     local path="${1%/}" role="$2" bucket="$3"
-    local real alias parent owner gid mode acl uid expected current_uid
+    local real raw alias parent owner gid mode acl uid expected current_uid
     ((EUID == 0)) || return 0
     native_app_dir "$path" "$role" "$bucket" || return 0
     # Uninstall callbacks may run after the package files were removed. Existing
@@ -130,7 +139,17 @@ secure_native_app_dir() {
     alias="/var/apps/${APP_NAME}/${role}"
     secure_root_chain "${alias%/*}" || return 1
     [[ -L "$alias" && "$(stat -c %u -- "$alias")" == 0 ]] || return 1
-    real="$(readlink -- "$alias")" || return 1
+    raw="$(readlink -- "$alias")" || return 1
+    if [[ "$raw" == /* ]]; then
+        real="$raw"
+    elif [[ "$raw" =~ ^\.\./\.\./\.\./vol[1-9][0-9]*/@${bucket}/${APP_NAME}$ ]]; then
+        # Support the exact relative equivalent from /var/apps/<app> and no
+        # other path spellings. Do not follow any attacker-selected detour.
+        real="$(realpath -ms -- "${alias%/*}/$raw")" || return 1
+    else
+        return 1
+    fi
+    [[ "$(realpath -e -- "$alias")" == "$real" ]] || return 1
     [[ "$real" =~ ^/vol[1-9][0-9]*/@${bucket}/${APP_NAME}$ &&
        ("$path" == "$alias" || "$path" == "$real") ]] || return 1
     parent="${real%/*}"
@@ -138,13 +157,31 @@ secure_native_app_dir() {
         secure_root_chain "$parent" || return 1
     [[ -d "$real" && ! -L "$real" ]] || return 1
     read -r owner gid mode < <(stat -c '%u %g %a' -- "$real") || return 1
-    [[ "$owner:$gid" == 0:0 ]] || return 1
+    [[ "$owner" == 0 ]] || return 1
     # POSIX default ACLs can grant writes to files created later despite umask.
     # Native directories measured in App Center have none, so reject these
     # even if the existing directory mode is already root-only.
+    if ! command -v getfacl >/dev/null 2>&1; then
+        printf '%s\n' 'NWT-ACL-TOOL: 系统缺少 getfacl，无法核实应用目录权限。' >&2
+        return 1
+    fi
     acl="$(LC_ALL=C getfacl -cn -- "$real")" || return 1
     [[ "$acl" != default:* && "$acl" != *$'\n'default:* ]] || return 1
-    if (( (8#$mode & 0022) == 0 )); then return 0; fi
+    if [[ "$gid" != 0 ]]; then
+        (( (8#$mode & 07022) == 0 )) && plain_readonly_group_acl "$acl" || return 1
+        [[ "$role" != var || "$mode" == 700 ]] || return 1
+    fi
+    if (( (8#$mode & 0022) == 0 )); then
+        if [[ "$role" == var && "$mode" != 700 ]]; then
+            # A fresh root:root data leaf with a plain read-only group/other
+            # ACL can be made private without touching any saved file. Never
+            # add owner rights or change a special mode/complex ACL.
+            [[ "$gid" == 0 ]] && (( (8#$mode & 07700) == 0700 )) &&
+                plain_readonly_group_acl "$acl" && chmod go-rwx -- "$real" &&
+                [[ "$(stat -c %a -- "$real")" == 700 ]] || return 1
+        fi
+        return 0
+    fi
 
     # Only the verified App Center ACL may be narrowed. No default ACL,
     # extra named principals, broad group write or custom path is accepted.
@@ -206,12 +243,21 @@ native_dual_var_acl() {
 # including assets that were originally 0644. Only a root-owned expected
 # directory or single-link regular file may be passed here; never a symlink.
 restrict_native_target_entry() {
-    local path="$1" uid="$2" acl expected owner gid mode links
+    local path="$1" uid="$2" kind="${3-}" acl expected owner gid mode links
     [[ ! -L "$path" && (-d "$path" || -f "$path") ]] || return 1
     read -r owner gid mode links < <(stat -c '%u %g %a %h' -- "$path") || return 1
-    [[ "$owner:$gid:$mode" == 0:0:775 && (! -f "$path" || "$links" == 1) ]] || return 1
+    [[ "$owner:$gid" == 0:0 && (! -f "$path" || "$links" == 1) ]] || return 1
     acl="$(LC_ALL=C getfacl -cn -- "$path")" || return 1
-    expected="user::rwx"$'\n'"user:$uid:rwx"$'\n'"group::r-x"$'\n'"mask::rwx"$'\n'"other::r-x"
+    case "$mode" in
+        775) expected="user::rwx"$'\n'"user:$uid:rwx"$'\n'"group::r-x"$'\n'"mask::rwx"$'\n'"other::r-x" ;;
+        664)
+            # Some extractors may preserve the UI's original 0644 plus
+            # the single dedicated account's rw- grant. This exception
+            # never applies to executables, state, dirs, or unknown files.
+            [[ "$kind" == ui && -f "$path" ]] || return 1
+            expected="user::rw-"$'\n'"user:$uid:rw-"$'\n'"group::r--"$'\n'"mask::rw-"$'\n'"other::r--" ;;
+        *) return 1 ;;
+    esac
     [[ "$acl" == "$expected" ]] && chmod g-w -- "$path"
 }
 
@@ -260,14 +306,24 @@ verify_payload_entry() {
     path="$root/$rel"
     [[ ! -L "$path" && (-d "$path" || -f "$path") ]] || return 1
     read -r owner gid mode links < <(stat -c '%u %g %a %h' -- "$path") || return 1
-    [[ "$owner:$gid" == 0:0 ]] || return 1
+    [[ "$owner" == 0 ]] || return 1
+    if [[ "$gid" != 0 || -d "$path" ]]; then
+        local acl
+        acl="$(LC_ALL=C getfacl -cn -- "$path")" || return 1
+        # A read-only access mask says nothing about what a child may
+        # inherit. Reject default grants anywhere in the protected tree.
+        [[ "$acl" != default:* && "$acl" != *$'\n'default:* ]] || return 1
+        if [[ "$gid" != 0 ]]; then
+            (( (8#$mode & 07022) == 0 )) && plain_readonly_group_acl "$acl" || return 1
+        fi
+    fi
     if [[ -d "$path" ]]; then
         [[ -v 'expected_dirs[$rel]' ]] || return 1
     else
         [[ "$links" == 1 && -v 'expected[$rel]' ]] || return 1
     fi
     if (( (8#$mode & 0022) != 0 )); then
-        restrict_native_target_entry "$path" "$uid" || return 1
+        restrict_native_target_entry "$path" "$uid" "${rel%%/*}" || return 1
         mode="$(stat -c %a -- "$path")" || return 1
     fi
     (( (8#$mode & 07022) == 0 )) || return 1
@@ -301,11 +357,22 @@ native_old_instance_stopped() {
     local installed="$1" old_target="$2" p i
     local alias_target="$installed/target"
     local -a argv
-    [[ ! -e "$old_target/app.sock" && ! -L "$old_target/app.sock" ]] || return 1
+    # A socket pathname can outlive its server after a crash. Its presence
+    # is not proof of a live process, nor authority to unlink someone else's
+    # socket. Preserve it and present a distinct, actionable diagnosis.
+    if [[ -e "$old_target/app.sock" || -L "$old_target/app.sock" ]]; then
+        if [[ -S "$old_target/app.sock" && ! -L "$old_target/app.sock" ]]; then
+            echo 'NWT-U11：旧版 app.sock 仍存在，可能在使用或是异常退出后的残留。请在应用中心停止旧版后重试；若已停止仍报错，请保留现场，不要手动删除。' >&2
+        else
+            echo 'NWT-U12：旧版 app.sock 路径类型异常；未删除或修改该路径，请保留现场检查。' >&2
+        fi
+        return 1
+    fi
     for p in /proc/[0-9]*/cmdline; do
         argv=()
         mapfile -d '' -t argv 2>/dev/null < "$p" || continue
         if [[ "${argv[1]-}" == "$installed/cmd/main" && "${argv[2]-}" == __supervise ]]; then
+            echo 'NWT-U13：旧版守护进程仍在运行，请在应用中心停止后重试。' >&2
             return 1
         fi
         case "${argv[0]-}" in
@@ -314,6 +381,7 @@ native_old_instance_stopped() {
                 for ((i = 1; i + 1 < ${#argv[@]}; i += 1)); do
                     if [[ "${argv[i]}" == --socket &&
                           ("${argv[i+1]}" == "$old_target/app.sock" || "${argv[i+1]}" == "$alias_target/app.sock") ]]; then
+                        echo 'NWT-U13：旧版终端服务仍在运行，请在应用中心停止后重试。' >&2
                         return 1
                     fi
                 done
@@ -325,11 +393,29 @@ native_old_instance_stopped() {
 
 # Only metadata in the registered root-controlled App Center cmd/config tree
 # can establish the previous edition/version's package account declaration.
-# The two fingerprints below are from independently SHA-256-verified PUBLIC
-# v1.3.7/v1.3.8 AI archives, NOT the old app.tgz or its mutable user data.
+# Immutable tuples (registered manifest and launcher, respectively) extracted
+# from official AI release archives pinned in tools/legacy-ai-archives.sha256.
+# A version string alone never authorizes the old shared UID.
+native_legacy_ai_fingerprints() {
+    case "$1" in
+        1.2.5) printf '%s %s\n' dcd477098231a68b2a89832dbf0b22d245e3961bf7ae027bdb64caee1a8d07de 5c8de38317889164f858c16281b844268525d44f6519eabd69902088e5aa011c ;;
+        1.2.6) printf '%s %s\n' 9873ea402d46ad64ace2614fcd14486d217e40e77ed3e6c4bbc00eb3c6951821 c9ffb4068d46ab026f29f14dc7e6143237afd2aa53ed62e94b6ca1349b34474a ;;
+        1.3.0) printf '%s %s\n' cbba957c29679e3cdca3e4d2eeb4ac57a36ec9372418f6c31422d1a527acc189 f33b4f28f2762ac5dfc93c9f69023acae4f88bc2fde561148778c3123165801f ;;
+        1.3.1) printf '%s %s\n' ccbeea0f9009c75bb0a26a2d375c08c1831d22a22b1e1a8b5cf0c7e09c24bb36 e729d292f54f47747819c6ff9c397a5f2504312b6144bbfb3efa318d29c33474 ;;
+        1.3.2) printf '%s %s\n' 24c7c690d7c17fee3a5d48ae3fefaadcb17ec1b5971e35d909878007522c37c3 79a74ad258efb99fa9a81d6938f758b119dc6fac913d886f9deb046a4ba2c1d9 ;;
+        1.3.3) printf '%s %s\n' 056ab0a9a38a62d16882f069f2a07e996c71877267ca5335434a5485a8ebfe81 bdafb02a557a1baa97e0440cb877e0abca44572de680aa77207c6d3a13b293f0 ;;
+        1.3.4) printf '%s %s\n' fe4724076cf3f143db398ae9f06636ce98b77e9ad663cac510c58283cb86fdfd 2ad50565ffc4d10d0aeb64377b7d3550d95fa742c4b95ad3638f85c3fb42a95f ;;
+        1.3.5) printf '%s %s\n' a53c882a1fc5ee2757461397efdc683051dcccd2d0349513267ba3f892bba013 684e428767e6452b46c28c3178a5219ac16774841729910d211ca6812dbe60c7 ;;
+        1.3.6) printf '%s %s\n' b3ed30e1d87f512f86fb37c9432bbf6c6da00818bf62ea9869317c21ba86b214 2ce9902830f5c06373d4b2695e03125e35073ba0005a8b01e7b208d54ae6e66d ;;
+        1.3.7) printf '%s %s\n' af441f952d60de7726adfb92b4488031c7c1232862631503817bfcde49c66615 b1ae68e576be31427f0be7615287efd1215010c8977397b82626741b81144dd9 ;;
+        1.3.8) printf '%s %s\n' 11b1d0ec10d56affa3213d5435682fce1b1ef919cc8c277acc4148350454b440 3449cbee6893611782455bd8ab1b68f72f27d82c04514815c6a2982ca6c65cef ;;
+        *) return 1 ;;
+    esac
+}
+
 prepare_native_upgrade() {
     local installed="/var/apps/$APP_NAME" old_target file old_version old_app
-    local manifest_sha main_sha privilege_sha uid
+    local manifest_sha main_sha privilege_sha fingerprints uid
     [[ "${TRIM_RUN_UID:-0}" == 0 && "${TRIM_RUN_GID:-0}" == 0 ]] || return 1
     native_package_uid >/dev/null || return 1
     for file in "$installed/manifest" "$installed/config/privilege" "$installed/cmd/main"; do
@@ -345,15 +431,9 @@ prepare_native_upgrade() {
     if [[ "$APP_NAME" == nas-webterm-ai && "${TRIM_APP_STATUS:-}" == UPGRADE &&
           "${TRIM_APPNAME:-}" == "$APP_NAME" && "${TRIM_USERNAME:-}" == "$APP_NAME" &&
           "${TRIM_APPVER:-}" == "$APP_VERSION" && -n "${TRIM_UID:-}" &&
-          ("$old_version" == 1.3.7 || "$old_version" == 1.3.8) ]]; then
-        case "$old_version" in
-            1.3.7)
-                manifest_sha=af441f952d60de7726adfb92b4488031c7c1232862631503817bfcde49c66615
-                main_sha=b1ae68e576be31427f0be7615287efd1215010c8977397b82626741b81144dd9 ;;
-            1.3.8)
-                manifest_sha=11b1d0ec10d56affa3213d5435682fce1b1ef919cc8c277acc4148350454b440
-                main_sha=3449cbee6893611782455bd8ab1b68f72f27d82c04514815c6a2982ca6c65cef ;;
-        esac
+          -n "$old_version" ]] &&
+       fingerprints="$(native_legacy_ai_fingerprints "$old_version")"; then
+        read -r manifest_sha main_sha <<< "$fingerprints"
         privilege_sha=516bbfae464e9cf2d1173ff571b6c0e2fd7bb0da6a5b2e2fc6ce50ea4870bcc0
         # A locally rebuilt/unknown previous release must not qualify for
         # the special legacy-account ACL. Normal current-UID validation
@@ -369,10 +449,7 @@ prepare_native_upgrade() {
 
     old_target="$(realpath -e -- "$PKG_DEST")" || return 1
     [[ "$old_target" =~ ^/vol[1-9][0-9]*/@appcenter/${APP_NAME}$ ]] || return 1
-    if ! native_old_instance_stopped "$installed" "$old_target"; then
-        echo '旧版服务尚未完全停止；请先通过飞牛应用中心停止旧版再升级。' >&2
-        return 1
-    fi
+    native_old_instance_stopped "$installed" "$old_target" || return 1
     return 0
 }
 
@@ -462,8 +539,8 @@ read_native_upgrade_proof() {
        "${record[4]}" == "$uid" && "${record[6]}" =~ ^[0-9]{1,12}$ ]] || return 1
     if [[ "${record[5]}" != '-' ]]; then
         [[ "$APP_NAME" == nas-webterm-ai &&
-           ("$TRIM_OLD_APPVER" == 1.3.7 || "$TRIM_OLD_APPVER" == 1.3.8) &&
-           "${record[5]}" =~ ^[1-9][0-9]*$ && "${record[5]}" != "$uid" ]] || return 1
+           "${record[5]}" =~ ^[1-9][0-9]*$ && "${record[5]}" != "$uid" ]] &&
+            native_legacy_ai_fingerprints "$TRIM_OLD_APPVER" >/dev/null || return 1
     fi
     now="$(date +%s)" || return 1
     if [[ "$operation" != cleanup ]]; then

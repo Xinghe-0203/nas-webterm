@@ -89,19 +89,37 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
     else
         echo 'Run GitHub package CI unprivileged with isolated sudo; will not skip root/ordinary split' >&2; exit 1
     fi
-    for version in 1.3.7 1.3.8; do
+    # These earlier AI releases also used the plain edition's package UID.
+    # Inspect exact pinned release metadata across both native upgrade phases;
+    # never execute the historical binary or source its former settings.
+    if [[ "$app" == nas-webterm-ai ]]; then
+        while read -r sum filename; do
+            [[ "$filename" =~ ^nas-webterm-ai-([0-9]+\.[0-9]+\.[0-9]+)\.fpk$ ]] || exit 1
+            version="${BASH_REMATCH[1]}"
+            case "$version" in 1.3.7|1.3.8) continue ;; esac # full tests below
+            old="$lab/$filename"
+            curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
+                "https://github.com/Xinghe-0203/nas-webterm/releases/download/v$version/$filename" -o "$old"
+            printf '%s  %s\n' "$sum" "$old" | sha256sum -c -
+            sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
+                bash "$root/tools/verify-fnos-legacy-upgrade.sh" "$old"
+        done < "$root/tools/legacy-ai-archives.sha256"
+    fi
+    for version in 1.3.7 1.3.8 1.3.9; do
         case "$app:$version" in
             nas-webterm:1.3.7) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;
             nas-webterm-ai:1.3.7) old_sha=ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2 ;;
             nas-webterm:1.3.8) old_sha=473bdbc4f762d33c379066b9ea87006cf13dbd2e767ef46b42347cb54ff6a737 ;;
             nas-webterm-ai:1.3.8) old_sha=58e19b36da55c1c8c3319dfd562dee062ccb529cad6493f09c8b8806534609ce ;;
+            nas-webterm:1.3.9) old_sha=79616261bf8be46b1f9db3d8e5009f480aa3d3b998eda6713a6d6932926ae017 ;;
+            nas-webterm-ai:1.3.9) old_sha=eb5f75adc7678f1bf0c174cffd2ffbcf917082c180092c511e5f6c2c74c1422b ;;
             *) echo "Unknown package or migration baseline: $app:$version" >&2; exit 1 ;;
         esac
         old="$lab/$app-$version.fpk"
         curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
             "https://github.com/Xinghe-0203/nas-webterm/releases/download/v$version/$app-$version.fpk" -o "$old"
         printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
-        if [[ "$app" == nas-webterm-ai ]]; then
+        if [[ "$app" == nas-webterm-ai && "$version" != 1.3.9 ]]; then
             sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
                 bash "$root/tools/verify-fnos-legacy-upgrade.sh" "$old"
         fi

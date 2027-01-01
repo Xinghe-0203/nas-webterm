@@ -144,7 +144,11 @@ for cb in upgrade_callback config_callback; do
         echo "$cb ignored activation failure" >&2; exit 1
     fi
     cmp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
-    grep -q '已恢复' "${TMP}/failed.err"
+    if [[ "$cb" == upgrade_callback ]]; then
+        grep -q "^NWT-U02：" "${TMP}/failed.err"
+    else
+        grep -q '已恢复' "${TMP}/failed.err"
+    fi
 done
 # The second writer must wait until the failed transaction is fully rolled back.
 gate="${TMP}/gate"

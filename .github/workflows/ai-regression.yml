@@ -35,6 +35,7 @@ jobs:
         run: |
           python3 tools/verify-gateway-boundary.py rust/target/debug/nas-webterm
           bash tools/verify-account-wizard.sh
+          bash tools/verify-upgrade-messages.sh
       - name: Verify actual tmux workspace reattach
         run: |
           if ! command -v tmux >/dev/null; then
@@ -69,7 +70,8 @@ jobs:
           # Dedicated standard account on this disposable hosted runner only.
           # The runner account belongs to sudo groups and ran standalone tmux checks.
           # The real installer/PTY fixture must not share either its groups or socket.
-          test_user="nwt-ci-${GITHUB_RUN_ID: -8}-${GITHUB_RUN_ATTEMPT}"
+          # Alphanumeric names beginning with digits must pass both installer and Rust.
+          test_user="9nwt-ci-${GITHUB_RUN_ID: -8}-${GITHUB_RUN_ATTEMPT}"
           if getent passwd "$test_user" >/dev/null; then
             echo "Unexpected existing test account" >&2; exit 1
           fi

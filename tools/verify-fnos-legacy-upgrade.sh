@@ -7,11 +7,11 @@ set -euo pipefail
 old="$(realpath -e -- "${1:?usage: verify-fnos-legacy-upgrade.sh <verified old AI FPK>}")"
 base="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 sha="$(sha256sum "$old" | cut -d ' ' -f1)"
-case "$sha" in
-    ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2) ver=1.3.7 ;;
-    58e19b36da55c1c8c3319dfd562dee062ccb529cad6493f09c8b8806534609ce) ver=1.3.8 ;;
-    *) echo 'Unrecognized old official AI artifact' >&2; exit 2 ;;
-esac
+asset="$(awk -v sum="$sha" '$1==sum {print $2}' "$base/tools/legacy-ai-archives.sha256")"
+[[ "$asset" =~ ^nas-webterm-ai-([0-9]+\.[0-9]+\.[0-9]+)\.fpk$ ]] || {
+    echo 'Unrecognized old official AI artifact' >&2; exit 2;
+}
+ver="${BASH_REMATCH[1]}"
 lab="$(mktemp -d /tmp/nwt-legacy-acl.XXXXXXXX)"
 sleeper=''
 cleanup() {
@@ -85,11 +85,22 @@ cp "$lab/manifest.before" "$registered/manifest"
 if TRIM_OLD_APPVER=0.0.0 "$staged/upgrade_init" > "$lab/deny.log" 2>&1; then exit 1; fi
 unchanged
 touch "$TRIM_APPDEST/app.sock"; deny
+grep -q 'NWT-U12' "$lab/deny.log"
+[[ -f "$TRIM_APPDEST/app.sock" ]]
+rm "$TRIM_APPDEST/app.sock"
+# Closing the listener leaves the Unix socket inode behind. Refuse without
+# labelling it a running process and without deleting the user's evidence.
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$TRIM_APPDEST/app.sock"
+deny
+grep -q 'NWT-U11' "$lab/deny.log"
+[[ -S "$TRIM_APPDEST/app.sock" ]]
 [[ "$(stat -c %a "$TRIM_PKGVAR")" == 770 ]]
 rm "$TRIM_APPDEST/app.sock"
 # Exact still-live service argv is refusal evidence, not an invitation to
-# signal it from the new staged launcher.
-bash -c 'exec -a "$1" python3 -c "import time; time.sleep(20)" --socket "$2"' _ \
+# signal it from the new staged launcher. No short wall-clock timeout: a
+# slow/emulated guest can take longer than 20s to validate the old metadata.
+# Both the success path and EXIT trap terminate this disposable fixture.
+bash -c 'exec -a "$1" python3 -c "import signal; signal.pause()" --socket "$2"' _ \
     "$TRIM_APPDEST/server/nas-webterm-x86_64" "$TRIM_APPDEST/app.sock" & sleeper=$!
 for _ in {1..100}; do
     argv=()
@@ -98,7 +109,7 @@ for _ in {1..100}; do
     sleep .02
 done
 [[ "${argv[0]-}" == "$TRIM_APPDEST/server/nas-webterm-x86_64" ]]
-deny; kill -0 "$sleeper"
+deny; grep -q NWT-U13 "$lab/deny.log"; kill -0 "$sleeper"
 kill "$sleeper"; wait "$sleeper" || :; sleeper=''
 setfacl -m u:424242:rwx "$TRIM_PKGVAR"; deny
 [[ "$(stat -c %a "$TRIM_PKGVAR")" == 770 ]]

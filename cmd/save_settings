@@ -46,8 +46,10 @@ check_range() {
 # Re-check the wizard in both callbacks. getent is lookup-only; never create a
 # user or use a shell, login program, password, sudo, or command string to resolve it.
 identity_for_name() {
-    local name="$1" wanted="$2" line actual pw uid gid gecos home shell
-    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,63}$ ]] || { echo '须填写有效的现有本机用户名。' >&2; return 1; }
+    local LC_ALL=C name="$1" wanted="$2" line actual pw uid gid gecos home shell
+    # Mixed alphanumeric account names may begin with a digit. A pure decimal
+    # key is ambiguous for getent passwd (UID lookup) and remains disallowed.
+    [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ && ! "$name" =~ ^[0-9]+$ ]] || { echo '须填写有效的现有本机用户名。' >&2; return 1; }
     line="$(getent passwd "$name")" || { echo '系统找不到指定终端账户。' >&2; return 1; }
     [[ "$line" != *$'\n'* ]] || return 1
     IFS=: read -r actual pw uid gid gecos home shell <<<"$line"
