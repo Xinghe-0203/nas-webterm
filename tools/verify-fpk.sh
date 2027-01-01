@@ -89,6 +89,17 @@ if [ -f "${TMP_DIR}/x/app.tgz" ]; then
     tar -xzf "${TMP_DIR}/x/app.tgz" -C "${TMP_DIR}/app" || exit 1
     ok "app.tgz 已解包"
 
+    # The trusted digest index lives in cmd, not alongside the payload whose
+    # native App Center ACL must be narrowed. Independently regenerate it to
+    # prove both exact bytes and complete immutable file coverage.
+    if tar -xzf "${FPK}" -C "${TMP_DIR}/x" cmd/payload.sha256 2>/dev/null &&
+        (cd "${TMP_DIR}/app" && find server ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --) |
+        cmp -s - "${TMP_DIR}/x/cmd/payload.sha256"; then
+        ok "cmd/payload.sha256 完整覆盖程序与界面资源"
+    else
+        bad "cmd/payload.sha256 完整覆盖程序与界面资源"
+    fi
+
     for arch in "${arches[@]}"; do
         bin="${TMP_DIR}/app/server/nas-webterm-${arch}"
         if [ -x "${bin}" ]; then

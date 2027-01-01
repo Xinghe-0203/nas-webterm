@@ -5,9 +5,13 @@ set -eu
 umask 077
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 main="${SCRIPT_DIR}/main"
-bash "${main}" __check_paths || exit 1
 mode="${1:---install}"
 case "$mode" in --check|--check-install|--install|--config|--upgrade) ;; *) exit 2 ;; esac
+if [[ "$mode" == --install ]]; then
+    bash "${main}" __check_install_paths || exit 1
+else
+    bash "${main}" __check_paths || exit 1
+fi
 
 check_range() {
     local name="$1" value="$2" min="$3" max="$4" digits

@@ -99,6 +99,169 @@ secure_root_chain() {
         done
     done
 }
+# fnOS 1.2.1202 creates a named ACL for its dedicated package account even
+# when config/privilege declares run-as=root. A root-operated executable/data
+# directory must not retain that account's write permission. Adapt ONLY the
+# two exact App Center leaf directories, not a volume, other application,
+# shared ancestor, arbitrary TRIM path or user-supplied symlink. The expected
+# layout is documented in the official fnOS application framework.
+native_app_dir() {
+    local path="${1%/}" role="$2" bucket="$3"
+    [[ "$path" == "/var/apps/${APP_NAME}/${role}" ||
+       "$path" =~ ^/vol[1-9][0-9]*/@${bucket}/${APP_NAME}$ ]]
+}
+
+secure_native_app_dir() {
+    local path="${1%/}" role="$2" bucket="$3"
+    local real alias parent owner gid mode acl uid expected
+    ((EUID == 0)) || return 0
+    native_app_dir "$path" "$role" "$bucket" || return 0
+    # Uninstall callbacks may run after the package files were removed. Existing
+    # entries, including dangling symlinks, must still be checked.
+    [[ -e "$path" || -L "$path" ]] || return 0
+    alias="/var/apps/${APP_NAME}/${role}"
+    secure_root_chain "${alias%/*}" || return 1
+    [[ -L "$alias" && "$(stat -c %u -- "$alias")" == 0 ]] || return 1
+    real="$(readlink -- "$alias")" || return 1
+    [[ "$real" =~ ^/vol[1-9][0-9]*/@${bucket}/${APP_NAME}$ &&
+       ("$path" == "$alias" || "$path" == "$real") ]] || return 1
+    parent="${real%/*}"
+    [[ "$(realpath -e -- "$parent")" == "$parent" ]] &&
+        secure_root_chain "$parent" || return 1
+    [[ -d "$real" && ! -L "$real" ]] || return 1
+    read -r owner gid mode < <(stat -c '%u %g %a' -- "$real") || return 1
+    [[ "$owner:$gid" == 0:0 ]] || return 1
+    # POSIX default ACLs can grant writes to files created later despite umask.
+    # Native directories measured in App Center have none, so reject these
+    # even if the existing directory mode is already root-only.
+    acl="$(LC_ALL=C getfacl -cn -- "$real")" || return 1
+    [[ "$acl" != default:* && "$acl" != *$'\n'default:* ]] || return 1
+    if (( (8#$mode & 0022) == 0 )); then return 0; fi
+
+    # Only the verified App Center ACL may be narrowed. No default ACL,
+    # extra named principals, broad group write or custom path is accepted.
+    uid="$(native_package_uid)" || return 1
+    case "$role:$mode" in
+        target:775)
+            restrict_native_target_entry "$real" "$uid" || return 1
+            ;;
+        var:770)
+            expected="user::rwx"$'\n'"user:$uid:rwx"$'\n'"group::---"$'\n'"mask::rwx"$'\n'"other::---"
+            [[ "$acl" == "$expected" ]] && chmod go-rwx -- "$real" || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    # chmod restricts the ACL's *effective* mask, preserving its named entries.
+    # The existing ownership/mode checks below still apply unchanged.
+    secure_root_chain "$real"
+}
+
+native_package_uid() {
+    local uid
+    uid="$(id -u "$APP_NAME")" || return 1
+    [[ "$uid" =~ ^[1-9][0-9]*$ &&
+       "${TRIM_APPNAME:-$APP_NAME}" == "$APP_NAME" &&
+       "${TRIM_USERNAME:-$APP_NAME}" == "$APP_NAME" &&
+       "${TRIM_UID:-$uid}" == "$uid" ]] || return 1
+    printf '%s' "$uid"
+}
+
+# Native fnOS also grants the exact same ACL to extracted server/UI files,
+# including assets that were originally 0644. Only a root-owned expected
+# directory or single-link regular file may be passed here; never a symlink.
+restrict_native_target_entry() {
+    local path="$1" uid="$2" acl expected owner gid mode links
+    [[ ! -L "$path" && (-d "$path" || -f "$path") ]] || return 1
+    read -r owner gid mode links < <(stat -c '%u %g %a %h' -- "$path") || return 1
+    [[ "$owner:$gid:$mode" == 0:0:775 && (! -f "$path" || "$links" == 1) ]] || return 1
+    acl="$(LC_ALL=C getfacl -cn -- "$path")" || return 1
+    expected="user::rwx"$'\n'"user:$uid:rwx"$'\n'"group::r-x"$'\n'"mask::rwx"$'\n'"other::r-x"
+    [[ "$acl" == "$expected" ]] && chmod g-w -- "$path"
+}
+
+# The payload was briefly writable to a dedicated account before its ACL was
+# restricted. Before launching anything as root on native fnOS, independently
+# verify the entire immutable server/UI tree against hashes bundled OUTSIDE
+# app.tgz in cmd. Reject unexpected files, symlinks, hard links, writable or
+# privileged entries; only our service socket (at the target root) is mutable.
+verify_native_payload() (
+    local real index entry rel dir native_arch payload_uid
+    local -A expected=() expected_dirs=()
+    ((EUID == 0)) || return 0
+    native_app_dir "$PKG_DEST" target appcenter || return 0
+    [[ -d "$PKG_DEST" ]] || return 0
+    real="$(realpath -e -- "$PKG_DEST")" || return 1
+    index="/var/apps/${APP_NAME}/cmd/payload.sha256"
+    [[ -f "$index" && ! -L "$index" ]] && secure_root_chain "$index" || return 1
+    [[ "$(stat -c '%u %h' -- "$index")" == '0 1' ]] || return 1
+    while IFS= read -r entry; do
+        [[ "$entry" =~ ^([0-9a-f]{64})[[:space:]][[:space:]]((server|ui)/[A-Za-z0-9_.@/+\-]+)$ ]] || return 1
+        rel="${BASH_REMATCH[2]}"
+        [[ "/$rel/" != */../* && "/$rel/" != */./* && ! -v 'expected[$rel]' ]] || return 1
+        expected["$rel"]="${BASH_REMATCH[1]}"
+        dir="${rel%/*}"
+        while :; do
+            expected_dirs["$dir"]=1
+            [[ "$dir" == */* ]] || break
+            dir="${dir%/*}"
+        done
+    done < "$index"
+    native_arch="$(detect_native_arch)" || return 1
+    [[ -v 'expected[ui/index.html]' && -v 'expected[server/nas-webterm-'"$native_arch"']' ]] || return 1
+
+    # Check and restrict a directory BEFORE enumerating its children. A known
+    # immutable tree is the only place where platform-provided ACLs are
+    # tightened. Unlisted directories/files and malicious links are rejected.
+    payload_uid="$(native_package_uid)" || return 1
+    shopt -s nullglob dotglob
+    verify_payload_entry "$real" server "$payload_uid" &&
+        verify_payload_entry "$real" ui "$payload_uid" &&
+        (( ${#expected[@]} == 0 && ${#expected_dirs[@]} == 0 ))
+)
+
+verify_payload_entry() {
+    local root="$1" rel="$2" uid="$3" path child owner gid mode links hash
+    path="$root/$rel"
+    [[ ! -L "$path" && (-d "$path" || -f "$path") ]] || return 1
+    read -r owner gid mode links < <(stat -c '%u %g %a %h' -- "$path") || return 1
+    [[ "$owner:$gid" == 0:0 ]] || return 1
+    if [[ -d "$path" ]]; then
+        [[ -v 'expected_dirs[$rel]' ]] || return 1
+    else
+        [[ "$links" == 1 && -v 'expected[$rel]' ]] || return 1
+    fi
+    if (( (8#$mode & 0022) != 0 )); then
+        restrict_native_target_entry "$path" "$uid" || return 1
+        mode="$(stat -c %a -- "$path")" || return 1
+    fi
+    (( (8#$mode & 07022) == 0 )) || return 1
+    if [[ -d "$path" ]]; then
+        unset 'expected_dirs[$rel]'
+        for child in "$path"/*; do
+            verify_payload_entry "$root" "$rel/${child##*/}" "$uid" || return 1
+        done
+    else
+        hash="$(sha256sum -- "$path")" || return 1
+        [[ "${hash%% *}" == "${expected[$rel]}" ]] || return 1
+        unset 'expected[$rel]'
+    fi
+    return 0
+}
+
+detect_native_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo x86_64 ;;
+        aarch64|arm64) echo aarch64 ;;
+        *) return 1 ;;
+    esac
+}
+
+if ! secure_native_app_dir "$PKG_VAR" var appdata ||
+   ! secure_native_app_dir "$PKG_DEST" target appcenter; then
+    echo '飞牛应用目录的权限布局不安全；已拒绝启动或修改设置。' >&2
+    exit 1
+fi
+
 if ! secure_root_chain "$PKG_VAR" || ! secure_root_chain "$PKG_DEST"; then
     echo '应用数据目录或程序目录不是受 root 控制的路径；已拒绝启动或修改设置。' >&2
     exit 1
@@ -111,7 +274,7 @@ if [[ -e "$PKG_VAR" ]]; then
         echo '应用数据目录所有权或写权限不安全；请管理员检查，不会自动 chown。' >&2; exit 1
     fi
 fi
-for state_path in "$PKG_VAR"/{settings.env,info.log,webterm.pid,webterm.sup.pid,ai.json,ai-history.json,ai-memory.md,ai-audit.jsonl,ai-audit.jsonl.1}; do
+for state_path in "$PKG_VAR"/{settings.env,info.log,info.log.1,info.log.2,webterm.pid,webterm.sup.pid,webterm.stopping,ai.json,ai-history.json,ai-memory.md,ai-audit.jsonl,ai-audit.jsonl.1}; do
     if [[ -L "$state_path" || ( -e "$state_path" && ! -f "$state_path" ) ]] || ! secure_root_chain "$state_path"; then
         echo '应用配置、日志或 PID 路径所有权/类型异常；已拒绝操作。' >&2; exit 1
     fi
@@ -125,7 +288,17 @@ for state_path in "$PKG_VAR"/{settings.env,info.log,webterm.pid,webterm.sup.pid,
         [[ "$perm" == 600 ]] || chmod 600 -- "$state_path" || exit 1
     fi
 done
+if [[ -L "$PKG_VAR/.start.lock" || (-e "$PKG_VAR/.start.lock" && ! -d "$PKG_VAR/.start.lock") ]] ||
+   ! secure_root_chain "$PKG_VAR/.start.lock"; then
+    echo '应用启动锁的所有权/类型异常；已拒绝操作。' >&2; exit 1
+fi
 # Callbacks use the same package identity check before touching persistent state.
+if [[ "${1-}" == __check_install_paths ]]; then
+    if ! verify_native_payload; then
+        echo '应用程序的完整性或所有权不安全；请重新安装可信 FPK。' >&2; exit 1
+    fi
+    exit 0
+fi
 if [[ "${1-}" == __check_paths ]]; then exit 0; fi
 SERVER_DIR="${PKG_DEST}/server"
 UI_DIR="${PKG_DEST}/ui"
@@ -485,6 +658,9 @@ build_args() {
 }
 
 prepare_binary() {
+    if ! verify_native_payload; then
+        fail_msg "应用程序完整性或权限不安全；请重新安装可信 FPK。"; return 1
+    fi
     if ! BINARY="$(pick_binary)"; then
         fail_msg "程序文件缺失或所有者、权限、链接状态不安全（架构 $(detect_arch)），请重新安装 Web 终端。"
         return 1

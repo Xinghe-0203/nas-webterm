@@ -393,6 +393,11 @@ stage_variant() {
     chmod 755 "${dest}/app" "${dest}/app/server"
     find "${dest}/app" -type f -exec chmod 644 {} +
     chmod 755 "${dest}"/app/server/* 2>/dev/null || true
+    # Native fnOS grants the dedicated app account write ACLs on the target.
+    # Keep immutable payload hashes in the independently root-owned cmd tree.
+    (cd "${dest}/app" && find server ui -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --) \
+        > "${dest}/cmd/payload.sha256" || fail "生成 ${variant} 版程序校验清单失败"
+    chmod 644 "${dest}/cmd/payload.sha256"
 }
 
 # 组装两个变体的独立目录
