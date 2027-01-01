@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 from playwright.sync_api import sync_playwright, expect
+from browser_poll import wait_for_js
 
 ROOT = Path(__file__).resolve().parents[1]
 # The literal word inside printf exercises the risk flag; it is never a program.
@@ -76,7 +77,8 @@ def main():
                         page=browser.new_page()
                         page.set_default_timeout(10000)
                         page.goto(base+'/')
-                        page.wait_for_function('window.__webterm__?.activeSession()?.connState === "online"')
+                        wait_for_js(page, 'window.__webterm__?.activeSession()?.connState === "online"',
+                                    message="Agent policy terminal did not connect")
                         page.locator('#ai-launcher').click()
                         def ask(text):
                             page.locator('.ai-input').fill(text)

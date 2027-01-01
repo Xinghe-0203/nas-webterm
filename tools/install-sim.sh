@@ -48,10 +48,12 @@ env -i "${base_env[@]}" "${early_env[@]}" "$pkg/cmd/install_init"
 for dir in @appcenter @appdata @apphome @apptemp @appconf; do mkdir -p -- "$vol/$dir/$app"; done
 tar -xzf "$pkg/app.tgz" -C "$pkg/target"
 phase='invalid installation choices must not create a usable identity'
-if hook wizard_account_mode=root wizard_account_value='' "$pkg/cmd/install_callback" >"$lab/denied" 2>&1; then
+if hook "TRIM_TEMP_LOGFILE=$lab/appcenter-error" wizard_account_mode=root wizard_account_value='' "$pkg/cmd/install_callback" >"$lab/denied" 2>&1; then
     echo 'root without confirmation unexpectedly accepted' >&2; exit 1
 fi
 [[ ! -e "$pkg/var/settings.env" && ! -S "$pkg/target/app.sock" ]]
+# Both packaged editions must include the shared diagnostic helper.
+grep -q '^NWT-I02' "$lab/appcenter-error"
 phase='install_callback receives explicitly submitted account choice'
 python3 - "$pkg/wizard/install" <<'PY_FIELDS'
 import json, sys

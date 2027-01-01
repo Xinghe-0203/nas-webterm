@@ -51,6 +51,17 @@ cfg="$TRIM_PKGVAR/settings.env"
 grep -Fx "TERMINAL_IDENTITY=$(id -un):$(id -u)" "$cfg"
 grep -Fqx 'DEFAULT_SHELL=@login' "$cfg"; grep -Fqx 'DEFAULT_CWD=~' "$cfg"
 [[ "$(stat -c %a "$cfg")" == 600 ]]
+# Startup is also called by upgrade/settings. Force a normal missing-binary
+# error before adding the fixture and verify its public/private diagnostics.
+export TRIM_TEMP_LOGFILE="$lab/start-failure.txt"
+deny "$lab/cmd/main" start
+grep -q '^NWT-S01' "$TRIM_TEMP_LOGFILE"
+grep -q '程序文件缺失' "$TRIM_PKGVAR/info.log"
+if grep -Fq "$TRIM_PKGVAR" "$TRIM_TEMP_LOGFILE"; then echo "unexpected private path in public diagnostic" >&2; exit 1; fi
+mkdir "$lab/nonfile-output"
+TRIM_TEMP_LOGFILE="$lab/nonfile-output" deny "$lab/cmd/main" start
+[[ -d "$lab/nonfile-output" ]]
+unset TRIM_TEMP_LOGFILE
 # Test the actual start entry with a no-operation fixture. The only side effect
 # of a successful fixture exec is a marker in this isolated temporary layout.
 export NAS_WEBTERM_NO_SUPERVISE=1 ACCOUNT_FIXTURE_RAN="$lab/probe-ran"

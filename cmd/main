@@ -135,7 +135,6 @@ SUP_PID_FILE="${PKG_VAR}/webterm.sup.pid"
 STOP_FLAG="${PKG_VAR}/webterm.stopping"
 LOCK_DIR="${PKG_VAR}/.start.lock"
 LOG_FILE="${PKG_VAR}/info.log"
-TEMP_LOG="${TRIM_TEMP_LOGFILE:-}"
 SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 
 # 安装/设置回调写入的是逐行 KEY=VALUE 数据，不是 Shell 脚本。
@@ -184,8 +183,10 @@ log_msg() {
 
 fail_msg() {
     log_msg "ERROR: $*"
-    if [ -n "${TEMP_LOG}" ]; then
-        printf '%s\n' "$*" > "${TEMP_LOG}" 2>/dev/null
+    # App Center gets a fixed public message. Keep dynamic paths and diagnostics
+    # in our protected info.log and on stderr, never in an unchecked redirect.
+    if [[ -n "${TRIM_TEMP_LOGFILE-}" ]]; then
+        bash "${SELF%/*}/write_appcenter_message" 'NWT-S01：Web 终端启动失败，请查看应用数据目录内的 info.log。' 2>/dev/null || :
     fi
     printf '%s\n' "$*" >&2
 }

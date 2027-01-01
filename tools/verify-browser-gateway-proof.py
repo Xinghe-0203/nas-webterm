@@ -5,6 +5,7 @@ A disposable non-root PTY must still accept keyboard input. No app or host confi
 """
 import os, pathlib, select, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time
 from playwright.sync_api import sync_playwright
+from browser_poll import wait_for_js
 
 class Proxy(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -73,7 +74,8 @@ def run():
                                 page=browser.new_page()
                                 page.goto(f'http://nas-gateway.test:{proxy.server_address[1]}/app/test/')
                                 assert page.evaluate("!window.isSecureContext"), "must test non-secure HTTP LAN origin"
-                                page.wait_for_function("window.__webterm__?.activeSession()?.connState === 'online'",timeout=16000)
+                                wait_for_js(page, "window.__webterm__?.activeSession()?.connState === 'online'",
+                                            timeout=16, message="Private gateway terminal did not connect")
                                 page.locator('.pane.active .xterm-helper-textarea').focus()
                                 page.keyboard.type("printf '%s' healthy > keyboard-ok")
                                 page.keyboard.press('Enter')

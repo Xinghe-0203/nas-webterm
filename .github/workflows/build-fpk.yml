@@ -70,7 +70,7 @@ jobs:
           # Explicitly use only a throwaway account directory and loopback service.
           HOME="$demo/home" dist/ai/app/server/nas-webterm-x86_64 \
             --host 127.0.0.1 --port 18120 --require-admin false --ui-dir dist/ai/app/ui \
-            --gateway-prefix /app/nas-webterm-ai --app-name nas-webterm-ai --display-name 'Web 终端 AI' \
+            --gateway-prefix /app/nas-webterm-ai --app-name nas-webterm-ai --display-name 'Nas终端 AI' \
             --shell /bin/bash --cwd "$demo/home" --ai-config "$demo/var/ai.json" \
             >"$demo/server.log" 2>&1 &
           server=$!

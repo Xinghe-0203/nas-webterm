@@ -27,7 +27,7 @@ if (!['plain', 'ai'].includes(variant) || !version || !outFile) {
 }
 
 const APPNAME = variant === 'plain' ? 'nas-webterm' : 'nas-webterm-ai';
-const DISPLAY = variant === 'plain' ? 'Web 终端' : 'Web 终端 AI';
+const DISPLAY = variant === 'plain' ? 'Nas终端' : 'Nas终端 AI';
 
 // 版本更新内容统一维护在 manifest 的 changelog 字段里（唯一来源，
 // 避免这个脚本里再抄一份、发版时忘了改导致 changelog 与实际版本对不上）。

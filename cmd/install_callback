@@ -6,33 +6,6 @@ umask 077
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 
-# fnOS shows TRIM_TEMP_LOGFILE, not necessarily stderr. Publish a fixed
-# actionable reason, never the wizard contents or raw external-command output.
-# Keep diagnostics best-effort: an unsafe/unwritable log cannot turn an error
-# into success. Do not follow links, overwrite multiply-linked files, create
-# a parent directory, or open devices/FIFOs.
-write_installer_message() {
-    local message="$1" path="${TRIM_TEMP_LOGFILE-}" parent owner perm
-    local -a opts=()
-    [[ "$path" == /* && "${path##*/}" != '' && "/$path/" != */../* && "/$path/" != */./* ]] || return 1
-    parent="${path%/*}"; parent="${parent:-/}"
-    while :; do
-        [[ -d "$parent" && ! -L "$parent" ]] || return 1
-        read -r owner perm < <(stat -c '%u %a' -- "$parent") || return 1
-        [[ "$owner" == 0 || "$owner" == "$EUID" ]] || return 1
-        (( (8#$perm & 0022) == 0 || (8#$perm & 01000) != 0 )) || return 1
-        [[ "$parent" == / ]] && break
-        parent="${parent%/*}"; parent="${parent:-/}"
-    done
-    if [[ -e "$path" || -L "$path" ]]; then
-        [[ -f "$path" && ! -L "$path" && -O "$path" && "$(stat -c %h -- "$path")" == 1 ]] || return 1
-        opts=(conv=nocreat oflag=nofollow,nonblock)
-    else
-        opts=(conv=excl oflag=nofollow,nonblock)
-    fi
-    printf '%s\n' "$message" | dd of="$path" "${opts[@]}" status=none
-}
-
 if ! why="$(bash "${SCRIPT_DIR}/save_settings" --install 2>&1)"; then
     case "$why" in
         *'须填写有效'*|*'系统找不到'*|*'系统账户记录'*|*'需要普通登录账户'*|*'该账户禁止登录'*)
@@ -50,7 +23,7 @@ if ! why="$(bash "${SCRIPT_DIR}/save_settings" --install 2>&1)"; then
         *)  msg='NWT-I06：保存安装配置失败。请检查应用存储空间、写入权限和是否有另一项安装操作，再试一次。' ;;
     esac
     printf '%s\n' "$msg" >&2
-    write_installer_message "$msg" 2>/dev/null || :
+    bash "${SCRIPT_DIR}/write_appcenter_message" "$msg" 2>/dev/null || :
     exit 1
 fi
 printf '[%s] [install] installed: terminal identity validated; gateway administrator authentication required\n' \
