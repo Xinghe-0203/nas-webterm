@@ -1,6 +1,7 @@
 import { apiFetch as fetch } from './browser-proof';
 import { Terminal } from '@xterm/xterm';
 import { TerminalWheel } from './wheel';
+import { TerminalOutputQueue, WRITE_CHUNK_BYTES } from './output-queue';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -72,10 +73,6 @@ export interface TerminalSessionOpts {
   onCopyRequest?: (openIfEmpty?: boolean) => boolean;
 }
 
-/** 容纳一次服务端完整回放（最大 4 MiB）及同时到达的实时输出。 */
-const MAX_PENDING_BYTES = 8 * 1024 * 1024;
-/** 大回放必须分块喂给解析器，否则一次 write 就能阻塞鼠标/键盘好几帧。 */
-const WRITE_CHUNK_BYTES = 32 * 1024;
 const READY_TIMEOUT_MS = 20_000;
 const DELETE_TIMEOUT_MS = 4_000;
 
@@ -168,8 +165,7 @@ export class TerminalSession {
   private fitAddon: FitAddon | null = null;
   private searchAddon: SearchAddon | null = null;
   private ro: ResizeObserver | null = null;
-  private outQueue: Uint8Array[] = [];
-  private outQueueBytes = 0;
+  private outQueue = new TerminalOutputQueue();
   private writing = false;
   private hasSnapshot = false;
   private needsReplay = false;
@@ -376,11 +372,23 @@ export class TerminalSession {
       this.sendInput(data);
     });
     term.onBinary((data) => this.sendBinary(data));
-    term.onTitleChange((title) => {
-      if (title) {
-        this.title = title;
-        this.opts.onTitle?.(title);
-      }
+    // OSC titles are metadata, not terminal output. A progress TUI may change
+    // its title many times in a single parse slice; only the final value can be
+    // seen. Avoid one DOM/local-storage scheduling operation per OSC sequence.
+    let pendingTitle = '';
+    term.onTitleChange(title => {
+      // xterm permits multi-MiB OSC payloads. Never forward those unbounded to
+      // the tab tooltip or persisted settings; avoid a dangling surrogate.
+      if (title) pendingTitle = title.length > 256
+        ? title.slice(0, 256).replace(/[\uD800-\uDBFF]$/, '') : title;
+    });
+    term.onWriteParsed(() => {
+      if (!pendingTitle || term !== this.term) return;
+      const title = pendingTitle;
+      pendingTitle = '';
+      if (this.title === title) return;
+      this.title = title;
+      this.opts.onTitle?.(title);
     });
     this.ro = new ResizeObserver(() => this.refreshSize());
     this.ro.observe(container);
@@ -736,8 +744,7 @@ export class TerminalSession {
     this.term = null;
     this.fitAddon = null;
     this.searchAddon = null;
-    this.outQueue = [];
-    this.outQueueBytes = 0;
+    this.outQueue.clear();
     this.writing = false;
     this.needsReplay = false;
     this.hasSnapshot = false;
@@ -966,44 +973,35 @@ export class TerminalSession {
 
   private pushOutput(data: Uint8Array): void {
     if (this.disposed || this.needsReplay || !data.length) return;
-    if (this.outQueueBytes + data.length > MAX_PENDING_BYTES) {
-      // 从队首直接切字节可能切断 UTF-8、颜色或备用屏幕指令。丢弃这次
-      // 不再可靠的待解析数据，向原 sid 请求新的有界快照；绝不重建 PTY。
-      this.outQueue = [];
-      this.outQueueBytes = 0;
-      this.needsReplay = true;
-      if (this.term?.element?.clientWidth && !document.hidden) this.recoverOutput();
-      return;
-    }
-    if (this.term && !this.writing && !this.outQueueBytes && data.length <= WRITE_CHUNK_BYTES) {
+    if (this.term && !this.writing && !this.outQueue.byteLength && data.length <= WRITE_CHUNK_BYTES) {
       this.writeChunk(this.term, data);
       return;
     }
-    // 小帧压实到定长块；队列长度和内存同时有界，不保留大量小 ArrayBuffer。
-    let offset = 0;
-    while (offset < data.length) {
-      const used = this.outQueueBytes % WRITE_CHUNK_BYTES;
-      if (!used) this.outQueue.push(new Uint8Array(WRITE_CHUNK_BYTES));
-      const length = Math.min(WRITE_CHUNK_BYTES - used, data.length - offset);
-      this.outQueue[this.outQueue.length - 1].set(data.subarray(offset, offset + length), used);
-      this.outQueueBytes += length;
-      offset += length;
+    if (!this.outQueue.enqueue(data)) {
+      // Never truncate in the middle of UTF-8 or a VT instruction. Ask the same
+      // session for a fresh bounded snapshot instead; do not create a new PTY.
+      this.outQueue.clear();
+      this.needsReplay = true;
+      if (this.term?.element?.clientWidth && !document.hidden) this.recoverOutput();
+      return;
     }
     this.flush();
   }
 
   /** xterm.write 是异步的。最多一个解析块在途，不依赖后台会暂停的 rAF。 */
   private flush(): void {
-    if (!this.term || this.writing || !this.outQueueBytes) return;
-    const chunk = this.outQueue.shift()!.subarray(0, this.outQueueBytes);
-    this.outQueueBytes -= chunk.length;
-    this.writeChunk(this.term, chunk);
+    if (!this.term || this.writing) return;
+    const page = this.outQueue.take();
+    if (!page) return;
+    const chunk = page.used === page.bytes.length ? page.bytes : page.bytes.subarray(0, page.used);
+    this.writeChunk(this.term, chunk, page);
   }
 
-  private writeChunk(term: Terminal, chunk: Uint8Array): void {
+  private writeChunk(term: Terminal, chunk: Uint8Array, page?: ReturnType<TerminalOutputQueue['take']>): void {
     this.writing = true;
     term.write(chunk, () => {
       if (term !== this.term || this.disposed) return; // 旧连接的尾回调
+      if (page) this.outQueue.recycle(page);
       this.writing = false;
       this.flush();
     });

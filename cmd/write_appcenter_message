@@ -1,0 +1,35 @@
+#!/bin/bash
+# Private lifecycle helper, shared by install, start and settings/upgrade failures.
+set -eu
+umask 077
+# fnOS shows TRIM_TEMP_LOGFILE, not necessarily stderr. Publish a fixed
+# actionable reason, never the wizard contents or raw external-command output.
+# Keep diagnostics best-effort: an unsafe/unwritable log cannot turn an error
+# into success. Do not follow links, overwrite multiply-linked files, create
+# a parent directory, or open devices/FIFOs.
+write_installer_message() {
+    local message="$1" path="${TRIM_TEMP_LOGFILE-}" parent owner perm
+    local -a opts=()
+    [[ "$path" == /* && "${path##*/}" != '' && "/$path/" != */../* && "/$path/" != */./* ]] || return 1
+    parent="${path%/*}"; parent="${parent:-/}"
+    while :; do
+        [[ -d "$parent" && ! -L "$parent" ]] || return 1
+        read -r owner perm < <(stat -c '%u %a' -- "$parent") || return 1
+        [[ "$owner" == 0 || "$owner" == "$EUID" ]] || return 1
+        (( (8#$perm & 0022) == 0 || (8#$perm & 01000) != 0 )) || return 1
+        [[ "$parent" == / ]] && break
+        parent="${parent%/*}"; parent="${parent:-/}"
+    done
+    if [[ -e "$path" || -L "$path" ]]; then
+        [[ -f "$path" && ! -L "$path" && -O "$path" && "$(stat -c %h -- "$path")" == 1 ]] || return 1
+        perm="$(stat -c '%a' -- "$path")" || return 1
+        (( (8#$perm & 0022) == 0 )) || return 1
+        opts=(conv=nocreat oflag=nofollow,nonblock)
+    else
+        opts=(conv=excl oflag=nofollow,nonblock)
+    fi
+    printf '%s\n' "$message" | dd of="$path" "${opts[@]}" status=none
+}
+
+[[ $# == 1 ]] || exit 2
+write_installer_message "$1"

@@ -7,7 +7,8 @@ import type { TerminalSession } from '../web/src/terminal.ts';
 export async function* terminalScrollChecks() {
   const app = (window as unknown as { __webterm__: { activeSession(): TerminalSession } }).__webterm__;
   const Session = app.activeSession().constructor as typeof TerminalSession;
-  const session = new Session({ base: './' });
+  const titles: string[] = [];
+  const session = new Session({ base: './', onTitle: title => titles.push(title) });
   const pane = document.createElement('div');
   pane.className = 'pane active';
   pane.style.zIndex = '10000';
@@ -20,7 +21,7 @@ export async function* terminalScrollChecks() {
     do {
       await render();
       if (performance.now() > until) throw new Error('终端输出队列没有排空');
-    } while (session['writing'] || session['outQueueBytes']);
+    } while (session['writing'] || session['outQueue'].byteLength);
   };
   try {
     session.mount(pane);
@@ -34,6 +35,17 @@ export async function* terminalScrollChecks() {
     const check = (name: string, ok: boolean) => checks.push([
       name, ok, JSON.stringify({ top: top(), cols: term.cols, rows: term.rows, scrollback: term.buffer.normal.baseY }),
     ]);
+    // One small parser write models many changing progress titles emitted at
+    // once. Unlike PTY text, intermediate invisible titles are not actionable.
+    const finalTitle = 'A'.repeat(255) + '🌙' + 'z'.repeat(90);
+    session.writeSystemLine(Array.from({length: 800}, (_, i) => '\x1b]2;build-' + i + '\x07').join('')
+      + '\x1b]2;' + finalTitle + '\x07');
+    await drain();
+    check('同一解析批次只发布最后的标题，长标题截断后保留完整字符',
+      titles.length === 1 && titles[0] === 'A'.repeat(255));
+    session.writeSystemLine('\x1b]2;' + finalTitle + '\x07');
+    await drain();
+    check('重复标题不会再次重写标签或触发持久化', titles.length === 1);
     let seq = 0;
     const emit = (count: number) => session.writeSystemLine(
       Array.from({ length: count }, () => 'row-' + (++seq) + '  终端历史记录\r\n').join(''));

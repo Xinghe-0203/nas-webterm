@@ -325,6 +325,11 @@ stage_variant() {
     # 2) 变体专属的 manifest
     "${NODE_BIN}" "${ROOT}/tools/make-manifest.mjs" "${variant}" "${APP_VER}" "${dest}/manifest" ||
         fail "生成 ${variant} 版 manifest 失败"
+    # A one-architecture build must not claim to install on the other CPU.
+    case "${ARCHS}" in
+        x86_64) sed -i 's/^platform[[:space:]]*=.*/platform              = x86/' "${dest}/manifest" ;;
+        aarch64) sed -i 's/^platform[[:space:]]*=.*/platform              = arm/' "${dest}/manifest" ;;
+    esac
     local stage_app
     stage_app="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${dest}/manifest" | head -n1 | tr -d '[:space:]')"
     local stage_display
@@ -581,7 +586,7 @@ PRODUCED=()
 for VARIANT in "${VARIANT_LIST[@]}"; do
     DEST="${OUT_DIR}/${VARIANT}"
     STAGE_APP="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "${DEST}/manifest" | head -n1 | tr -d '[:space:]')"
-    ( cd "${DEST}" && "${FNPACK}" build >/dev/null ) || fail "${VARIANT} 版打包失败"
+    ( cd "${DEST}" && bash "${ROOT}/tools/fnpack-portable-owner.sh" "${FNPACK}" build >/dev/null ) || fail "${VARIANT} 版打包失败"
     [ -f "${DEST}/${STAGE_APP}.fpk" ] || fail "fnpack 未生成 ${STAGE_APP}.fpk"
     OUT_FILE="${PACKAGE_STAGE}/${STAGE_APP}-${APP_VER}.fpk"
     chmod 644 "${DEST}/${STAGE_APP}.fpk"
@@ -597,6 +602,7 @@ mkdir "${TMP_DIR}"
 
 for OUT_FILE in "${PRODUCED[@]}"; do
     NAME="$(basename "${OUT_FILE}")"
+    python3 "${ROOT}/tools/verify-fpk-headers.py" "${OUT_FILE}" || fail "${NAME} 的归档所有者/权限错误"
     WORK="${TMP_DIR}/$(basename "${OUT_FILE}" .fpk)"
     mkdir -p "${WORK}"
     tar -xzf "${OUT_FILE}" -C "${WORK}" app.tgz manifest cmd || fail "解包 ${NAME} 失败"

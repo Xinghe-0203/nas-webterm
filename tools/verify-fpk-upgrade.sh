@@ -25,7 +25,10 @@ printf '%s\n' "$old_ver" "$new_ver" | LC_ALL=C sort -Vc || { echo "candidate is 
 layout="$lab/$app"
 export TRIM_APPDEST="$layout/target" TRIM_PKGVAR="$layout/var" TRIM_PKGHOME="$layout/home"
 export HOME="$TRIM_PKGHOME" TMPDIR="$lab/tmp"
-unset NAS_WEBTERM_NO_SUPERVISE TRIM_APPVER TRIM_TEMP_LOGFILE
+# Old/new hooks get separately scoped wizard and version variables. A runner or
+# a caller must not satisfy a required wizard or migration field by accident.
+for k in ${!wizard_@}; do unset "$k"; done
+unset NAS_WEBTERM_NO_SUPERVISE TRIM_APPVER TRIM_OLD_APPVER TRIM_TEMP_LOGFILE
 mkdir -p "$TMPDIR" "$TRIM_PKGVAR" "$TRIM_PKGHOME"
 cmd="$layout/cmd"; sock="$TRIM_APPDEST/app.sock"; main="$cmd/main"
 stage() {
@@ -80,8 +83,15 @@ retired() { [[ ! -r /proc/$1/stat ]] || [[ "$(awk '{print $3}' "/proc/$1/stat" 2
 
 phase="previous package startup"
 stage "$old"
-"$cmd/install_init"
-wizard_default_shell=/bin/sh wizard_default_cwd="$TRIM_PKGHOME" wizard_idle_minutes=9 \
+# 1.3.8 required answers early: seed a genuinely installed 1.3.8 using its
+# own rules. The fresh-install gate separately verifies the candidate without
+# wizard answers during install_init. 1.3.7 had no account selector at all.
+previous_choice=()
+if [[ "$old_ver" == 1.3.8 ]]; then
+    previous_choice=(wizard_account_mode=ordinary "wizard_account_name=$(id -un)")
+fi
+env "${previous_choice[@]}" "$cmd/install_init"
+env "${previous_choice[@]}" wizard_default_shell=/bin/sh wizard_default_cwd="$TRIM_PKGHOME" wizard_idle_minutes=9 \
 wizard_max_sessions=5 wizard_strict_admin=true wizard_startup_command='export WT_FIXTURE=1' "$cmd/install_callback"
 printf 'SOCKET_MODE=600\n' >> "$TRIM_PKGVAR/settings.env"
 cp "$TRIM_PKGVAR/settings.env" "$lab/settings.before"
@@ -107,12 +117,15 @@ retired "$old_pid"; retired "$old_pty"; [[ ! -S "$sock" ]]
 mv -- "$cmd" "$lab/old-cmd"; mv -- "$TRIM_APPDEST" "$lab/old-target"
 phase="new package with old persistent data"
 stage "$new"
-export TRIM_OLD_APPVER="$old_ver"
-"$cmd/upgrade_callback"; assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
+TRIM_OLD_APPVER="$old_ver" "$cmd/upgrade_callback"; assert_stage "$new_ver" 9 'export WT_FIXTURE=1'
 # One intentional migration: the fixed identity is the same OS user that ran
 # the previous package. Other saved settings remain byte-for-byte identical.
 grep -Fx "TERMINAL_IDENTITY=$(id -un):$(id -u)" "$TRIM_PKGVAR/settings.env"
-grep -v '^TERMINAL_IDENTITY=' "$TRIM_PKGVAR/settings.env" | cmp "$lab/settings.before" -
+if grep -q '^TERMINAL_IDENTITY=' "$lab/settings.before"; then
+    cmp "$lab/settings.before" "$TRIM_PKGVAR/settings.env"
+else
+    grep -v '^TERMINAL_IDENTITY=' "$TRIM_PKGVAR/settings.env" | cmp "$lab/settings.before" -
+fi
 grep -qx 'persistent home fixture' "$TRIM_PKGHOME/keep.txt"
 api sessions | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == []'
 if [[ "$app" == nas-webterm-ai ]]; then
@@ -126,7 +139,7 @@ import hashlib, json, sys
 from pathlib import Path
 before = json.loads(Path(sys.argv[1]).read_bytes())
 after = json.loads(Path(sys.argv[2]).read_bytes())
-if sys.argv[3:] == ["1.3.7", "1.3.8"]:
+if sys.argv[3] == "1.3.7":
     digest = lambda prompt: hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     assert digest(before.pop("system_prompt")) == "9a1f791d9d93c273d89eefd2db2da29c9c1f9daf6304e14ac6eb851c9972b1cf", "unexpected old factory prompt"
     assert digest(after.pop("system_prompt")) == "dea81e916ed6dfba493c3ead356dab97e56278164e953adfe3e87e55c93f452b", "unexpected new factory prompt"

@@ -116,4 +116,5 @@ case_run timeout 35s node tools/verify-terminal-bottom.mjs "$base/" ai
 # substitute for a 24h/72h wall-clock run. See docs/qualification.md.
 node tools/soak-terminal.mjs --bin "$BIN" --seconds 15 --sessions 4 --rows 128 --interval 1
 node --test web/tests/support-data.test.ts
+node --test web/tests/output-queue.test.ts
 python3 tools/verify-support-limits.py

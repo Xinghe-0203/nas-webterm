@@ -144,11 +144,12 @@ dest=Path(sys.argv[1]); tmp=dest.with_suffix('.tmp'); tmp.write_text(json.dumps(
         check(bare.returncode != 0, "unmanaged root service accepted")
         ordinary=dict(wizard_account_mode="ordinary", wizard_account_name=user)
         try:
-            call("install_init",yes=False)
+            call("install_init")  # preflight precedes package application; submission is checked in callback
+            call("install_callback",yes=False)
             call("install_callback",yes=False,wizard_account_mode="root",wizard_root_ack="")
             call("install_callback",yes=False,wizard_account_mode="ordinary",wizard_account_name="root")
             check(not (var/"settings.env").exists(), "invalid installs created settings")
-            call("install_init",**ordinary); call("install_callback",**ordinary)
+            call("install_callback",wizard_account_mode="ordinary",wizard_account_value=user)
             call("main","start"); check(stat.S_IMODE(sock.stat().st_mode)==0o600,"socket not private")
             check(api(sock,"GET","config",admin=False)[0]==403,"gateway auth not required")
             meta=api(sock,"GET","config")[1]["data"]

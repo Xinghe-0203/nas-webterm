@@ -23,11 +23,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
+      - name: Test nested package ownership checks
+        run: python3 tools/test-fpk-headers.py
       - name: Prepare cross compiler and verified fnpack
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross proot
           rustup target add aarch64-unknown-linux-gnu
           curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
             https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64 -o "$RUNNER_TEMP/fnpack"
@@ -68,7 +70,7 @@ jobs:
           # Explicitly use only a throwaway account directory and loopback service.
           HOME="$demo/home" dist/ai/app/server/nas-webterm-x86_64 \
             --host 127.0.0.1 --port 18120 --require-admin false --ui-dir dist/ai/app/ui \
-            --gateway-prefix /app/nas-webterm-ai --app-name nas-webterm-ai --display-name 'Web 终端 AI' \
+            --gateway-prefix /app/nas-webterm-ai --app-name nas-webterm-ai --display-name 'Nas终端 AI' \
             --shell /bin/bash --cwd "$demo/home" --ai-config "$demo/var/ai.json" \
             >"$demo/server.log" 2>&1 &
           server=$!

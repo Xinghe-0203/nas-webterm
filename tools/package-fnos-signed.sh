@@ -36,7 +36,7 @@ for variant in plain ai; do
   appname="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="appname" {print $2}' "$dir/manifest")"
   version="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="version" {print $2}' "$dir/manifest")"
   [[ "$appname" == "$app" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-  (cd "$dir"; "$fnpack" build --key "$key" --cert "$cert")
+  (cd "$dir"; bash "$root/tools/fnpack-portable-owner.sh" "$fnpack" build --key "$key" --cert "$cert")
   pkg="$dir/$app.fpk"; file="$app-$version.fpk"
   # Check packaging and the exact embedded certificate. This is not a substitute
   # for fnOS checking revocation, package ownership, and signature at install.

@@ -1,23 +1,30 @@
 #!/bin/bash
-# 安装完成：校验并持久化安装向导选项。
-set -u
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
+# Wizard values become authoritative *after* the package files are applied.
+# Save exactly one validated identity; a failed callback never starts a shell.
+set -eu
 umask 077
-
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
-LOG_FILE="${PKG_VAR}/info.log"
 
-log_msg() {
-    local msg="$*"
-    msg="${msg//$'\n'/\\n}"
-    msg="${msg//$'\r'/\\r}"
-    msg="${msg//$'\t'/\\t}"
-    printf '[%s] [install] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${msg:0:4096}" >> "${LOG_FILE}" 2>/dev/null
-}
-
-bash "${SCRIPT_DIR}/save_settings" || exit 1
-
-log_msg "installed: terminal identity validated; gateway administrator authentication required"
-
-exit 0
+if ! why="$(bash "${SCRIPT_DIR}/save_settings" --install 2>&1)"; then
+    case "$why" in
+        *'须填写有效'*|*'系统找不到'*|*'系统账户记录'*|*'需要普通登录账户'*|*'该账户禁止登录'*)
+            msg='NWT-I01：找不到可用的普通账户。请返回账户页，输入本机已有、允许登录的普通 Linux 用户名，不要填昵称或密码。' ;;
+        *'选用 root 时必须'*|*'不能启动管理员'*)
+            msg='NWT-I02：选择管理员时须在确认栏输入大写 ROOT，并由飞牛以所声明的管理员权限运行。不会自动改用 root。' ;;
+        *'不属于本应用'*|*'不是受 root 控制'*|*'不安全'*|*'所有权/类型异常'*)
+            msg='NWT-I03：安装目录或运行数据的归属、类型或权限不符合要求。请核对下载的 FPK 和应用数据的所有者；不要改成 777。' ;;
+        *'身份选择无效'*|*'必须选择终端账户'*)
+            msg='NWT-I04：请返回安装向导并重新选择普通账户或管理员，安装未保存执行身份。' ;;
+        *'默认 Shell 必须是'*|*'默认工作目录必须是'*)
+            msg='NWT-I05：默认 Shell 须为 @login 或绝对路径；默认目录须为 ~ 或绝对路径。' ;;
+        *'必须是'*|*'必须校验'*|*'校验开关无效'*)
+            msg='NWT-I05：终端设置无效。请检查会话数（1 至 64）、空闲分钟数（0 至 10080）及输入是否为单行。' ;;
+        *)  msg='NWT-I06：保存安装配置失败。请检查应用存储空间、写入权限和是否有另一项安装操作，再试一次。' ;;
+    esac
+    printf '%s\n' "$msg" >&2
+    bash "${SCRIPT_DIR}/write_appcenter_message" "$msg" 2>/dev/null || :
+    exit 1
+fi
+printf '[%s] [install] installed: terminal identity validated; gateway administrator authentication required\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" >> "${PKG_VAR}/info.log" 2>/dev/null || :
