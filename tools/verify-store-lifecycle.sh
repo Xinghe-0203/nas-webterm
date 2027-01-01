@@ -116,4 +116,11 @@ hook "$cmd/uninstall_init"; hook "$cmd/uninstall_callback"
 rc=0; hook "$cmd/main" status || rc=$?
 [[ $rc == 3 && -f "$state/home/keep" && $(cat "$state/limits") == '2 3' ]]
 hook "$cmd/install_callback"; [[ -f "$state/home/keep" && $(cat "$state/limits") == '2 3' ]]
+# The post-uninstall hook is retained separately by fnOS in some flows;
+# simulate cleanup of programs/data/uid mappings, never recreate anything.
+mkdir "$v/post-cleanup-hook"
+cp -- "$cmd/uninstall_callback" "$v/post-cleanup-hook/uninstall_callback"
+absent="$v/no-longer-installed"
+env -i PATH="$PATH" TRIM_PKGVAR="$absent/var" TRIM_APPDEST="$absent/target" "$v/post-cleanup-hook/uninstall_callback"
+[[ ! -e "$absent" ]]
 echo "PASS: $app package-only Linux fixture, native nonroot service and PTY, root peer + admin flag, no capabilities, limits/restart/upgrade/retention. Not official App Center/signature acceptance."

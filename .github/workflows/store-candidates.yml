@@ -21,7 +21,7 @@ jobs:
           - {arch: x86_64, runner: ubuntu-22.04}
           - {arch: aarch64, runner: ubuntu-22.04-arm}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with: {persist-credentials: false}
@@ -34,8 +34,15 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == "$CPU" ]]
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends proot
+          sudo apt-get install -y --no-install-recommends proot openssl python3-venv iproute2
           bash tools/fetch-store-fnpack.sh "$RUNNER_TEMP/fnpack"
+      - name: Native store policy, PTY, and protocol unit/integration tests
+        run: |
+          set -euo pipefail
+          # No live provider or credentials. Store+AI uses a local HTTPS fixture
+          # for both protocols; the plain feature set has no model module.
+          cargo test --locked --manifest-path rust/Cargo.toml --no-default-features --features store
+          cargo test --locked --manifest-path rust/Cargo.toml --no-default-features --features store,ai
       - name: Build and verify both unsigned editions
         env:
           CPU: ${{ matrix.arch }}
@@ -57,9 +64,36 @@ jobs:
             python3 tools/store-package.py unpack-for-signing "$fpk" "$work/check-$edition"
             sudo env NWT_DISPOSABLE_LINUX=1 bash tools/verify-store-lifecycle.sh "$work/check-$edition" "$edition"
           done
+          echo "STORE_TEST_WORK=$work" >> "$GITHUB_ENV"
           mkdir "$GITHUB_WORKSPACE/store-packages"
           cp -- "dist/store/$CPU/"*.fpk "dist/store/$CPU/"*.sha256 "$GITHUB_WORKSPACE/store-packages/"
           cd "$GITHUB_WORKSPACE/store-packages"; sha256sum -c -- *.sha256
+      - name: Browser interactions on both verified package UIs (no external network)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          chrome=$(command -v google-chrome)
+          python3 -m venv "$RUNNER_TEMP/store-ui-venv"
+          "$RUNNER_TEMP/store-ui-venv/bin/pip" install --disable-pip-version-check playwright==1.62.0
+          # Only this test companion permits loopback HTTP. Actual FPK services,
+          # admin/socket restrictions and sandboxed PTYs were tested above.
+          cargo build --locked --manifest-path rust/Cargo.toml --no-default-features --features ai
+          mkdir "$GITHUB_WORKSPACE/store-ui-screenshots"
+          sudo -n unshare --net -- /bin/bash -c '
+            set -eu; ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- \
+              env -i PATH=/usr/bin:/bin HOME="$3" LANG=C.UTF-8 /bin/bash "$4" "${@:5}"
+          ' -- "$(id -u)" "$(id -g)" "$HOME" "$GITHUB_WORKSPACE/tools/verify-store-ui-ci.sh" \
+            "$RUNNER_TEMP/store-ui-venv/bin/python" "$chrome" "$GITHUB_WORKSPACE/rust/target/debug/nas-webterm" \
+            "$STORE_TEST_WORK/check-plain/app/ui" "$STORE_TEST_WORK/check-ai/app/ui" "$GITHUB_WORKSPACE/store-ui-screenshots"
+      - name: Upload verified desktop and mobile UI screenshots
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: store-ui-screenshots-${{ github.sha }}
+          path: store-ui-screenshots/
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-store-${{ matrix.arch }}-${{ github.sha }}

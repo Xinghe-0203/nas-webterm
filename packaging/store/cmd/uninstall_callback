@@ -1,3 +1,5 @@
-#!/bin/bash
-set -eu
-exec /bin/bash "$(dirname -- "$0")/main" uninstall_callback
+#!/bin/sh
+# fnOS invokes this *after* its removal/cleanup step. Sibling hooks, package
+# identity, var links or the user's data may already be gone. Pre-removal
+# uninstall_init handles the live process. Never recreate, delete or chown data.
+exit 0
