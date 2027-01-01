@@ -45,6 +45,7 @@ mkdir -m 755 "$v/@appdata" "$v/@appcenter"
 cp -a -- "$stage/cmd" "$cmd"
 hook() { runuser -u "$app" -- env -i PATH="$PATH" LANG=C.UTF-8 TRIM_APPNAME="$app" TRIM_USERNAME="$app" TRIM_UID="$uid" TRIM_GID="$gid" TRIM_GROUPNAME="$app" TRIM_PKGVAR="$var" TRIM_APPDEST="$dest" "$@"; }
 deny() { if "$@"; then echo 'Expected rejection, got success' >&2; exit 1; fi; }
+deny hook "TRIM_APPDEST=$v/@appcenter/not-this-package" "$cmd/install_init"
 hook "$cmd/install_init"; [[ ! -e "$var" ]]
 install -d -m 700 -o "$app" -g "$app" "$var"
 install -d -m 755 -o "$app" -g "$app" "$dest"
@@ -66,13 +67,28 @@ deny hook wizard_max_sessions=65 "$cmd/config_callback"
 printf 'ignore\n' > "$v/root-only"; chmod 600 "$v/root-only"
 ln -s "$v/root-only" "$state/info.log"; deny hook "$cmd/main" start
 grep -qx ignore "$v/root-only"; rm "$state/info.log"
-hook "$cmd/main" start; hook "$cmd/main" status; hook "$cmd/main" start
+# If app-center did not provision a writable socket directory, fail visibly;
+# never grant mode bits, silently open TCP, or elevate a package runtime.
+chown root:root "$dest"; deny hook "$cmd/main" start; [[ $(stat -c %u:%a -- "$dest") == 0:755 ]]
+chown "$app:$app" "$dest"
+hook TRIM_API_TOKEN=fixture-not-for-pty "$cmd/main" start; hook "$cmd/main" status; hook "$cmd/main" start
 base="http://localhost/app/$app"
 request() { curl --noproxy '*' -fsS --max-time 6 --unix-socket "$sock" -H 'X-Trim-Isadmin: true' -H 'X-Nas-Webterm-Client: 1' "$@"; }
 request "$base/api/healthz" | python3 -c 'import json,sys;assert json.load(sys.stdin)["data"]["version"]'
 deny hook curl --noproxy '*' -fsS --max-time 2 --unix-socket "$sock" -H 'X-Trim-Isadmin: true' "$base/api/config"
 [[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --unix-socket "$sock" -H 'X-Trim-Isadmin: false' "$base/api/config") == 403 ]]
-pid=$(request --json '{}' "$base/api/sessions" | python3 -c 'import json,sys;d=json.load(sys.stdin)["data"];assert d["alive"];print(d["pid"])')
+# Exercise a benign command through a real PTY, not only the HTTP allocation.
+# The sibling test file is intentionally owned by the dedicated account, so an
+# unconfined program could write it by ordinary DAC. Landlock must not allow it.
+hook /bin/sh -c 'printf original > "$1"' -- "$state/readonly-fixture"
+body=$(python3 - <<'PY_BODY'
+import json
+print(json.dumps({"cmd":"""printf '%s\\n' "$USER" > "$HOME/pty-probe"; (printf changed > "$HOME/../readonly-fixture") 2>/dev/null || :; test -z "${TRIM_API_TOKEN-}" && printf done > "$HOME/pty-finished" """}))
+PY_BODY
+)
+pid=$(request --json "$body" "$base/api/sessions" | python3 -c 'import json,sys;d=json.load(sys.stdin)["data"];assert d["alive"];print(d["pid"])')
+for ((try=0;try<100;try++)); do [[ -f "$state/home/pty-finished" ]] && break; sleep .1; done
+[[ -f "$state/home/pty-finished" && $(cat -- "$state/home/pty-probe") == "$app" && $(cat -- "$state/readonly-fixture") == original ]]
 read -r daemon _ < "$state/service.pid"
 python3 - "$uid" "$gid" "$daemon" "$pid" <<'PY'
 from pathlib import Path
@@ -96,4 +112,5 @@ hook "$cmd/upgrade_init"; hook "$cmd/upgrade_callback"; hook "$cmd/main" start
 hook "$cmd/uninstall_init"; hook "$cmd/uninstall_callback"
 rc=0; hook "$cmd/main" status || rc=$?
 [[ $rc == 3 && -f "$state/home/keep" && $(cat "$state/limits") == '2 3' ]]
+hook "$cmd/install_callback"; [[ -f "$state/home/keep" && $(cat "$state/limits") == '2 3' ]]
 echo "PASS: $app package-only Linux fixture, native nonroot service and PTY, root peer + admin flag, no capabilities, limits/restart/upgrade/retention. Not official App Center/signature acceptance."

@@ -94,6 +94,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         crate::ai::routes::register_routes(api, state.clone(), &prefix)
     };
     // AI-ONLY-END ai-routes
+    // The store launcher has a dedicated readiness pipe; it never needs a public
+    // health feed. Keep the legacy local-only monitoring contract for sideloads.
+    #[cfg(feature = "store")]
+    let (public, api) = (Router::new(), api.merge(public));
     let api = api.layer(middleware::from_fn_with_state(
         state.clone(),
         admin_guard,

@@ -212,9 +212,9 @@ supervise() {
         # FD 3 is a one-way, inherited anonymous pipe. Only the child signals
         # successful bind; do not probe admin endpoints as the terminal user.
         coproc NWT_BACKEND { exec "$binary" "${args[@]}" --store-ready-fd 3 3>&1 >>"$state/info.log"; }
-        child=$NWT_BACKEND_PID
-        pipe_read=${NWT_BACKEND[0]}
-        if ! record service "$child" || ! IFS= read -rt 8 -u "$pipe_read" signal || [[ $signal != STORE_READY ]]; then
+        child=$!
+        pipe_read=${NWT_BACKEND[0]-}
+        if ! record service "$child" || [[ -z $pipe_read ]] || ! IFS= read -rt 8 -u "$pipe_read" signal 2>/dev/null || [[ $signal != STORE_READY ]]; then
             kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; child=0
         else
             record ready "$child" || exit 1
