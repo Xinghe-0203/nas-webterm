@@ -34,6 +34,29 @@ if bash "$root/tools/verify-fpk.sh" "$lab/bad-checksum.fpk" "$arch" > "$lab/chec
 fi
 echo 'PASS: incorrect manifest checksum rejected'
 
+# The AI and ordinary editions must have independent declared package
+# accounts. A wrong outer privilege declaration leaves app.tgz's checksum
+# unchanged, yet is unsafe/incompatible with the root ownership checks.
+cp "$lab/manifest.original" "$lab/archive/manifest"
+cp "$lab/archive/config/privilege" "$lab/privilege.original"
+python3 - "$lab/archive/config/privilege" <<'PY_BAD_PRIVILEGE'
+import json
+import pathlib
+import sys
+p = pathlib.Path(sys.argv[1])
+data = json.loads(p.read_text())
+wrong = "nas-webterm-ai" if data["username"] == "nas-webterm" else "nas-webterm"
+data["username"] = data["groupname"] = wrong
+p.write_text(json.dumps(data))
+PY_BAD_PRIVILEGE
+make_archive "$lab/archive" "$lab/bad-privilege.fpk"
+if bash "$root/tools/verify-fpk.sh" "$lab/bad-privilege.fpk" "$arch" > "$lab/privilege.log" 2>&1 ||
+    ! grep -q 'wrong edition package identity' "$lab/privilege.log"; then
+    cat "$lab/privilege.log" >&2; exit 1
+fi
+echo 'PASS: cross-edition package privilege rejected without changing payload checksum'
+cp "$lab/privilege.original" "$lab/archive/config/privilege"
+
 tar -xzf "$lab/archive/app.tgz" -C "$lab/ui-copy"
 rm "$lab/ui-copy/ui/index.html"
 make_archive "$lab/ui-copy" "$lab/archive/app.tgz"

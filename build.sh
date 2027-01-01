@@ -338,6 +338,12 @@ stage_variant() {
     # 回调未收到 TRIM 路径时也只能使用本变体的目录。
     sed -i "s|/var/apps/nas-webterm/|/var/apps/${stage_app}/|g" "${dest}"/cmd/*
 
+    # The two editions have independent package identities as well as app IDs.
+    # Reusing nas-webterm in the AI privilege declaration applies the ordinary
+    # app's ACL and makes the native root launcher reject the AI installation.
+    sed -i -e "s|\"username\": \"nas-webterm\"|\"username\": \"${stage_app}\"|" \
+           -e "s|\"groupname\": \"nas-webterm\"|\"groupname\": \"${stage_app}\"|" "${dest}/config/privilege"
+
     # 3) cmd/main：应用名 / 显示名 / 版本号 / 普通版打开 --no-ai
     sed -i "s|^APP_NAME=\"nas-webterm\"|APP_NAME=\"${stage_app}\"|" "${dest}/cmd/main"
     # 版本号从 manifest 同步过来，避免 cmd/main 里的兜底值忘改（升级日志会显示旧版本）
