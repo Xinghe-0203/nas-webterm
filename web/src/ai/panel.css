@@ -1168,3 +1168,21 @@ html[data-theme="light"] .ai-step-editor {
   font-variant-numeric: tabular-nums;
 }
 .ai-history-older { align-self: center; margin: 0 auto 8px; }
+
+/* One restrained, collapsible group per message; no inner scroller on phones. */
+.ai-think .ai-think-body { padding: 0 7px 7px; }
+.ai-think-grid { width: 100%; border-spacing: 0; table-layout: fixed; font-size: 12px; color: var(--fg); }
+.ai-think-grid th, .ai-think-grid td { padding: 2px 8px; text-align: left; vertical-align: middle; font-weight: normal; }
+.ai-think-grid thead th { padding-block: 7px; background: var(--surface); color: var(--muted); }
+.ai-think-grid thead th:first-child { width: 44%; border-start-start-radius: 7px; }
+.ai-think-grid thead th:last-child { border-start-end-radius: 7px; }
+.ai-think-grid tbody tr:not(.ai-think-detail) { cursor: pointer; }
+.ai-think-grid tbody tr:not(.ai-think-detail):hover, .ai-think-grid tbody tr:focus-within { background: var(--surface); }
+.ai-think-grid tbody td { font-variant-numeric: tabular-nums; }
+.ai-think-row { display: flex; gap: 7px; align-items: center; width: 100%; min-height: 36px; background: transparent; border: 0; padding: 2px; color: inherit; text-align: left; font: inherit; font-weight: 600; cursor: pointer; }
+.ai-think-row::before { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.ai-think-row[aria-expanded="true"]::before { transform: rotate(45deg); }
+.ai-think-row:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; border-radius: 4px; }
+.ai-think-grid tr[hidden] { display: none; }
+.ai-think-grid .ai-think-detail td { padding: 6px 10px 12px; }
+@media (pointer: coarse) { .ai-think-row { min-height: 44px; } }

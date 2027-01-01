@@ -45,6 +45,9 @@ export interface AiBridgeDeps {
 
 export class AiBridgeImpl implements AiBridge {
   readonly enabled = true;
+  // If the panel was hidden mid-run, show its result once even if it finished
+  // while hidden. Simply opening a panel never stops a live task.
+  private resumeOnOpen = false;
   private historyRequest = 0;
   private openingConversation = '';
   private listRequest = 0;
@@ -95,7 +98,7 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   async init(): Promise<void> {
-    const { base, getSid, panelRoot, settingsEl, onState } = this.deps;
+    const { base, getSid, settingsEl, onState } = this.deps;
 
     document.getElementById('ai-launcher')?.addEventListener('click', () => this.toggle());
     this.panel.bindHeader(
@@ -125,9 +128,6 @@ export class AiBridgeImpl implements AiBridge {
     this.bindSettingsUi(settingsEl);
     this.bindHistoryUi();
     await this.refreshConfig();
-    // 上次关页面时正在聊的会话，重新打开后接着显示（不必再问一遍）。
-    void this.runner?.restoreLast();
-    void panelRoot;
   }
 
   // A stalled management request must not lock the editor indefinitely. Include
@@ -168,6 +168,8 @@ export class AiBridgeImpl implements AiBridge {
   setVisible(visible: boolean): void {
     const launcher = document.getElementById('ai-launcher');
     const returnFocus = !visible && this.deps.panelRoot.contains(document.activeElement);
+    if (!visible && this.panel.visible) this.resumeOnOpen = !!this.runner?.isBusy;
+    if (visible) this.resumeOnOpen = false;
     this.panel.setVisible(visible);
     if (launcher) {
       launcher.hidden = visible;
@@ -184,6 +186,12 @@ export class AiBridgeImpl implements AiBridge {
   }
 
   toggle(): void {
+    if (!this.panel.visible && !this.resumeOnOpen && !this.runner?.isBusy && !this.panel.hasDraft) {
+      // History buttons load their chosen conversation explicitly, without using
+      // this launcher path. The server's saved conversations remain untouched.
+      this.runner?.reset();
+      this.panel.reset();
+    }
     this.setVisible(!this.panel.visible);
   }
 

@@ -63,10 +63,9 @@ const keys = [
 export class TouchKeys {
   private target: KeyTarget | null = null;
   private hasTab = false;
-  // Primary touch input, not viewport width or a secondary touchscreen on a PC.
-  private mobile = matchMedia('(pointer: coarse) and (hover: none)');
-  // User's choice is per page; no surprise changes on rotation or tab switches.
-  private visibilityOverride: boolean | null = null;
+  // Opt in for this page, including on touch screens. Tab and viewport changes
+  // must not reopen a strip the user deliberately hid.
+  private expanded = false;
   private toggle = document.getElementById('touch-keys-toggle') as HTMLButtonElement;
   private mods = new Set<Modifier>();
   private root = document.getElementById('touch-keys')!;
@@ -92,7 +91,7 @@ export class TouchKeys {
     }
     this.toggle.addEventListener('mousedown', e => e.preventDefault());
     this.toggle.addEventListener('click', () => {
-      this.visibilityOverride = this.root.hidden;
+      this.expanded = !this.expanded;
       this.reset();
       this.render();
     });
@@ -141,10 +140,6 @@ export class TouchKeys {
     });
     window.addEventListener('blur', () => this.reset());
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
-    this.mobile.addEventListener('change', () => {
-      this.reset();
-      this.render();
-    });
     const app = this.root.closest<HTMLElement>('#app')!;
     // Keep the existing mobile clipboard notice above, not across, the last terminal row.
     new ResizeObserver(() => app.style.setProperty('--touch-keys-height', this.root.offsetHeight + 'px'))
@@ -185,7 +180,7 @@ export class TouchKeys {
   }
 
   private render(): void {
-    const visible = this.hasTab && (this.visibilityOverride ?? this.mobile.matches);
+    const visible = this.hasTab && this.expanded;
     this.root.hidden = !visible;
     this.toggle.disabled = !this.hasTab;
     this.toggle.setAttribute('aria-expanded', String(visible));

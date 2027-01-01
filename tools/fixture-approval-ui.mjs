@@ -17,19 +17,9 @@ export async function approveDiskFixture(cdp, waitFor, rootOnly = false) {
         card.querySelector('.ai-step-output')?.hidden !== true) return false;`;
   const result = await cdp.eval(`(() => {${identify}
     const button = card.querySelector('.ai-step-actions > button.primary');
-    if (!button || button.disabled || !['执行','核对命令'].includes(button.textContent)) return false;
-    const armed = button.textContent === '核对命令';
+    if (!button || button.disabled || button.textContent !== '确认执行') return false;
     button.click();
-    return armed ? 'check' : card.dataset.state === 'submitting';
+    return true;
   })()`);
-  if (result === true) return;
-  if (result !== 'check') throw new Error('unexpected fixture card, command, output, or approval control');
-  const selector = `(() => {${identify}
-    const confirm = [...card.querySelectorAll('button')].find(b =>
-      b.textContent === '再次确认执行' && !b.hidden && !b.disabled);
-    RETURN
-  })()`;
-  if (!await waitFor(cdp,selector.replace('RETURN','return !!confirm;'),5000) ||
-      !await cdp.eval(selector.replace('RETURN',"if(!confirm)return false;confirm.click();return card.dataset.state === 'submitting';")))
-    throw new Error('two-stage disk fixture approval failed');
+  if (!result) throw new Error('unexpected fixture card, command, output, or approval control');
 }

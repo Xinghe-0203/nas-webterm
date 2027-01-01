@@ -12,7 +12,7 @@ import { AiPanel, type Answer, type PendingCommand, type StepView } from './pane
 import { withStreamDeadline } from './stream-deadline';
 import { withRequestTimeout } from '../requestTimeout';
 import { ToolFilter, stripProtocolTags } from './tool-filter';
-import { getConversation, type Conversation } from './history';
+import type { Conversation } from './history';
 
 export interface AgentHooks {
   /** 网关前缀，末尾带斜杠 */
@@ -73,36 +73,16 @@ interface DecisionPayload {
 interface DecisionAck {
   ok: boolean; confirmRequired?: boolean; token?: string; expiresAt?: number;
 }
-/** 当前会话 id 记在这里：刷新页面后自动恢复上一次聊到一半的对话。 */
-const CONV_KEY = 'nas-webterm.aiConversation';
-
 interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;
-}
-
-function readStoredConversation(): string {
-  try {
-    return localStorage.getItem(CONV_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-function storeConversation(id: string): void {
-  try {
-    if (id) localStorage.setItem(CONV_KEY, id);
-    else localStorage.removeItem(CONV_KEY);
-  } catch {
-    /* 隐私模式下不可用 */
-  }
 }
 
 export class AgentRunner {
   private hooks: AgentHooks;
   private turns: ChatTurn[] = [];
   /** 服务端聊天记录的会话 id（空 = 还没开始聊 / 新对话） */
-  private convId = readStoredConversation();
+  private convId = '';
   private busy = false;
   private abort: AbortController | null = null;
   private runId = '';
@@ -177,7 +157,6 @@ export class AgentRunner {
     this.turns = [];
     this.steps.clear();
     this.convId = '';
-    storeConversation('');
   }
 
   /** 忘掉当前会话但不清面板（删除记录时用）。 */
@@ -187,7 +166,6 @@ export class AgentRunner {
     this.turns = [];
     this.steps.clear();
     this.convId = '';
-    storeConversation('');
   }
 
   /** 从历史里打开一段对话：回显到面板，并接着它继续聊。 */
@@ -201,37 +179,7 @@ export class AgentRunner {
     }
     this.steps.clear();
     this.convId = conv.id;
-    storeConversation(conv.id);
     this.hooks.panel.renderConversation(conv);
-  }
-
-  /**
-   * 页面加载时恢复上一次的会话。
-   *
-   * 只负责把面板画出来；之后发消息时服务端会用存好的历史做上下文，
-   * 所以模型也「记得」之前聊过什么。
-   */
-  async restoreLast(): Promise<void> {
-    // A slow initial config read may finish after another UI action has
-    // already started a task. Never replace that task's live panel with history.
-    if (this.busy) return;
-    const id = this.convId;
-    if (!id) return;
-    const revision = this.historyRevision;
-    const conv = await getConversation(this.hooks.base, id);
-    if (revision !== this.historyRevision) return;
-    if (conv === undefined) {
-      // 网络抖动 / 服务暂时不可用：保留 id，下次打开页面再试，
-      // 不要因为一次请求失败就把用户正在聊的会话忘掉。
-      return;
-    }
-    if (conv === null) {
-      // 记录被删了 / 服务端换了数据：静默当作新对话
-      this.convId = '';
-      storeConversation('');
-      return;
-    }
-    this.openConversation(conv);
   }
 
   /** 打断正在进行的任务。 */
@@ -393,7 +341,6 @@ export class AgentRunner {
     const conv = res.headers.get('x-conversation-id') ?? '';
     if (conv) {
       this.convId = conv;
-      storeConversation(conv);
     }
 
     if (this.reconnect) { this.reconnect = ''; this.updateScope(); }
@@ -518,6 +465,10 @@ export class AgentRunner {
         return;
       }
     }
+    if (type === 'proposal_rejected') {
+      panel.addNotice(String(ev.reason || '命令格式无效，未执行。') + ' 已请模型重新整理；新命令仍须你确认。');
+      return;
+    }
     if (type === 'context_compacted') {
       const removed = Number(ev.removed), clipped = Number(ev.clipped);
       if (Number.isSafeInteger(removed) && removed >= 0 && Number.isSafeInteger(clipped) && clipped >= 0)
@@ -615,24 +566,19 @@ export class AgentRunner {
       });
       this.steps.set(step, view);
       if (auto) return;
-      const respond = async (first: Promise<Answer | null>): Promise<void> => {
-        let pending: Promise<Answer | null> | undefined = first;
-        while (pending) {
-          const decided = await pending;
-          if (!decided || !sameTurn() || (decided.decision === 'run' && !sameTarget())) return;
-          const ack = await this.sendDecision({runId, step, ...decided});
-          if (!sameTurn()) return;
-          if (ack.confirmRequired && !this.taskReadOnly) {
-            // The server positively rejected this attempt without writing to
-            // PTY. Never retry automatically after timeout, HTML or lost ACK.
-            pending = view.retryConfirmation();
-            continue;
-          }
-          if (!ack.ok) view.markError('审批结果未确认，不会自动重试。请查看终端，必要时停止任务。');
-          else if (decided.decision === 'skip') view.markSkipped();
-          else if (decided.decision === 'stop') view.markStopped();
-          break;
-        }
+      const respond = async (pending: Promise<Answer | null>): Promise<void> => {
+        const decided = await pending;
+        if (!decided || !sameTurn() || (decided.decision === 'run' && !sameTarget())) return;
+        const ack = await this.sendDecision({runId, step, ...decided});
+        if (!sameTurn()) return;
+        if (ack.confirmRequired) {
+          // The server positively refused the write. Close just this pending
+          // step rather than re-prompting or re-submitting an obsolete click.
+          view.markRejected();
+          await this.sendDecision({runId, step, decision:'stop'});
+        } else if (!ack.ok) view.markError('审批结果未确认，不会自动重试。请查看终端，必要时停止任务。');
+        else if (decided.decision === 'skip') view.markSkipped();
+        else if (decided.decision === 'stop') view.markStopped();
       };
       void respond(answer);
       return;

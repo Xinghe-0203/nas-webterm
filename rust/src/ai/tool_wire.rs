@@ -23,13 +23,16 @@ fn proposal(args: &Args) -> Result<ExtractedCommand, &'static str> {
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
     };
-    if args.command.trim().is_empty()
-        || args.command.len() > 16 * 1024
-        || args.purpose.len() > 2048
-        || has_ctl(&args.command)
+    // Retain strict structural checks here. Never normalize the command:
+    // the dispatcher distinguishes recoverable syntax from a runnable line.
+    // Escapes other than whitespace are malformed provider data; fail closed.
+    if args.command.len() > MAX_ARGS || args.purpose.len() > 2048 {
+        return Err("工具参数超过协议大小限制，未执行。");
+    }
+    if args.command.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
         || has_ctl(&args.purpose)
     {
-        return Err("工具参数为空、过长或含终端控制字符。未执行。");
+        return Err("工具参数包含不允许的控制字符，未执行。");
     }
     let mut result = classify_for_exec(&args.command);
     result.command = args.command.clone(); // Do not XML-unescape or otherwise rewrite JSON/DSML arguments.
@@ -492,7 +495,7 @@ pub fn parse_legacy_proposal(
             .replace("&amp;", "&")
     };
     let p = proposal(&Args {
-        command: decode(cmd.ok_or(INVALID)?.trim()),
+        command: decode(cmd.ok_or(INVALID)?),
         purpose: decode(purpose.unwrap_or("").trim()),
     })?;
     Ok(Some((start, p)))
@@ -563,10 +566,17 @@ mod tests {
         let args = r#"{"command":"printf test"}"#;
         let good = native(msg(args), "tool_calls").finish("").unwrap().unwrap();
         assert!(good.command.needs_approval);
+        // Structurally complete but invalid PTY lines survive unchanged for the
+        // one-shot correction path; they are never implicitly trimmed or run.
+        for command in [" ", "pwd\n", "pwd\t", "pwd\rdate"] {
+            let raw = json!({"command":command}).to_string();
+            let c = native(msg(&raw), "tool_calls").finish("").unwrap().unwrap();
+            assert_eq!(c.command.command, command);
+        }
+
         for bad in [
             r#"{"command":"printf x","command":"printf y"}"#,
             r#"{"command":null}"#,
-            r#"{"command":" "}"#,
             r#"{"command":"a\u001b"}"#,
             r#"{"command":"a","requires_approval":false}"#,
             r#"{"comm"#,
@@ -712,6 +722,8 @@ mod tests {
         assert!(p.needs_approval);
         assert_eq!(p.command, "printf A && printf B");
         assert_eq!(p.purpose, "read");
+        let trailing = "<execute_command><command>pwd\n</command></execute_command>";
+        assert_eq!(parse_legacy_proposal(trailing).unwrap().unwrap().1.command, "pwd\n");
         for text in [
             format!("{xml}{xml}"),
             format!("```xml\n{xml}\n```"),

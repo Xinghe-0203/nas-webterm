@@ -65,6 +65,9 @@ pub enum HistoryBlock {
     Text { text: String },
     /// 模型的思考过程（DeepSeek / Kimi 等返回 reasoning_content 的模型）。
     Thinking {
+        /// Original model round; older files do not contain it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
         #[serde(default)]
         text: String,
         /// 思考耗时（秒），0 表示未知；只用于回显标题，不影响模型上下文。

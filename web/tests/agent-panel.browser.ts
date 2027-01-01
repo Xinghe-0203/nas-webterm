@@ -52,16 +52,16 @@ import { verifyHistoryDialog } from './history-dialog.browser';
   // This is one shared panel above two different terminal tabs. Neither
   // a normal click nor an edit started on A may approve while B is active.
   activeSid = 'other-terminal';
-  action('执行').click();
+  action('确认执行').click();
   await tick();
   assert(approvals === 0 && cardState() === 'pending', 'wrong terminal tab approved a command');
   assert(root.textContent?.includes('切回'), 'wrong terminal warning missing');
   activeSid = 'fixture-sid'; action('编辑').click();
   (selector('.ai-step-editor') as HTMLTextAreaElement).value = 'printf edited';
-  activeSid = 'other-terminal'; action('保存并执行').click();
+  activeSid = 'other-terminal'; action('确认修改并执行').click();
   await tick();
   assert(approvals === 0 && cardState() === 'pending', 'edited approval lost its terminal binding');
-  activeSid = 'fixture-sid'; action('保存并执行').click();
+  activeSid = 'fixture-sid'; action('确认修改并执行').click();
   await wait(() => approvals === 1);
   assert(cardState() === 'submitting', 'button click cannot claim terminal execution');
   emit('exec',{command:'printf canonical'}); await wait(() => cardState() === 'running');

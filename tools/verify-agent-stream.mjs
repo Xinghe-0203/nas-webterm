@@ -101,24 +101,18 @@ test('lost first response only looks up the request and reports a missing task',
   assert.match(notices[0], /expired/);
 });
 
-test('late history restore cannot reopen a conversation after reset', async t => {
-  const lookup = Promise.withResolvers();
-  const saved = new Map([['nas-webterm.aiConversation', 'previous']]);
-  const storage = globalThis.localStorage;
-  Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true, value: {
-      getItem: key => saved.get(key),
-      removeItem: key => saved.delete(key),
-      setItem: (key, value) => saved.set(key, value),
-    },
+test('fresh runner ignores old client storage and sends no history or previous conversation ID', async t => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => 'previous' } });
+  t.after(() => storage ? Object.defineProperty(globalThis, 'localStorage', storage) : Reflect.deleteProperty(globalThis, 'localStorage'));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push({url, body:JSON.parse(init.body)});
+    return response('current', [[1, {type:'done'}]]);
   });
-  t.after(() => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage }));
-  t.mock.method(globalThis, 'fetch', () => lookup.promise);
-  const { runner } = fixture();
-  const restore = runner.restoreLast();
-  runner.reset();
-  lookup.resolve(Response.json({ ok: true, data: { id: 'previous', turns: [] } }));
-  await restore;
-  assert.equal(runner.conversationId, '');
-  assert.equal(saved.size, 0);
+  const {runner} = fixture();
+  await runner.run('a fresh question');
+  assert.deepEqual(requests.map(r => r.url), ['/api/ai/agent']);
+  assert.equal(requests[0].body.conversationId, '');
+  assert.deepEqual(requests[0].body.messages, []);
 });

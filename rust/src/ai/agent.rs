@@ -173,17 +173,20 @@ impl TurnRecorder {
     ///
     /// 思考内容只用于界面回放，**不写进 assistant**：模型上下文只应包含
     /// 用户最终看到的回答，否则下一轮会把上一轮的思维链重复喂回去。
-    fn push_thinking(&mut self, text: &str) {
+    fn push_thinking(&mut self, step: usize, text: &str) {
         if text.is_empty() {
             return;
         }
         if self.thinking_open {
-            if let Some(HistoryBlock::Thinking { text: last, .. }) = self.blocks.last_mut() {
-                last.push_str(text);
-                return;
+            if let Some(HistoryBlock::Thinking { step: Some(prior), text: last, .. }) = self.blocks.last_mut() {
+                if *prior == step {
+                    last.push_str(text);
+                    return;
+                }
             }
         }
         self.blocks.push(HistoryBlock::Thinking {
+            step: Some(step),
             text: text.to_string(),
             seconds: 0,
         });
@@ -430,7 +433,7 @@ impl AgentRun {
             && tokio::time::Instant::now() < p.expires
     }
 
-    /// A UI-only double-click is not a permission check. Bind the server-issued
+    /// A UI click alone is not a permission check. Bind the server-issued
     /// proof to this specific proposal, edited bytes, and expiry. Never publish it to SSE/logs.
     pub(super) fn arm(
         &self,
@@ -815,6 +818,8 @@ async fn run_inner(
     let mut steps_used = 0usize;
     let mut mem_written = false;
     let mut consecutive_failures = 0;
+    // One correction per run for an unexecuted, structurally complete proposal.
+    let mut correction_available = true;
     let mut proposals = LoopGuard::default();
     let mut dispatched = LoopGuard::default();
     // Claude tool_result links to one specific proposal for the life of a run.
@@ -948,7 +953,7 @@ async fn run_inner(
                             return;
                         }
                         if !d.reasoning.is_empty() {
-                            recorder.push_thinking(&d.reasoning);
+                            recorder.push_thinking(step, &d.reasoning);
                             let _ = bus.publish(ev(serde_json::json!({
                                 "type": "thinking",
                                 "step": step,
@@ -1143,7 +1148,29 @@ async fn run_inner(
             return;
         }
         if let Err(error) = validate_pty_command(&cmd.command) {
-            recorder.local_error(bus, &error);
+            if store.audit.record(&run.id, Some(step), Action::Blocked, None).await.is_err() {
+                recorder.local_error(bus, "无法记录审批审计，未执行，也未请求模型重试。");
+                return;
+            }
+            if correction_available && step + 1 < max_steps {
+                correction_available = false;
+                // Return a tool *rejection*, not fabricated command output. The
+                // native result must match the provider's original tool_use_id.
+                let correction = format!("工具参数被拒绝，未执行，未产生任何输出：{error} 如仍需要诊断，请只提交下一项独立检查，一条可见单行命令，不要用脚本、编码或拼接规避限制。也可直接用文字回复。");
+                messages.push(match &native_call {
+                    Some(call) => {
+                        let mut rejected = call.result_message(&correction);
+                        if cfg.is_anthropic() {
+                            rejected["anthropic_tool_error"] = serde_json::json!(true);
+                        }
+                        rejected
+                    },
+                    None => serde_json::json!({"role":"user","content":correction}),
+                });
+                bus.publish(ev(serde_json::json!({"type":"proposal_rejected","step":step,"reason":error})));
+                continue;
+            }
+            recorder.local_error(bus, &format!("{error} 本次任务已停止，没有自动执行或再次重试。"));
             return;
         }
         if !proposals.accept(&cmd.command) {
@@ -1623,8 +1650,16 @@ fn privileged_shell(pid: Option<u32>) -> bool {
 fn validate_pty_command(command: &str) -> Result<(), &'static str> {
     let hidden = |c: char| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' |
         '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    if command.trim().is_empty() || command.len() > 16 * 1024 || command.chars().any(hidden) {
-        Err("命令为空、过长、包含多行或不可见控制字符，未执行。请使用清晰可见的单行命令并分别确认。")
+    if command.len() > 16 * 1024 {
+        Err("命令超过 16 KiB，未执行。")
+    } else if command.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{0085}']) {
+        Err("命令包含换行，未执行。")
+    } else if command.contains('\t') {
+        Err("命令包含制表符，未执行。")
+    } else if command.chars().any(hidden) {
+        Err("命令包含不可见控制字符，未执行。")
+    } else if command.trim().is_empty() {
+        Err("命令为空，未执行。")
     } else {
         Ok(())
     }
@@ -1998,7 +2033,7 @@ mod tests {
             store.generation(),
             false,
         );
-        rec.push_thinking("先确认内存和缓存");
+        rec.push_thinking(3, "先确认内存和缓存");
         rec.finish_thinking(2);
         rec.push_text("内存还够用。");
         rec.save();
@@ -2006,7 +2041,7 @@ mod tests {
         let t = &conv.turns[0];
         assert!(t.assistant.contains("内存还够用"));
         assert!(!t.assistant.contains("先确认"), "思考过程不能进上下文: {}", t.assistant);
-        assert!(matches!(t.blocks.first(), Some(HistoryBlock::Thinking { text, seconds })
+        assert!(matches!(t.blocks.first(), Some(HistoryBlock::Thinking { step: Some(3), text, seconds })
             if text == "先确认内存和缓存" && *seconds == 2));
     }
 
@@ -2036,6 +2071,10 @@ mod tests {
     #[test]
     fn one_confirmation_is_one_line_of_printable_pty_input() {
         assert!(validate_pty_command("printf '%s' '中文'").is_ok());
+        assert!(validate_pty_command("printf x\n").unwrap_err().contains("换行"));
+        assert!(validate_pty_command("printf\tx").unwrap_err().contains("制表符"));
+        assert!(validate_pty_command("  ").unwrap_err().contains("为空"));
+        assert!(validate_pty_command(&"x".repeat(16 * 1024 + 1)).unwrap_err().contains("16 KiB"));
         for text in ["", "  ", "pwd\ndate", "pwd\rdate", "pwd\t", "pwd\u{3}",
                      "pwd\x1b[A", "pwd\u{7f}", "pwd\u{202e}", "pwd\u{200b}"] {
             assert!(validate_pty_command(text).is_err(), "{text:?}");
