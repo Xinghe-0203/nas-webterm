@@ -97,8 +97,10 @@ grep -q 'NWT-U11' "$lab/deny.log"
 [[ "$(stat -c %a "$TRIM_PKGVAR")" == 770 ]]
 rm "$TRIM_APPDEST/app.sock"
 # Exact still-live service argv is refusal evidence, not an invitation to
-# signal it from the new staged launcher.
-bash -c 'exec -a "$1" python3 -c "import time; time.sleep(20)" --socket "$2"' _ \
+# signal it from the new staged launcher. No short wall-clock timeout: a
+# slow/emulated guest can take longer than 20s to validate the old metadata.
+# Both the success path and EXIT trap terminate this disposable fixture.
+bash -c 'exec -a "$1" python3 -c "import signal; signal.pause()" --socket "$2"' _ \
     "$TRIM_APPDEST/server/nas-webterm-x86_64" "$TRIM_APPDEST/app.sock" & sleeper=$!
 for _ in {1..100}; do
     argv=()
