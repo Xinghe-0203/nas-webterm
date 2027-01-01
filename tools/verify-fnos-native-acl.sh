@@ -62,6 +62,15 @@ setfacl -k "$TRIM_PKGVAR"; check
 setfacl -m "u:424242:rwx" "$binary"; deny
 [[ "$(stat -c %a "$binary")" == 775 ]]; setfacl -x u:424242 "$binary"
 setfacl -m "u:$uid:rwx" "$binary"; check
+# Persisted settings that were writable by the package uid cannot be silently
+# trusted or reinterpreted as root commands during an upgrade. Preserve bytes.
+printf 'TERMINAL_IDENTITY=root:0\nSTARTUP_COMMAND=previous-configuration\n' > "$TRIM_PKGVAR/settings.env"
+chmod 600 "$TRIM_PKGVAR/settings.env"
+cp "$TRIM_PKGVAR/settings.env" "$lab/settings.before"
+setfacl -m "u:$uid:rw-" "$TRIM_PKGVAR/settings.env"
+deny
+cmp "$TRIM_PKGVAR/settings.env" "$lab/settings.before"
+chmod 600 "$TRIM_PKGVAR/settings.env"; check
 # Same-directory startup flag or log symlink cannot truncate another file.
 printf 'safe\n' > "$lab/protected"
 ln -s "$lab/protected" "$TRIM_PKGVAR/webterm.stopping"; deny; rm "$TRIM_PKGVAR/webterm.stopping"
