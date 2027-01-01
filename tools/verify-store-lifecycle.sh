@@ -87,7 +87,9 @@ import json
 print(json.dumps({"cmd":"""printf '%s\\n' "$USER" > "$HOME/pty-probe"; (printf changed > "$HOME/../readonly-fixture") 2>/dev/null || :; test -z "${TRIM_API_TOKEN-}" && printf done > "$HOME/pty-finished" """}))
 PY_BODY
 )
-pid=$(request --json "$body" "$base/api/sessions" | python3 -c 'import json,sys;d=json.load(sys.stdin)["data"];assert d["alive"];print(d["pid"])')
+# Ubuntu 22.04 ships curl 7.81; --json was added in 7.82. Explicit
+# request/accept media types preserve exactly the same REST request.
+pid=$(request -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary "$body" "$base/api/sessions" | python3 -c 'import json,sys;d=json.load(sys.stdin)["data"];assert d["alive"];print(d["pid"])')
 for ((try=0;try<100;try++)); do [[ -f "$state/home/pty-finished" ]] && break; sleep .1; done
 [[ -f "$state/home/pty-finished" && $(cat -- "$state/home/pty-probe") == "$app" && $(cat -- "$state/readonly-fixture") == original ]]
 read -r daemon _ < "$state/service.pid"
