@@ -3,11 +3,16 @@
 set -eu
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 rc=0
-bash "${SCRIPT_DIR}/save_settings" --upgrade || rc=$?
+bash "${SCRIPT_DIR}/save_settings" --upgrade >/dev/null 2>&1 || rc=$?
 # An actual native handoff proof is private ephemeral app state, not user
 # data. Clean the matching record after success or failure; do not obscure
 # the real transactional upgrade result with an optional cleanup error.
 if [[ "${TRIM_APP_STATUS:-}" == UPGRADE ]]; then
-    bash "${SCRIPT_DIR}/main" __clear_upgrade_proof 2>/dev/null || :
+    bash "${SCRIPT_DIR}/main" __clear_upgrade_proof >/dev/null 2>&1 || :
+fi
+if (( rc != 0 )); then
+    msg='NWT-U02：新文件应用后，配置迁移或服务启用未完成。请保留数据和备份，在应用中心记录已安装版本、运行状态及错误码；不要卸载重装。'
+    printf '%s\n' "$msg" >&2
+    bash "${SCRIPT_DIR}/write_appcenter_message" "$msg" >/dev/null 2>&1 || :
 fi
 exit "$rc"

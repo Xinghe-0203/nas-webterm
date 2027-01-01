@@ -89,6 +89,8 @@ stage "$old"
 previous_choice=()
 if [[ "$old_ver" == 1.3.8 ]]; then
     previous_choice=(wizard_account_mode=ordinary "wizard_account_name=$(id -un)")
+elif [[ "$old_ver" == 1.3.9 ]]; then
+    previous_choice=(wizard_account_mode=ordinary "wizard_account_value=$(id -un)")
 fi
 env "${previous_choice[@]}" "$cmd/install_init"
 env "${previous_choice[@]}" wizard_default_shell=/bin/sh wizard_default_cwd="$TRIM_PKGHOME" wizard_idle_minutes=9 \

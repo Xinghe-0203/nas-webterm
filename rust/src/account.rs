@@ -18,22 +18,26 @@ pub struct Identity {
     pub login_shell: String,
 }
 
+// Match the installer: leading digits are valid in names, but a pure
+// decimal string is ambiguous with a UID in name-service tools.
+fn valid_account_name(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        && !name.bytes().all(|c| c.is_ascii_digit())
+}
+
 impl Identity {
     pub fn resolve(spec: &str) -> Result<Self, String> {
         let (name, uid_text) = spec
             .split_once(':')
             .ok_or("终端身份必须同时包含用户名与 UID")?;
-        if name.is_empty()
-            || name.len() > 64
-            || name.starts_with('-')
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || !name
-                .as_bytes()
-                .first()
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        {
+        if !valid_account_name(name) {
             return Err("终端用户名无效".into());
         }
         let uid: u32 = uid_text.parse().map_err(|_| "终端 UID 无效")?;
@@ -275,6 +279,17 @@ mod tests {
         }
     }
     #[test]
+    fn name_grammar_matches_the_installer() {
+        for s in ["9nas", "01-home", "nwt", "_account"] {
+            assert!(valid_account_name(s), "{s:?}");
+        }
+        for s in [
+            "", "1000", "-flag", ".hidden", "a:b", "a b", "a/b", "9\nname",
+        ] {
+            assert!(!valid_account_name(s), "{s:?}");
+        }
+    }
+    #[test]
     fn reject_ambiguous_or_system_accounts() {
         for s in [
             "",
@@ -286,6 +301,8 @@ mod tests {
             "no-user",
             "-q:1001",
             "0:0",
+            "1000:1000",
+            ".nas:1000",
             "name\nroot:1000",
             "name:7:8",
         ] {
