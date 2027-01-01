@@ -37,6 +37,10 @@ deny env wizard_account_mode=root "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name=root "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name='nobody' "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name='no/such/user' "$lab/cmd/install_callback"
+# A forged upgrade flag outside a verified native handoff cannot bypass
+# explicit fresh install account selection or create usable settings.
+deny env TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=1.3.7 \
+    wizard_account_mode=ordinary wizard_account_value="$(id -un)" "$lab/cmd/install_callback"
 [[ ! -e "$TRIM_PKGVAR/settings.env" ]]
 if (( EUID == 0 )); then opt=(wizard_account_mode=root wizard_account_value=ROOT); else opt=(wizard_account_mode=ordinary wizard_account_value="$(id -un)"); fi
 # Reject malformed paths in the callback rather than accepting installation

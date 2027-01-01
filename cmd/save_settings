@@ -9,6 +9,24 @@ mode="${1:---install}"
 case "$mode" in --check|--check-install|--install|--config|--upgrade) ;; *) exit 2 ;; esac
 if [[ "$mode" == --install ]]; then
     bash "${main}" __check_install_paths || exit 1
+elif [[ "$mode" == --upgrade ]]; then
+    # Native App Center can invoke the new callback from a temporary staging
+    # directory. The post-upgrade verifier checked the registered main path
+    # and exact bytes. Launch the permanent supervisor from THAT path, never
+    # from files App Center will remove after the upgrade.
+    registered_main="/var/apps/nas-webterm/cmd/main"
+    registered_app="${registered_main%/cmd/main}"
+    app_id="${registered_app##*/}"
+    var_path="${TRIM_PKGVAR:-}" dest_path="${TRIM_APPDEST:-}"
+    if (( EUID == 0 )) && [[ "${TRIM_APP_STATUS:-}" == UPGRADE &&
+        ("$var_path" == "$registered_app/var" || "$var_path" =~ ^/vol[1-9][0-9]*/@appdata/$app_id$) &&
+        ("$dest_path" == "$registered_app/target" || "$dest_path" =~ ^/vol[1-9][0-9]*/@appcenter/$app_id$) ]]; then
+        bash "${main}" __check_upgrade_paths || exit 1
+        cmp -s -- "$main" "$registered_main" || exit 1
+        main="$registered_main"
+    else
+        bash "${main}" __check_paths || exit 1
+    fi
 else
     bash "${main}" __check_paths || exit 1
 fi

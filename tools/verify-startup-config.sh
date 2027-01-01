@@ -236,11 +236,24 @@ cp "${TMP}/saved-settings" "${TRIM_PKGVAR}/settings.env"
 
 # 升级向导默认必须保留用户设置：没主动勾选「清空 / 永不回收」时，
 # 不能因为升级把 Issue #1 里填写的命令或会话回收时间悄悄改掉。
-for field in wizard_clear_startup wizard_keep_sessions; do
-    grep -A 2 "\"field\": \"${field}\"" "${ROOT}/wizard/upgrade" |
-        grep -q '"initValue": "false"' ||
-        { echo "upgrade wizard ${field} must default to false" >&2; exit 1; }
-done
+# fnOS accepts only string initValue and its switch control renders the
+# string "false" as checked. Use explicit radio choices with exactly the same
+# callback values; never silently preselect deletion or changed settings.
+python3 - "${ROOT}/wizard/upgrade" "${ROOT}/wizard/uninstall" <<'PY_WIZARD'
+import json
+import sys
+for path, expected in zip(sys.argv[1:], [
+    {"wizard_clear_startup", "wizard_keep_sessions"}, {"wizard_delete_data"}
+]):
+    fields = {item.get("field"): item for step in json.load(open(path))
+              for item in step["items"] if item.get("field") in expected}
+    assert fields.keys() == expected, f"{path}: missing protected choices"
+    for field, item in fields.items():
+        assert item["type"] == "radio", (field, "explicit radio required")
+        assert item["initValue"] == "false", (field, "must preserve by default")
+        assert [option["value"] for option in item["options"]] == ["false", "true"], (
+            field, "explicit preserve first, opt-in change second")
+PY_WIZARD
 
 sed -i 's/^IDLE_MINUTES=.*/IDLE_MINUTES=33/' "${TRIM_PKGVAR}/settings.env"
 rm -f "${ARG_CAPTURE}"

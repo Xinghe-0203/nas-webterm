@@ -101,6 +101,10 @@ if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
         curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
             "https://github.com/Xinghe-0203/nas-webterm/releases/download/v$version/$app-$version.fpk" -o "$old"
         printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
+        if [[ "$app" == nas-webterm-ai ]]; then
+            sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
+                bash "$root/tools/verify-fnos-legacy-upgrade.sh" "$old"
+        fi
         bash "$root/tools/verify-fpk-upgrade.sh" "$old" "$package"
     done
 fi

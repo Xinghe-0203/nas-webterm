@@ -105,6 +105,14 @@ secure_root_chain() {
 # two exact App Center leaf directories, not a volume, other application,
 # shared ancestor, arbitrary TRIM path or user-supplied symlink. The expected
 # layout is documented in the official fnOS application framework.
+# Initialized here, never accepted from the ambient environment. Legacy ACL
+# compatibility is confined to the native pre-upgrade action below.
+NATIVE_UPGRADE_PREPARED=0
+NATIVE_UPGRADE_POST=0
+NATIVE_UPGRADE_LEGACY_UID=''
+NATIVE_UPGRADE_PROOF_DIR="/run/${APP_NAME}-upgrade"
+NATIVE_UPGRADE_STATE_NAMES=(settings.env ai.json ai-history.json ai-memory.md)
+NATIVE_UPGRADE_STATE_HASHES=()
 native_app_dir() {
     local path="${1%/}" role="$2" bucket="$3"
     [[ "$path" == "/var/apps/${APP_NAME}/${role}" ||
@@ -113,7 +121,7 @@ native_app_dir() {
 
 secure_native_app_dir() {
     local path="${1%/}" role="$2" bucket="$3"
-    local real alias parent owner gid mode acl uid expected
+    local real alias parent owner gid mode acl uid expected current_uid
     ((EUID == 0)) || return 0
     native_app_dir "$path" "$role" "$bucket" || return 0
     # Uninstall callbacks may run after the package files were removed. Existing
@@ -141,12 +149,31 @@ secure_native_app_dir() {
     # Only the verified App Center ACL may be narrowed. No default ACL,
     # extra named principals, broad group write or custom path is accepted.
     uid="$(native_package_uid)" || return 1
+    # The verified legacy upgrade preflight may still see exactly the old
+    # shared package account's ACL before App Center replaces the release.
+    # All exact ACL and owner/mode tests below remain mandatory.
+    if [[ -n "$NATIVE_UPGRADE_LEGACY_UID" &&
+          ("$NATIVE_UPGRADE_PREPARED" == 1 || ("$NATIVE_UPGRADE_POST" == 1 && "$role" == var)) &&
+          "$acl" == *$'\n'"user:$NATIVE_UPGRADE_LEGACY_UID:rwx"$'\n'* ]]; then
+        uid="$NATIVE_UPGRADE_LEGACY_UID"
+    fi
     case "$role:$mode" in
         target:775)
             restrict_native_target_entry "$real" "$uid" || return 1
             ;;
         var:770)
             expected="user::rwx"$'\n'"user:$uid:rwx"$'\n'"group::---"$'\n'"mask::rwx"$'\n'"other::---"
+            # Native App Center can leave a union of the old shared UID and
+            # new dedicated UID on var after a failed upgrade rollback.
+            # Accept precisely that observed union only after verified
+            # legacy pre-upgrade provenance; do not grant a normal start or
+            # fresh install any legacy ACL exception.
+            if [[ "$acl" != "$expected" &&
+                  ("$NATIVE_UPGRADE_PREPARED" == 1 || "$NATIVE_UPGRADE_POST" == 1) &&
+                  -n "$NATIVE_UPGRADE_LEGACY_UID" ]]; then
+                current_uid="$(native_package_uid)" || return 1
+                expected="$(native_dual_var_acl "$NATIVE_UPGRADE_LEGACY_UID" "$current_uid")" || return 1
+            fi
             [[ "$acl" == "$expected" ]] && chmod go-rwx -- "$real" || return 1
             ;;
         *) return 1 ;;
@@ -164,6 +191,15 @@ native_package_uid() {
        "${TRIM_USERNAME:-$APP_NAME}" == "$APP_NAME" &&
        "${TRIM_UID:-$uid}" == "$uid" ]] || return 1
     printf '%s' "$uid"
+}
+
+# getfacl -n renders named users in numeric UID order. The measured legacy
+# rollback ACL has exactly these two principals, no named groups/defaults.
+native_dual_var_acl() {
+    local a="$1" b="$2" tmp
+    [[ "$a" =~ ^[1-9][0-9]*$ && "$b" =~ ^[1-9][0-9]*$ && "$a" != "$b" ]] || return 1
+    if (( a > b )); then tmp="$a"; a="$b"; b="$tmp"; fi
+    printf 'user::rwx\nuser:%s:rwx\nuser:%s:rwx\ngroup::---\nmask::rwx\nother::---' "$a" "$b"
 }
 
 # Native fnOS also grants the exact same ACL to extracted server/UI files,
@@ -256,6 +292,258 @@ detect_native_arch() {
     esac
 }
 
+# App Center's upgrade hook comes from the NEW staged package before the
+# installed program/manifest are replaced. Native fnOS stops the live app
+# first; never execute or compare the old writable program against new hashes.
+# If the old instance is still alive on a different platform, refuse this
+# migration and ask the administrator to stop it through App Center.
+native_old_instance_stopped() {
+    local installed="$1" old_target="$2" p i
+    local alias_target="$installed/target"
+    local -a argv
+    [[ ! -e "$old_target/app.sock" && ! -L "$old_target/app.sock" ]] || return 1
+    for p in /proc/[0-9]*/cmdline; do
+        argv=()
+        mapfile -d '' -t argv 2>/dev/null < "$p" || continue
+        if [[ "${argv[1]-}" == "$installed/cmd/main" && "${argv[2]-}" == __supervise ]]; then
+            return 1
+        fi
+        case "${argv[0]-}" in
+            "$old_target/server/nas-webterm"|"$old_target/server/nas-webterm-x86_64"|"$old_target/server/nas-webterm-aarch64"|"$old_target/server/nas-webterm-armv7l"|\
+            "$alias_target/server/nas-webterm"|"$alias_target/server/nas-webterm-x86_64"|"$alias_target/server/nas-webterm-aarch64"|"$alias_target/server/nas-webterm-armv7l")
+                for ((i = 1; i + 1 < ${#argv[@]}; i += 1)); do
+                    if [[ "${argv[i]}" == --socket &&
+                          ("${argv[i+1]}" == "$old_target/app.sock" || "${argv[i+1]}" == "$alias_target/app.sock") ]]; then
+                        return 1
+                    fi
+                done
+                ;;
+        esac
+    done
+    return 0
+}
+
+# Only metadata in the registered root-controlled App Center cmd/config tree
+# can establish the previous edition/version's package account declaration.
+# The two fingerprints below are from independently SHA-256-verified PUBLIC
+# v1.3.7/v1.3.8 AI archives, NOT the old app.tgz or its mutable user data.
+prepare_native_upgrade() {
+    local installed="/var/apps/$APP_NAME" old_target file old_version old_app
+    local manifest_sha main_sha privilege_sha uid
+    [[ "${TRIM_RUN_UID:-0}" == 0 && "${TRIM_RUN_GID:-0}" == 0 ]] || return 1
+    native_package_uid >/dev/null || return 1
+    for file in "$installed/manifest" "$installed/config/privilege" "$installed/cmd/main"; do
+        [[ -f "$file" && ! -L "$file" && "$(realpath -e -- "$file")" == "$file" &&
+           "$(stat -c '%u:%g:%h' -- "$file")" == 0:0:1 ]] &&
+            secure_root_chain "$file" || return 1
+    done
+    old_version="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="version"{print $2}' "$installed/manifest")"
+    old_app="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="appname"{print $2}' "$installed/manifest")"
+    [[ "$old_app" == "$APP_NAME" && "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+       "$old_version" == "${TRIM_OLD_APPVER:-}" ]] || return 1
+
+    if [[ "$APP_NAME" == nas-webterm-ai && "${TRIM_APP_STATUS:-}" == UPGRADE &&
+          "${TRIM_APPNAME:-}" == "$APP_NAME" && "${TRIM_USERNAME:-}" == "$APP_NAME" &&
+          "${TRIM_APPVER:-}" == "$APP_VERSION" && -n "${TRIM_UID:-}" &&
+          ("$old_version" == 1.3.7 || "$old_version" == 1.3.8) ]]; then
+        case "$old_version" in
+            1.3.7)
+                manifest_sha=af441f952d60de7726adfb92b4488031c7c1232862631503817bfcde49c66615
+                main_sha=b1ae68e576be31427f0be7615287efd1215010c8977397b82626741b81144dd9 ;;
+            1.3.8)
+                manifest_sha=11b1d0ec10d56affa3213d5435682fce1b1ef919cc8c277acc4148350454b440
+                main_sha=3449cbee6893611782455bd8ab1b68f72f27d82c04514815c6a2982ca6c65cef ;;
+        esac
+        privilege_sha=516bbfae464e9cf2d1173ff571b6c0e2fd7bb0da6a5b2e2fc6ce50ea4870bcc0
+        # A locally rebuilt/unknown previous release must not qualify for
+        # the special legacy-account ACL. Normal current-UID validation
+        # still works if no old-account write ACL needs migration.
+        if printf '%s  %s\n' "$manifest_sha" "$installed/manifest" \
+                            "$privilege_sha" "$installed/config/privilege" \
+                            "$main_sha" "$installed/cmd/main" | sha256sum -c --status -; then
+            if uid="$(id -u nas-webterm 2>/dev/null)" && [[ "$uid" =~ ^[1-9][0-9]*$ ]]; then
+                NATIVE_UPGRADE_LEGACY_UID="$uid"
+            fi
+        fi
+    fi
+
+    old_target="$(realpath -e -- "$PKG_DEST")" || return 1
+    [[ "$old_target" =~ ^/vol[1-9][0-9]*/@appcenter/${APP_NAME}$ ]] || return 1
+    if ! native_old_instance_stopped "$installed" "$old_target"; then
+        echo '旧版服务尚未完全停止；请先通过飞牛应用中心停止旧版再升级。' >&2
+        return 1
+    fi
+    return 0
+}
+
+# App Center invokes an additional install_callback from the staged new
+# package during native upgrade, and at that point re-applies a dual ACL to
+# the preserved data directory. Keep the prehook's proof in the application's
+# own root-private ephemeral /run directory, OUTSIDE that ACL rewrite.
+native_upgrade_context() {
+    (( EUID == 0 )) &&
+        [[ "${TRIM_APP_STATUS:-}" == UPGRADE &&
+           "${TRIM_APPNAME:-}" == "$APP_NAME" &&
+           "${TRIM_USERNAME:-}" == "$APP_NAME" &&
+           "${TRIM_RUN_UID:-0}" == 0 && "${TRIM_RUN_GID:-0}" == 0 &&
+           "${TRIM_OLD_APPVER:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+           "${TRIM_APPVER:-}" == "$APP_VERSION" && -n "${TRIM_UID:-}" ]] &&
+        native_app_dir "$PKG_VAR" var appdata &&
+        native_app_dir "$PKG_DEST" target appcenter &&
+        native_package_uid >/dev/null
+}
+
+secure_upgrade_proof_dir() {
+    local create="$1" dir="$NATIVE_UPGRADE_PROOF_DIR" acl
+    [[ "$(realpath -e -- "${dir%/*}")" == "${dir%/*}" ]] &&
+        secure_root_chain "${dir%/*}" || return 1
+    if [[ ! -e "$dir" && ! -L "$dir" && "$create" == 1 ]]; then
+        mkdir -m 700 -- "$dir" || return 1
+    fi
+    [[ -d "$dir" && ! -L "$dir" && "$(realpath -e -- "$dir")" == "$dir" &&
+       "$(stat -c '%u:%g:%a' -- "$dir")" == 0:0:700 ]] &&
+        secure_root_chain "$dir" || return 1
+    acl="$(LC_ALL=C getfacl -cn -- "$dir")" || return 1
+    [[ "$acl" != default:* && "$acl" != *$'\n'default:* ]]
+}
+
+secure_upgrade_proof_file() {
+    local path="$NATIVE_UPGRADE_PROOF_DIR/proof-v1" bytes
+    [[ -f "$path" && ! -L "$path" &&
+       "$(stat -c '%u:%g:%h:%a' -- "$path")" == 0:0:1:600 ]] &&
+        secure_root_chain "$path" || return 1
+    bytes="$(stat -c %s -- "$path")" || return 1
+    [[ "$bytes" =~ ^[0-9]+$ ]] && (( bytes <= 2048 ))
+}
+
+native_upgrade_state_digest() {
+    local path="$PKG_VAR/$1" owner links mode digest
+    if [[ ! -e "$path" && ! -L "$path" ]]; then printf '%s' '-'; return 0; fi
+    [[ -f "$path" && ! -L "$path" ]] && secure_root_chain "$path" || return 1
+    read -r owner links mode < <(stat -c '%u %h %a' -- "$path") || return 1
+    [[ "$owner:$links" == 0:1 ]] && (( (8#$mode & 0022) == 0 )) || return 1
+    digest="$(sha256sum -- "$path")" || return 1
+    printf '%s' "${digest%% *}"
+}
+
+write_native_upgrade_proof() {
+    local path="$NATIVE_UPGRADE_PROOF_DIR/proof-v1" tmp uid legacy now name hash
+    local -a hashes=()
+    native_upgrade_context && secure_upgrade_proof_dir 1 || return 1
+    if [[ -e "$path" || -L "$path" ]]; then secure_upgrade_proof_file || return 1; fi
+    uid="$(native_package_uid)" || return 1
+    legacy="${NATIVE_UPGRADE_LEGACY_UID:--}"
+    [[ "$legacy" != "$uid" ]] || legacy=-
+    now="$(date +%s)" || return 1
+    for name in "${NATIVE_UPGRADE_STATE_NAMES[@]}"; do
+        hash="$(native_upgrade_state_digest "$name")" || return 1
+        hashes+=("$hash")
+    done
+    tmp="$(mktemp "$NATIVE_UPGRADE_PROOF_DIR/.proof.XXXXXX")" || return 1
+    if ! (printf '%s\n' NWT-UPGRADE-1 "$APP_NAME" "$TRIM_OLD_APPVER" "$APP_VERSION" "$uid" "$legacy" "$now" "${hashes[@]}" > "$tmp" &&
+          chmod 600 -- "$tmp" && mv -fT -- "$tmp" "$path"); then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    secure_upgrade_proof_file
+}
+
+# Read data, never source shell. "cleanup" permits expiration only to unlink
+# a private record matching THIS upgrade; it does not authorize ACL repair.
+read_native_upgrade_proof() {
+    local operation="$1" path="$NATIVE_UPGRADE_PROOF_DIR/proof-v1" uid now hash i
+    local -a record=()
+    native_upgrade_context && secure_upgrade_proof_dir 0 && secure_upgrade_proof_file || return 1
+    uid="$(native_package_uid)" || return 1
+    mapfile -t record < "$path" || return 1
+    [[ "${#record[@]}" == $((7 + ${#NATIVE_UPGRADE_STATE_NAMES[@]})) &&
+       "${record[0]}" == NWT-UPGRADE-1 && "${record[1]}" == "$APP_NAME" &&
+       "${record[2]}" == "$TRIM_OLD_APPVER" && "${record[3]}" == "$APP_VERSION" &&
+       "${record[4]}" == "$uid" && "${record[6]}" =~ ^[0-9]{1,12}$ ]] || return 1
+    if [[ "${record[5]}" != '-' ]]; then
+        [[ "$APP_NAME" == nas-webterm-ai &&
+           ("$TRIM_OLD_APPVER" == 1.3.7 || "$TRIM_OLD_APPVER" == 1.3.8) &&
+           "${record[5]}" =~ ^[1-9][0-9]*$ && "${record[5]}" != "$uid" ]] || return 1
+    fi
+    now="$(date +%s)" || return 1
+    if [[ "$operation" != cleanup ]]; then
+        (( now >= 10#${record[6]} && now - 10#${record[6]} <= 900 )) || return 1
+    fi
+    NATIVE_UPGRADE_STATE_HASHES=()
+    for ((i=7; i<${#record[@]}; i++)); do
+        hash="${record[i]}"
+        [[ "$hash" == '-' || "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+        NATIVE_UPGRADE_STATE_HASHES+=("$hash")
+    done
+    if [[ "${record[5]}" == '-' ]]; then
+        NATIVE_UPGRADE_LEGACY_UID=''
+    else
+        NATIVE_UPGRADE_LEGACY_UID="${record[5]}"
+    fi
+}
+
+verify_native_upgrade_state() {
+    local i hash
+    [[ "${#NATIVE_UPGRADE_STATE_HASHES[@]}" == "${#NATIVE_UPGRADE_STATE_NAMES[@]}" ]] || return 1
+    for ((i=0; i<${#NATIVE_UPGRADE_STATE_NAMES[@]}; i++)); do
+        hash="$(native_upgrade_state_digest "${NATIVE_UPGRADE_STATE_NAMES[i]}")" || return 1
+        [[ "$hash" == "${NATIVE_UPGRADE_STATE_HASHES[i]}" ]] || return 1
+    done
+}
+
+# The installed manifest/launcher must be the NEW package before any staged
+# upgrade callback can accept the proof or verify the new immutable payload.
+verify_registered_upgrade_target() {
+    local installed="/var/apps/$APP_NAME" file registered_name registered_version
+    for file in "$installed/manifest" "$installed/cmd/main"; do
+        [[ -f "$file" && ! -L "$file" && "$(realpath -e -- "$file")" == "$file" &&
+           "$(stat -c '%u:%g:%h' -- "$file")" == 0:0:1 ]] &&
+            secure_root_chain "$file" || return 1
+    done
+    registered_name="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="appname"{print $2}' "$installed/manifest")"
+    registered_version="$(awk -F '[[:space:]]*=[[:space:]]*' '$1=="version"{print $2}' "$installed/manifest")"
+    [[ "$registered_name" == "$APP_NAME" && "$registered_version" == "$APP_VERSION" ]] &&
+        cmp -s -- "$0" "$installed/cmd/main"
+}
+
+if [[ "${1-}" == __clear_upgrade_proof ]]; then
+    if native_upgrade_context && [[ -e "$NATIVE_UPGRADE_PROOF_DIR/proof-v1" ]]; then
+        if read_native_upgrade_proof cleanup; then
+            rm -f -- "$NATIVE_UPGRADE_PROOF_DIR/proof-v1" || exit 1
+            rmdir -- "$NATIVE_UPGRADE_PROOF_DIR" 2>/dev/null || :
+        else
+            exit 1
+        fi
+    fi
+    exit 0
+fi
+
+if [[ ("${1-}" == __check_upgrade_paths || "${1-}" == __check_upgrade_install) &&
+      "${TRIM_APP_STATUS:-}" == UPGRADE ]] &&
+   (( EUID == 0 )) && { native_app_dir "$PKG_VAR" var appdata || native_app_dir "$PKG_DEST" target appcenter; }; then
+    if ! native_upgrade_context || ! verify_registered_upgrade_target || ! read_native_upgrade_proof verify; then
+        echo '原生升级交接记录或新版注册身份不安全；未改写旧配置。' >&2
+        exit 1
+    fi
+    NATIVE_UPGRADE_POST=1
+fi
+# This extra install callback is only valid in a proved native upgrade. A
+# forged/absent upgrade context must never bypass fresh account confirmation.
+if [[ "${1-}" == __check_upgrade_install && "$NATIVE_UPGRADE_POST" != 1 ]]; then
+    echo '缺少可信的原生升级交接记录；拒绝绕过安装账户确认。' >&2
+    exit 1
+fi
+
+if [[ "${1-}" == __upgrade_prepare ]] && (( EUID == 0 )) &&
+   { native_app_dir "$PKG_VAR" var appdata || native_app_dir "$PKG_DEST" target appcenter; }; then
+    if ! native_app_dir "$PKG_VAR" var appdata || ! native_app_dir "$PKG_DEST" target appcenter ||
+       ! prepare_native_upgrade; then
+        echo '无法核实旧版安装身份或停止状态；没有改写旧设置，请在应用中心检查旧版本和备份。' >&2
+        exit 1
+    fi
+    NATIVE_UPGRADE_PREPARED=1
+fi
+
 # Native uninstall_callback is invoked after the App Center removes target
 # and all /var/apps/<app>/{target,var,home} links. It may still retain the
 # root-private physical var directory. Only explicit post-removal cleanup
@@ -330,6 +618,22 @@ if [[ "${1-}" == __check_install_paths ]]; then
     exit 0
 fi
 if [[ "${1-}" == __check_paths || "${1-}" == __check_remove_data ]]; then exit 0; fi
+# Native upgrade begins with the trusted prehook. Do not modify old settings,
+# history, memory or configuration; only record their hashes in private /run.
+if [[ "${1-}" == __upgrade_prepare && "$NATIVE_UPGRADE_PREPARED" == 1 ]]; then
+    if native_upgrade_context && ! write_native_upgrade_proof; then
+        echo '无法安全记录旧版升级交接信息；未改写旧配置。' >&2; exit 1
+    fi
+    exit 0
+fi
+if [[ "${1-}" == __check_upgrade_paths || "${1-}" == __check_upgrade_install ]]; then
+    if [[ "$NATIVE_UPGRADE_POST" == 1 ]]; then
+        if ! verify_native_upgrade_state || ! verify_native_payload; then
+            echo '升级前后运行数据或新版程序完整性不安全；未改写旧配置。' >&2; exit 1
+        fi
+    fi
+    exit 0
+fi
 SERVER_DIR="${PKG_DEST}/server"
 UI_DIR="${PKG_DEST}/ui"
 APP_SOCKET="${PKG_DEST}/app.sock"
@@ -865,7 +1169,7 @@ case "${1:-}" in
     start)
         start_all
         ;;
-    stop)
+    stop | __upgrade_prepare)
         stop_all
         log_msg "nas-webterm stopped"
         exit 0

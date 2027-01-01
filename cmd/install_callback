@@ -6,7 +6,19 @@ umask 077
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
 
-if ! why="$(bash "${SCRIPT_DIR}/save_settings" --install 2>&1)"; then
+# Real native App Center also invokes install_callback after applying the
+# new files during an UPGRADE. The old install form has no new account
+# confirmation; only validate the authenticated handoff and new payload here.
+# The actual upgrade_callback remains responsible for preserving/migrating
+# old settings transactionally. Never apply fresh defaults in this phase.
+upgrade_handoff=0
+if [[ "${TRIM_APP_STATUS:-}" == UPGRADE ]]; then
+    upgrade_handoff=1
+    command=(bash "${SCRIPT_DIR}/main" __check_upgrade_install)
+else
+    command=(bash "${SCRIPT_DIR}/save_settings" --install)
+fi
+if ! why="$("${command[@]}" 2>&1)"; then
     case "$why" in
         *'须填写有效'*|*'系统找不到'*|*'系统账户记录'*|*'需要普通登录账户'*|*'该账户禁止登录'*)
             msg='NWT-I01：找不到可用的普通账户。请返回账户页，输入本机已有、允许登录的普通 Linux 用户名，不要填昵称或密码。' ;;
@@ -22,9 +34,16 @@ if ! why="$(bash "${SCRIPT_DIR}/save_settings" --install 2>&1)"; then
             msg='NWT-I05：终端设置无效。请检查会话数（1 至 64）、空闲分钟数（0 至 10080）及输入是否为单行。' ;;
         *)  msg='NWT-I06：保存安装配置失败。请检查应用存储空间、写入权限和是否有另一项安装操作，再试一次。' ;;
     esac
+    if [[ "$upgrade_handoff" == 1 ]]; then
+        msg='NWT-I03：新版安装文件或升级数据交接校验失败；未重新保存旧配置。请保留旧版数据和备份。'
+    fi
     printf '%s\n' "$msg" >&2
     bash "${SCRIPT_DIR}/write_appcenter_message" "$msg" 2>/dev/null || :
+    if [[ "$upgrade_handoff" == 1 ]]; then
+        bash "${SCRIPT_DIR}/main" __clear_upgrade_proof 2>/dev/null || :
+    fi
     exit 1
 fi
+[[ "$upgrade_handoff" != 1 ]] || exit 0
 printf '[%s] [install] installed: terminal identity validated; gateway administrator authentication required\n' \
     "$(date '+%Y-%m-%d %H:%M:%S')" >> "${PKG_VAR}/info.log" 2>/dev/null || :
