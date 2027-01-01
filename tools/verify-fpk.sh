@@ -31,6 +31,8 @@ ok() { PASS=$((PASS + 1)); printf '  \033[32m✓\033[0m %s  %s\n' "$1" "${2:-}";
 bad() { FAIL=$((FAIL + 1)); printf '  \033[31m✗\033[0m %s  %s\n' "$1" "${2:-}"; }
 skip() { SKIP=$((SKIP + 1)); printf '  \033[33m-\033[0m %s  %s\n' "$1" "${2:-}"; }
 
+python3 "${ROOT}/tools/verify-fpk-headers.py" "${FPK}" || exit 1
+
 find_official() {
     local candidate
     for candidate in \

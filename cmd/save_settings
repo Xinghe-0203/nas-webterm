@@ -48,17 +48,42 @@ case "$mode" in
     --config|--check) choice="${wizard_account_mode:-keep}" ;;
     --upgrade) choice=keep ;;
 esac
+# The fresh install form has ONE required input, so Next cannot silently submit
+# the recommended ordinary mode with no account. Older callers may still use
+# the two historical fields; an explicitly empty new field never falls back.
+account_name="${wizard_account_name-}"
+root_ack="${wizard_root_ack-}"
+if [[ "$mode" == --install || "$mode" == --check-install ]]; then
+    if [[ -v wizard_account_value ]]; then
+        account_name="$wizard_account_value"
+        root_ack="$wizard_account_value"
+    fi
+fi
 binding=''
 case "$choice" in
-    ordinary) binding="$(identity_for_name "${wizard_account_name-}" ordinary)" || exit 1 ;;
-    root) [[ "${wizard_root_ack-}" == ROOT ]] || { echo '选用 root 时必须输入大写 ROOT 确认。' >&2; exit 1; }
+    ordinary) binding="$(identity_for_name "$account_name" ordinary)" || exit 1 ;;
+    root) [[ "$root_ack" == ROOT ]] || { echo '选用 root 时必须输入大写 ROOT 确认。' >&2; exit 1; }
           binding="$(identity_for_name root root)" || exit 1 ;;
     keep) [[ "$mode" != --install && "$mode" != --check-install ]] || { echo '新安装必须选择终端账户。' >&2; exit 1; } ;;
     *) echo '终端身份选择无效。' >&2; exit 1 ;;
 esac
 
+if [[ "$mode" == --check || "$mode" == --config ]]; then
+    if [[ -v wizard_default_shell && -z "${wizard_default_shell-}" ]]; then
+        echo '默认 Shell 不能为空。' >&2; exit 1
+    fi
+    if [[ -v wizard_default_cwd && -z "${wizard_default_cwd-}" ]]; then
+        echo '默认工作目录不能为空。' >&2; exit 1
+    fi
+fi
 strict="${wizard_strict_admin:-true}"
 if [[ "$mode" != --upgrade ]]; then
+    case "${wizard_default_shell:-@login}" in
+        @login|/*) ;; *) echo '默认 Shell 必须是 @login 或绝对路径。' >&2; exit 1 ;;
+    esac
+    case "${wizard_default_cwd-}" in
+        ''|'~'|/*) ;; *) echo '默认工作目录必须是 ~ 或绝对路径。' >&2; exit 1 ;;
+    esac
     check_range wizard_idle_minutes "${wizard_idle_minutes:-0}" 0 10080
     check_range wizard_max_sessions "${wizard_max_sessions:-32}" 1 64
     case "${strict,,}" in
@@ -144,9 +169,16 @@ else
         [MAX_SESSIONS]="${wizard_max_sessions:-32}"
         [STRICT_ADMIN]="$strict"
     )
-    if [[ "$mode" == --config && "$choice" == keep ]]; then
-        [[ -v wizard_default_shell ]] || requested[DEFAULT_SHELL]="${current[DEFAULT_SHELL]}"
-        [[ -v wizard_default_cwd ]] || requested[DEFAULT_CWD]="${current[DEFAULT_CWD]}"
+    if [[ "$mode" == --config ]]; then
+        [[ -v wizard_idle_minutes ]] || requested[IDLE_MINUTES]="${current[IDLE_MINUTES]}"
+        [[ -v wizard_max_sessions ]] || requested[MAX_SESSIONS]="${current[MAX_SESSIONS]}"
+        if [[ "$choice" == keep || "$binding" == "${current[TERMINAL_IDENTITY]}" ]]; then
+            [[ -v wizard_default_shell ]] || requested[DEFAULT_SHELL]="${current[DEFAULT_SHELL]}"
+            [[ -v wizard_default_cwd ]] || requested[DEFAULT_CWD]="${current[DEFAULT_CWD]}"
+            [[ -v wizard_startup_command ]] || requested[STARTUP_COMMAND]="${current[STARTUP_COMMAND]}"
+        fi
+        # A different identity gets its own login shell/home and NO inherited
+        # startup command unless the administrator explicitly supplies values.
     fi
 fi
 

@@ -28,7 +28,7 @@ umask 077
 
 APP_NAME="nas-webterm"
 # 与 manifest / rust/Cargo.toml 保持一致；构建脚本会按 manifest 再同步一次
-APP_VERSION="1.3.8"
+APP_VERSION="1.3.9"
 PKG_DEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
 PKG_VAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
 PKG_HOME="${TRIM_PKGHOME:-/var/apps/${APP_NAME}/home}"
@@ -72,6 +72,8 @@ check_env_owned_by_app() {
 check_env_owned_by_app TRIM_APPDEST "${PKG_DEST}" target
 check_env_owned_by_app TRIM_PKGVAR "${PKG_VAR}" var
 check_env_owned_by_app TRIM_PKGHOME "${PKG_HOME}" home
+# Pre-file-application install hook: no filesystem checks, writes or startup.
+if [[ "${1-}" == __check_layout ]]; then exit 0; fi
 # The selected terminal user must not be able to edit a root-launcher's
 # executable, settings, log or a file's parent and wait for a service restart.
 # System-owned sticky /tmp is permitted as an ancestor in disposable layouts;

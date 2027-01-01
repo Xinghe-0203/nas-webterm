@@ -20,7 +20,7 @@ export async function* terminalScrollChecks() {
     do {
       await render();
       if (performance.now() > until) throw new Error('终端输出队列没有排空');
-    } while (session['writing'] || session['outQueueBytes']);
+    } while (session['writing'] || session['outQueue'].byteLength);
   };
   try {
     session.mount(pane);

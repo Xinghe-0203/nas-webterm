@@ -6,13 +6,45 @@ export TRIM_APPDEST="$lab/nas-webterm/target" TRIM_PKGVAR="$lab/nas-webterm/var"
 mkdir -pm 700 "$TRIM_APPDEST" "$TRIM_PKGVAR" "$TRIM_PKGHOME"
 mkdir "$lab/cmd"; cp "$base"/cmd/* "$lab/cmd/"; chmod +x "$lab"/cmd/*
 deny() { if "$@" >"$lab/deny.log" 2>&1; then echo "unexpected success: $*" >&2; return 1; fi; }
-deny "$lab/cmd/install_init"
+# Legacy manual installer is now a usage notice, not a privileged way to
+# unpack arbitrary files over a live volume or bypass App Center.
+touch "$lab/untrusted.fpk"
+if bash "$base/tools/install-fpk.sh" "$lab/untrusted.fpk" >"$lab/legacy.log" 2>&1; then
+    echo "deprecated raw installer reported success" >&2; exit 1
+else [[ "$?" == 2 ]]; fi
+grep -Fq '手动安装' "$lab/legacy.log"
+bash "$base/tools/install-fpk.sh" --help >/dev/null 2>&1
+# Preflight can be invoked before destination links / wizard values exist.
+unset wizard_account_value wizard_account_name wizard_root_ack wizard_account_mode
+pre="$lab/before/nas-webterm"
+TRIM_APPDEST="$pre/target" TRIM_PKGVAR="$pre/var" TRIM_PKGHOME="$pre/home" "$lab/cmd/install_init"
+[[ ! -e "$lab/before" ]]
+"$lab/cmd/install_init"
+export TRIM_TEMP_LOGFILE="$lab/install-error.txt"
+deny "$lab/cmd/install_callback"
+grep -q '^NWT-I01' "$TRIM_TEMP_LOGFILE"
+deny env wizard_account_mode=root wizard_account_value=bad-confirmation "$lab/cmd/install_callback"
+grep -q '^NWT-I02' "$TRIM_TEMP_LOGFILE"; ! grep -q 'bad-confirmation' "$TRIM_TEMP_LOGFILE"
+deny env wizard_account_mode=root wizard_account_value='' wizard_root_ack=ROOT "$lab/cmd/install_callback"
+deny env wizard_account_mode=ordinary wizard_account_value='' wizard_account_name="$(id -un)" "$lab/cmd/install_callback"
+deny env wizard_account_mode=ordinary wizard_account_value=ROOT "$lab/cmd/install_callback"
+# A failure must not clobber a different file through a diagnostic hard/symlink.
+printf 'preserved\n' >"$lab/stay"; rm -f "$TRIM_TEMP_LOGFILE"
+ln -s "$lab/stay" "$TRIM_TEMP_LOGFILE"; deny "$lab/cmd/install_callback"; rm "$TRIM_TEMP_LOGFILE"
+ln "$lab/stay" "$TRIM_TEMP_LOGFILE"; deny "$lab/cmd/install_callback"; rm "$TRIM_TEMP_LOGFILE"
+grep -Fxq preserved "$lab/stay"; unset TRIM_TEMP_LOGFILE
 deny env wizard_account_mode=root "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name=root "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name='nobody' "$lab/cmd/install_callback"
 deny env wizard_account_mode=ordinary wizard_account_name='no/such/user' "$lab/cmd/install_callback"
 [[ ! -e "$TRIM_PKGVAR/settings.env" ]]
-if (( EUID == 0 )); then opt=(wizard_account_mode=root wizard_root_ack=ROOT); else opt=(wizard_account_mode=ordinary wizard_account_name="$(id -un)"); fi
+if (( EUID == 0 )); then opt=(wizard_account_mode=root wizard_account_value=ROOT); else opt=(wizard_account_mode=ordinary wizard_account_value="$(id -un)"); fi
+# Reject malformed paths in the callback rather than accepting installation
+# and failing only after the service tries to start.
+for invalid in wizard_default_cwd=relative/path wizard_default_shell=bash; do
+    deny env "${opt[@]}" "$invalid" "$lab/cmd/install_callback"
+    grep -q 'NWT-I05' "$lab/deny.log"; [[ ! -e "$TRIM_PKGVAR/settings.env" ]]
+done
 env "${opt[@]}" "$lab/cmd/install_init"
 env "${opt[@]}" "$lab/cmd/install_callback"
 cfg="$TRIM_PKGVAR/settings.env"

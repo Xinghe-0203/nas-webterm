@@ -11,12 +11,17 @@ mkdir "$lab/archive" "$lab/ui-copy"
 make_archive() (
     cd "$1"
     shopt -s dotglob nullglob
-    tar -czf "$2" -- *
+    tar --owner=0 --group=0 --numeric-owner -czf "$2" -- *
 )
 
 bash "$root/tools/verify-fpk.sh" "$package" "$arch" > "$lab/valid.log" 2>&1 ||
     { cat "$lab/valid.log" >&2; exit 1; }
 echo 'PASS: intact package'
+# Test the trusted artifact, not copied source callbacks; retain archive
+# metadata, split preflight/field submission, and exercise the packaged PTY.
+case "$arch" in
+    "both"|"$(uname -m)") bash "$root/tools/install-sim.sh" "$package" ;;
+esac
 
 tar -xzf "$package" -C "$lab/archive"
 cp "$lab/archive/manifest" "$lab/manifest.original"
@@ -48,14 +53,18 @@ echo 'PASS: missing frontend entry rejected with a matching package checksum'
 # unprivileged, isolated Linux package-layout test, not a fnOS App Center test.
 if [[ "${GITHUB_ACTIONS:-}" == true && "$arch" == both ]]; then
     app="$(sed -n 's/^appname[[:space:]]*=[[:space:]]*//p' "$lab/manifest.original")"
-    case "$app" in
-        nas-webterm) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;
-        nas-webterm-ai) old_sha=ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2 ;;
-        *) echo "Unknown package edition: $app" >&2; exit 1 ;;
-    esac
-    old="$lab/$app-1.3.7.fpk"
-    curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
-        "https://github.com/Xinghe-0203/nas-webterm/releases/download/v1.3.7/$app-1.3.7.fpk" -o "$old"
-    printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
-    bash "$root/tools/verify-fpk-upgrade.sh" "$old" "$package"
+    for version in 1.3.7 1.3.8; do
+        case "$app:$version" in
+            nas-webterm:1.3.7) old_sha=0d379080e73a7bb1dc346b4752fb8964548e94f0361576dfe59f708ad3f6efdb ;;
+            nas-webterm-ai:1.3.7) old_sha=ac9087b62ca22fc23cc319143ea654fc3e96362623ca17b0c1a4ad72c40abaf2 ;;
+            nas-webterm:1.3.8) old_sha=473bdbc4f762d33c379066b9ea87006cf13dbd2e767ef46b42347cb54ff6a737 ;;
+            nas-webterm-ai:1.3.8) old_sha=58e19b36da55c1c8c3319dfd562dee062ccb529cad6493f09c8b8806534609ce ;;
+            *) echo "Unknown package or migration baseline: $app:$version" >&2; exit 1 ;;
+        esac
+        old="$lab/$app-$version.fpk"
+        curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -fsSL \
+            "https://github.com/Xinghe-0203/nas-webterm/releases/download/v$version/$app-$version.fpk" -o "$old"
+        printf '%s  %s\n' "$old_sha" "$old" | sha256sum -c -
+        bash "$root/tools/verify-fpk-upgrade.sh" "$old" "$package"
+    done
 fi

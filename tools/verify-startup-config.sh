@@ -178,6 +178,17 @@ wizard_default_cwd='/tmp/Project Space' wizard_startup_command='cmd --arg=value'
 [[ "$(tail -n1 "$TEST_TRACE")" == start && "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
 cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
 [[ "$(stat -c %a "${TRIM_PKGVAR}/settings.env")" == 600 ]]
+# fnOS may send no fields in config_init, then only the edited field in the
+# callback. Never clear an unrelated saved command or reset a user's quotas.
+"${TMP}/cmd/config_init"
+"${TMP}/broken/config_callback"
+cmp "${TMP}/legacy-ordered" "${TRIM_PKGVAR}/settings.env"
+[[ "$(stat -c '%d:%i' "${TRIM_PKGVAR}/settings.env")" == "$inode" ]]
+for key in wizard_default_shell wizard_default_cwd; do
+    for cb in config_init config_callback; do
+        if env "$key=" "${TMP}/cmd/$cb" 2>/dev/null; then echo "$cb accepted empty $key"; exit 1; fi
+    done
+done
 # Change one field only, retaining the unknown lines, comments and relative
 # positions. Update all copies of a changed key, so a cleared command is
 # not retained in a shadowed duplicate.

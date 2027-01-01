@@ -2,14 +2,9 @@
 # 设置变更前：校验配置项，非法直接退出（应用中心会展示错误信息）。
 set -u
 
-if [ -z "${wizard_default_shell:-}" ]; then
-    printf '默认 Shell 不能为空\n' >&2
-    exit 1
-fi
-if [ -z "${wizard_default_cwd:-}" ]; then
-    printf '默认工作目录不能为空\n' >&2
-    exit 1
-fi
+# Configuration may be applied in phases: absent fields mean unchanged.
+# save_settings validates explicitly submitted values; the callback validates
+# again under a lock before any change reaches the running service.
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 exec bash "${SCRIPT_DIR}/save_settings" --check

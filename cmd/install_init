@@ -1,12 +1,11 @@
 #!/bin/bash
-# 安装前：创建应用数据目录；残留 socket / pid 由启动器和服务统一处理。
-set -u
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-bash "${SCRIPT_DIR}/main" __check_paths || exit 1
-
-PKG_VAR="${TRIM_PKGVAR:-/var/apps/nas-webterm/var}"
-PKG_HOME="${TRIM_PKGHOME:-/var/apps/nas-webterm/home}"
-
-bash "${SCRIPT_DIR}/save_settings" --check-install || exit 1
-umask 077
-mkdir -p -- "${PKG_VAR}" "${PKG_HOME}"
+# fnOS runs this before applying package files. Some installation paths only
+# supply the submitted wizard at install_callback; there may be no final
+# target/var symlinks yet. Never create those paths, save an identity or
+# require account fields here. The mandatory callback revalidates everything.
+set -eu
+dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [[ -f "$dir/main" ]]; then
+    exec bash "$dir/main" __check_layout
+fi
+exit 0

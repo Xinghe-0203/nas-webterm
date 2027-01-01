@@ -24,19 +24,17 @@
             },
             {
                 "type": "text",
-                "field": "wizard_account_name",
-                "label": "普通账户用户名",
+                "field": "wizard_account_value",
+                "label": "普通用户名 / root 确认",
                 "initValue": "",
-                "placeholder": "例如 xiaoming（不要填密码）",
-                "helpText": "只在选择普通账户时填写。必须是可解析、拥有登录 Shell 的本机非系统账户；软件不会新建用户。 使用该账户已有的文件和用户组权限，不是容器隔离。请勿选择加入 docker、lxd 等高危组的账户。"
-            },
-            {
-                "type": "text",
-                "field": "wizard_root_ack",
-                "label": "root 风险确认",
-                "initValue": "",
-                "placeholder": "仅选 root 时填写大写 ROOT",
-                "helpText": "root 可修改整台 NAS、读取数据或删除文件，影响包括 AI 助手获准执行的命令。确认承担该风险时输入 ROOT。更换账户会结束正在运行的终端。"
+                "placeholder": "普通账户填用户名；仅选管理员时输入 ROOT",
+                "helpText": "普通账户：填写本机已存在、可登录的 Linux 用户名，不是显示昵称或密码。管理员：必须先选管理员 root，再输入大写 ROOT；这将授予所有终端主机管理员权限。不要输入密码。",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请选择执行身份，并填写普通用户名或管理员确认文字 ROOT。"
+                    }
+                ]
             }
         ]
     },

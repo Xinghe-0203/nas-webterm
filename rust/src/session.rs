@@ -7,6 +7,7 @@
 //! - 结束会话时按「会话 id + 环境标记」清理整棵进程树，不留后台作业；
 //! - 读线程用 poll 带超时，会话结束后即使还有进程占着 PTY 也能退出，不泄漏线程。
 
+use memchr::{memchr, memchr2_iter, memrchr};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -56,6 +57,51 @@ const APP_ENV: &str = "NAS_WEBTERM_APP";
 /// PTY 尺寸上下界：防止畸形请求把行列数设成几万，把 TUI 与内核终端缓冲拖垮。
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_ROWS: u16 = 1000;
+/// Contiguous retained bytes for snapshots/AI cursors, without shifting a full
+/// 1 MiB tail on each 64 KiB eviction. Compact only when the next append needs
+/// the discarded space, or discarded pages reach the 256 KiB resident-headroom
+/// budget. This keeps many active sessions from touching a whole extra MiB each.
+#[derive(Default)]
+struct ReplayBuffer {
+    bytes: Vec<u8>,
+    start: usize,
+}
+
+impl std::ops::Deref for ReplayBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.bytes[self.start..] }
+}
+
+impl ReplayBuffer {
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        if self.start >= 4 * REPLAY_TRIM_SLACK
+            || (self.start != 0 && self.bytes.capacity() - self.bytes.len() < data.len())
+        {
+            self.compact();
+        }
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn discard(&mut self, count: usize) {
+        debug_assert!(count <= self.len());
+        self.start += count;
+    }
+
+    fn compact(&mut self) {
+        let retained = self.len();
+        self.bytes.copy_within(self.start.., 0);
+        self.bytes.truncate(retained);
+        self.start = 0;
+    }
+
+    fn shrink_to(&mut self, target: usize) {
+        if self.bytes.capacity() > target {
+            if self.start != 0 { self.compact(); }
+            self.bytes.shrink_to(target);
+        }
+    }
+}
+
 /// 输入队列容量
 const INPUT_QUEUE: usize = 1024;
 /// Shared by all clients of one PTY; count both queued bytes and the active write.
@@ -136,7 +182,7 @@ impl AltScreenTracker {
             if from == 1 {
                 self.modes.escape_at = offset;
             }
-            let end = data[from..].iter().position(|b| *b == 0x1b)
+            let end = memchr(0x1b, &data[from..])
                 .map_or(data.len(), |i| i + from);
             self.parser.advance(&mut self.modes, &data[..end]);
             offset += end as u64;
@@ -276,13 +322,21 @@ impl TerminalQueryScanner {
     }
 
     /// 喂一段 PTY 输出；每发现一个查询就回调一次。
-    fn feed(&mut self, data: &[u8], mut on_query: impl FnMut(TerminalQueryKind)) {
-        for &byte in data {
+    fn feed(&mut self, mut data: &[u8], mut on_query: impl FnMut(TerminalQueryKind)) {
+        while let Some((&byte, tail)) = data.split_first() {
+            // In Ground, no byte besides ESC can start a query. Skip runs of
+            // printable output, but never skip a fragmented OSC/CSI payload.
+            if self.state == ScanState::Ground && byte != 0x1b {
+                let Some(at) = memchr(0x1b, tail) else { break };
+                data = &tail[at + 1..];
+                self.state = ScanState::Esc;
+                continue;
+            }
+            data = tail;
             match self.state {
                 ScanState::Ground => {
-                    if byte == 0x1b {
-                        self.state = ScanState::Esc;
-                    }
+                    debug_assert_eq!(byte, 0x1b);
+                    self.state = ScanState::Esc;
                 }
                 ScanState::Esc => match byte {
                     b'[' => {
@@ -699,7 +753,7 @@ pub struct Session {
     /// 直接投递给 WebSocket 即可，避免二次包帧。
     /// 同时是回放与实时输出的交接锁：需要两把锁时先取 clients，再取 replay。
     clients: Mutex<Vec<ClientOutput>>,
-    replay: Mutex<Vec<u8>>,
+    replay: Mutex<ReplayBuffer>,
     // Acquired only with the replay mutex already held: snapshot and checkpoint are atomic.
     replay_mouse: Mutex<ReplayMouse>,
     exit: Mutex<Option<ExitInfo>>,
@@ -867,7 +921,7 @@ impl Session {
             leader,
             size: Mutex::new(size),
             clients: Mutex::new(Vec::new()),
-            replay: Mutex::new(Vec::new()),
+            replay: Mutex::new(ReplayBuffer::default()),
             replay_mouse: Mutex::new(ReplayMouse::default()),
             exit: Mutex::new(None),
             alt: Mutex::new(AltScreenTracker::default()),
@@ -1070,7 +1124,7 @@ impl Session {
                     }
                     .min(max_cut);
                     self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).discard(&replay[..cut]);
-                    replay.drain(..cut);
+                    replay.discard(cut);
                 }
             }
             // 记录累计输出量：AI agent 用它给「命令执行前后的输出」打边界
@@ -1151,7 +1205,7 @@ impl Session {
             if self.is_alive() {
                 replay.extend_from_slice(&buf[start..]);
             } else {
-                replay.extend_from_slice(&trim_to_safe(&buf[start..]));
+                replay.extend_from_slice(trim_to_safe(&buf[start..]));
             }
             if let Some(info) = self.exit_info() {
                 let _ = exit_tx.send(info);
@@ -1490,7 +1544,7 @@ impl Session {
     pub fn trim_replay(&self, cap: usize) {
         let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
         if replay.len() <= cap {
-            // 前一次高输出可能已经按字节裁短了，但 Vec::drain 不会释放容量。
+            // 最近裁掉的字节不占逻辑额度，但后备存储仍可在闲置时收缩。
             replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
             return;
         }
@@ -1500,7 +1554,7 @@ impl Session {
             return;
         }
         self.replay_mouse.lock().unwrap_or_else(|e| e.into_inner()).discard(&replay[..cut]);
-        replay.drain(..cut);
+        replay.discard(cut);
         // 只在无人连接的回收路径缩容量，给随后的后台输出留一点空间，避免热路径反复分配。
         replay.shrink_to(cap.saturating_add(REPLAY_TRIM_SLACK));
         let total = self.total_out.load(Ordering::Relaxed);
@@ -2133,14 +2187,14 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// 这里按「转义序列边界」裁剪——**不能按最后一个换行裁**：
 /// 全屏 TUI 的重绘输出里根本没有换行（全是光标定位），那样会把整段回放
 /// 都裁掉，重连后页面就是一片空白。
-fn trim_to_safe(buf: &[u8]) -> Vec<u8> {
+fn trim_to_safe(buf: &[u8]) -> &[u8] {
     if buf.is_empty() {
-        return Vec::new();
+        return buf;
     }
     let mut end = buf.len();
 
     // 1) 尾部若还有半条转义序列，丢掉
-    if let Some(esc) = buf.iter().rposition(|b| *b == 0x1b) {
+    if let Some(esc) = memrchr(0x1b, buf) {
         if sequence_complete(&buf[esc..]) {
             // 序列完整，但结尾可能还带着半个 UTF-8 字符（下面统一处理）
         } else {
@@ -2185,7 +2239,7 @@ fn trim_to_safe(buf: &[u8]) -> Vec<u8> {
         }
     }
 
-    buf[..end].to_vec()
+    &buf[..end]
 }
 
 /// UTF-8 起始字节对应的字符长度；不是合法起始字节返回 0。
@@ -2236,11 +2290,14 @@ fn sequence_end(tail: &[u8]) -> Option<usize> {
         }
         b']' => {
             // OSC：以 BEL 或 ST(ESC \) 结尾
-            if let Some(i) = tail[2..].windows(2).position(|w| w == b"\x1b\\") {
-                Some(2 + i + 1)
-            } else {
-                tail[2..].iter().position(|b| *b == 0x07).map(|i| 2 + i)
-            }
+            // BEL and ST are alternatives, not priorities: a later OSC's ST
+            // must not make trimming discard the text after an earlier BEL.
+            memchr2_iter(0x07, 0x1b, &tail[2..]).find_map(|off| {
+                let i = off + 2;
+                if tail[i] == 0x07 { Some(i) }
+                else if tail.get(i + 1) == Some(&b'\\') { Some(i + 1) }
+                else { None }
+            })
         }
         _ => Some(1), // 两字节的简单序列
     }
@@ -2261,7 +2318,7 @@ fn safe_cut_point(buf: &[u8], from: usize) -> Option<usize> {
     // 窗口内没有 ESC 就说明 from 落在普通文本里，可以直接裁。
     const WINDOW: usize = 512;
     let lo = from.saturating_sub(WINDOW);
-    let Some(rel) = buf[lo..from].iter().rposition(|b| *b == 0x1b) else {
+    let Some(rel) = memrchr(0x1b, &buf[lo..from]) else {
         return Some(from);
     };
     let esc = lo + rel;
@@ -2879,15 +2936,15 @@ mod tests {
             Session::spawn(&cfg, format!("s-test-replay-cap-{}", std::process::id()), 80, 24)
                 .unwrap();
         let mut replay = session.replay.lock().unwrap();
-        replay.reserve_exact(REPLAY_HARD_CAP);
+        replay.bytes.reserve_exact(REPLAY_HARD_CAP);
         replay.extend_from_slice(b"keep this");
-        assert!(replay.capacity() >= REPLAY_HARD_CAP);
+        assert!(replay.bytes.capacity() >= REPLAY_HARD_CAP);
         drop(replay);
 
         session.trim_replay(REPLAY_CAP);
         let replay = session.replay.lock().unwrap();
-        assert_eq!(replay.as_slice(), b"keep this");
-        assert!(replay.capacity() <= REPLAY_CAP + REPLAY_TRIM_SLACK);
+        assert_eq!(&replay[..], b"keep this");
+        assert!(replay.bytes.capacity() <= REPLAY_CAP + REPLAY_TRIM_SLACK);
         drop(replay);
         session.kill();
     }
@@ -3213,6 +3270,94 @@ mod tests {
         let cut = safe_cut_point(&buf, 9).unwrap();
         assert_eq!(cut, 12);
         assert!(buf[cut..].starts_with(b"tail"));
+    }
+
+    #[test]
+    fn osc_cut_stops_at_first_terminator_and_preserves_later_output() {
+        let buf = b"a\x1b]0;title\x07keep me\x1b]0;next\x1b\\tail";
+        let cut = safe_cut_point(buf, 5).unwrap();
+        assert_eq!(&buf[cut..], b"keep me\x1b]0;next\x1b\\tail");
+        assert_eq!(sequence_end(b"\x1b]x\x1b\\y\x07"), Some(4));
+    }
+
+    #[test]
+    fn replay_wrap_keeps_exact_offsets_and_bounds_physical_capacity() {
+        let mut ring = ReplayBuffer::default();
+        ring.bytes.reserve_exact(128);
+        let mut expected = Vec::new();
+        for i in 0..1000u16 {
+            let data = [i as u8; 7];
+            ring.extend_from_slice(&data);
+            expected.extend_from_slice(&data);
+            if expected.len() > 50 {
+                ring.discard(11);
+                expected.drain(..11);
+            }
+            assert_eq!(&ring[..], &expected);
+            assert_eq!(ring.bytes.capacity(), 128);
+        }
+        ring.shrink_to(60);
+        assert_eq!(&ring[..], &expected);
+        assert!(ring.bytes.capacity() <= 60);
+    }
+
+    #[test]
+    fn large_replay_discards_compact_before_touching_another_full_window() {
+        let mut buf = ReplayBuffer::default();
+        buf.bytes.reserve_exact(2 * REPLAY_CAP);
+        buf.extend_from_slice(&vec![b'A'; REPLAY_CAP]);
+        buf.discard(4 * REPLAY_TRIM_SLACK);
+        buf.extend_from_slice(b"B");
+        assert_eq!(buf.start, 0);
+        assert_eq!(buf.len(), REPLAY_CAP - 4 * REPLAY_TRIM_SLACK + 1);
+        assert_eq!(buf.last(), Some(&b'B'));
+    }
+
+    #[test]
+    fn bulk_query_scan_agrees_across_every_split() {
+        let mut bytes = vec![b'x'; 96];
+        bytes.extend_from_slice(b"\x1b[6nplain\x1b]11;?\x07more\x1b[0c");
+        for split in 0..=bytes.len() {
+            let mut scanner = TerminalQueryScanner::new();
+            let mut kinds = Vec::new();
+            scanner.feed(&bytes[..split], |k| kinds.push(k));
+            scanner.feed(&bytes[split..], |k| kinds.push(k));
+            assert_eq!(kinds, [TerminalQueryKind::DsrCursor { private: false },
+                TerminalQueryKind::Osc11, TerminalQueryKind::Da1], "split {split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sustained_output_reconnect_retains_exact_suffix() {
+        // Repeatable producer-side benchmark. Ordinary tests process 8 MiB;
+        // opt into up to 1 GiB without changing the scenario or its assertions.
+        let mib = std::env::var("NWT_REPLAY_BENCH_MIB").ok().and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8).clamp(8, 1024);
+        for color in [false, true] {
+            let cfg = Config { shell: "/bin/cat".into(), cwd: "/tmp".into(), ..Config::default() };
+            let s = Session::spawn(&cfg, format!("s-test-bulk-{}-{color}", std::process::id()), 80, 24).unwrap();
+            let mut chunk = vec![b'X'; 4096];
+            for (i, line) in chunk.chunks_exact_mut(128).enumerate() {
+                if color { line[..5].copy_from_slice(b"\x1b[36m"); }
+                line[6] = b'A' + (i % 26) as u8;
+                if color { line[122..126].copy_from_slice(b"\x1b[0m"); }
+                line[126..].copy_from_slice(b"\r\n");
+            }
+            let chunks = mib * 1024 * 1024 / chunk.len();
+            let start = Instant::now();
+            for _ in 0..chunks { s.push_output(std::hint::black_box(&chunk)); }
+            let elapsed = start.elapsed();
+            if std::env::var_os("NWT_REPLAY_BENCH_MIB").is_some() {
+                eprintln!("replay-ingest color={color} payload_mib={mib} elapsed_us={}", elapsed.as_micros());
+            }
+            let attached = s.attach();
+            let retained = attached.replay.len();
+            assert!((REPLAY_CAP..=REPLAY_CAP + REPLAY_TRIM_SLACK).contains(&retained));
+            let skip = (chunks * chunk.len() - retained) % chunk.len();
+            let expected: Vec<u8> = chunk.iter().copied().cycle().skip(skip).take(retained).collect();
+            assert_eq!(attached.replay, expected);
+            s.kill();
+        }
     }
 
     #[test]

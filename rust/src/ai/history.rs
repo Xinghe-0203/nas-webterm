@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::ChatMessage;
@@ -123,11 +124,24 @@ pub struct ConversationSummary {
     pub preview: String,
 }
 
+const DETAIL_PREFIX: &[u8] = br#"{"ok":true,"data":"#;
+const ENVELOPE_BYTES: usize = DETAIL_PREFIX.len() + 1; // closing brace
+
+fn encode_detail(record: &Conversation) -> std::io::Result<Bytes> {
+    // One immutable allocation serves the HTTP response and the record on disk. Only
+    // serde writes user-supplied fields; neither concatenation nor escaping is repeated on GET.
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(DETAIL_PREFIX);
+    serde_json::to_writer(&mut frame, record)?;
+    frame.push(b'}');
+    Ok(Bytes::from(frame))
+}
+
 /// 同一份记录只编码一次。未改动的会话在写盘时直接复用原有字节，
 /// 整个缓存和磁盘使用相同的字节/条数上限，避免重启后列表突然变短。
 struct CachedConversation {
     record: Conversation,
-    encoded: Vec<u8>,
+    detail: Bytes,
     preview: String,
 }
 
@@ -140,14 +154,18 @@ impl std::ops::Deref for CachedConversation {
 }
 
 impl CachedConversation {
+    fn disk_record(&self) -> &[u8] {
+        &self.detail[DETAIL_PREFIX.len()..self.detail.len() - 1]
+    }
+
     fn encode(mut record: Conversation) -> std::io::Result<Arc<Self>> {
         let excess = record.turns.len().saturating_sub(MAX_TURNS);
         record.turns.drain(..excess);
-        let mut encoded = serde_json::to_vec(&record)?;
+        let mut detail = encode_detail(&record)?;
         // 原本“至少保留一条会话”的逻辑使超大单个会话完全绕过文件上限。
         // 只在超限时计算要裁掉的旧轮次，每个被裁掉的轮次最多再编码一次。
-        if encoded.len() + 2 > MAX_FILE_BYTES {
-            let mut remaining = encoded.len() + 2;
+        if detail.len() - ENVELOPE_BYTES + 2 > MAX_FILE_BYTES {
+            let mut remaining = detail.len() - ENVELOPE_BYTES + 2;
             let mut drop_turns = 0;
             for turn in record.turns.iter().take(record.turns.len().saturating_sub(1)) {
                 remaining -= serde_json::to_vec(turn)?.len() + 1;
@@ -169,13 +187,13 @@ impl CachedConversation {
                     turn.blocks = vec![HistoryBlock::Text { text: turn.assistant.clone() }];
                 }
             }
-            encoded = serde_json::to_vec(&record)?;
-            if encoded.len() + 2 > MAX_FILE_BYTES {
+            detail = encode_detail(&record)?;
+            if detail.len() - ENVELOPE_BYTES + 2 > MAX_FILE_BYTES {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "聊天记录元数据超限"));
             }
         }
         let preview = preview_of(&record);
-        Ok(Arc::new(Self { record, encoded, preview }))
+        Ok(Arc::new(Self { record, detail, preview }))
     }
 }
 
@@ -183,7 +201,7 @@ fn trim_cache(records: &mut Vec<Arc<CachedConversation>>) {
     let mut size = 2; // []
     let mut retained = 0;
     for item in records.iter().rev().take(MAX_CONVERSATIONS) {
-        size += item.encoded.len() + usize::from(retained > 0);
+        size += item.disk_record().len() + usize::from(retained > 0);
         if size > MAX_FILE_BYTES {
             break;
         }
@@ -228,33 +246,13 @@ impl ChatHistory {
         let mut cleaned = 0usize;
         for c in conversations.iter_mut() {
             for t in c.turns.iter_mut() {
-                let before: usize = t.assistant.len()
-                    + t.blocks
-                        .iter()
-                        .map(|b| match b {
-                            HistoryBlock::Text { text } => text.len(),
-                            HistoryBlock::Thinking { text, .. } => text.len(),
-                            HistoryBlock::Command { .. } => 0,
-                        })
-                        .sum::<usize>();
-                t.assistant = crate::ai::protocol::strip_protocol_tags(&t.assistant);
-                for b in t.blocks.iter_mut() {
-                    if let HistoryBlock::Text { text } = b {
-                        *text = crate::ai::protocol::strip_protocol_tags(text);
-                    } else if let HistoryBlock::Thinking { text, .. } = b {
-                        *text = crate::ai::protocol::strip_protocol_tags(text);
+                let mut changed = clean_legacy_text(&mut t.assistant);
+                for block in &mut t.blocks {
+                    if let HistoryBlock::Text { text } | HistoryBlock::Thinking { text, .. } = block {
+                        changed |= clean_legacy_text(text);
                     }
                 }
-                let after: usize = t.assistant.len()
-                    + t.blocks
-                        .iter()
-                        .map(|b| match b {
-                            HistoryBlock::Text { text } => text.len(),
-                            HistoryBlock::Thinking { text, .. } => text.len(),
-                            HistoryBlock::Command { .. } => 0,
-                        })
-                        .sum::<usize>();
-                if after != before {
+                if changed {
                     cleaned += 1;
                 }
             }
@@ -310,8 +308,15 @@ impl ChatHistory {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.id == id)
     }
 
-    /// 取一个会话的完整内容。
-    pub fn get(&self, id: &str) -> Option<Conversation> {
+    /// Reopening history only clones a reference-counted buffer; slow HTTP readers cannot
+    /// hold the cache lock or observe a partially updated/deleted conversation.
+    pub(super) fn detail_json(&self, id: &str) -> Option<Bytes> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|c| c.id == id).map(|c| c.detail.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, id: &str) -> Option<Conversation> {
         let entry = self.cache.lock().unwrap_or_else(|e| e.into_inner())
             .iter().find(|c| c.id == id).cloned()?;
         Some(entry.record.clone())
@@ -439,7 +444,7 @@ impl ChatHistory {
                 if index > 0 {
                     out.write_all(b",")?;
                 }
-                out.write_all(&conversation.encoded)?;
+                out.write_all(conversation.disk_record())?;
             }
             out.write_all(b"]")?;
             out.flush()?;
@@ -494,12 +499,28 @@ fn title_of(user: &str) -> String {
     }
 }
 
+// Old releases sometimes persisted protocol markers. Plain markdown/text must not be
+// reallocated during every startup merely to find that there are no markers.
+fn clean_legacy_text(text: &mut String) -> bool {
+    if !text.contains('<') { return false; }
+    let clean = crate::ai::protocol::strip_protocol_tags(text);
+    if clean == *text { return false; }
+    *text = clean;
+    true
+}
+
 /// 列表里的摘要：优先用助手最后一段话。
 fn preview_of(c: &Conversation) -> String {
     let Some(turn) = c.turns.last() else { return String::new(); };
     let raw = if turn.assistant.trim().is_empty() { &turn.user } else { &turn.assistant };
-    let cleaned = crate::ai::protocol::strip_protocol_tags(raw);
-    let mut chars = cleaned.lines().next().unwrap_or("").trim().chars();
+    let cleaned;
+    let text = if raw.contains('<') {
+        cleaned = crate::ai::protocol::strip_protocol_tags(raw);
+        cleaned.as_str()
+    } else {
+        raw.as_str()
+    };
+    let mut chars = text.lines().next().unwrap_or("").trim().chars();
     let mut preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
     if chars.next().is_some() { preview.push('…'); }
     preview
@@ -548,6 +569,28 @@ mod tests {
         let again = ChatHistory::load(Some(path.clone()));
         let one = again.get("conv-a").expect("重新载入后仍在");
         assert_eq!(one.turns.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn repeated_detail_uses_same_bytes_and_persists_only_the_record() {
+        let path = tmp_path("detail-json");
+        let store = ChatHistory::load(Some(path.clone()));
+        let message = "引号 \"、换行\n、斜线 \\ 和 } JSON";
+        store.append_turn("id", turn("问题", message));
+        let first = store.detail_json("id").unwrap();
+        let other_reader = store.detail_json("id").unwrap();
+        assert_eq!(first.as_ptr(), other_reader.as_ptr());
+        let data: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["data"]["turns"][0]["assistant"], message);
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk[0], data["data"]);
+        store.append_turn("id", turn("two", "two"));
+        assert_ne!(store.detail_json("id").unwrap().as_ptr(), first.as_ptr());
+        store.delete("id").unwrap();
+        assert!(store.detail_json("id").is_none());
+        assert_eq!(other_reader, first); // Existing readers keep their consistent snapshot.
         let _ = std::fs::remove_file(&path);
     }
 

@@ -347,12 +347,10 @@ async fn ai_history_get(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    match state.ai.history().get(&id) {
-        Some(c) => axum::Json(serde_json::json!({
-            "ok": true,
-            "data": c,
-        }))
-        .into_response(),
+    match state.ai.history().detail_json(&id) {
+        // Already escaped/enveloped when the record was saved. Sending immutable Bytes
+        // avoids cloning, building a serde_json::Value, and serializing up to 4 MiB on a worker.
+        Some(body) => ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
